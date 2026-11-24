@@ -32,6 +32,7 @@
               rotated by config and tile), chosen in fill after routing: a tile whose mode
               would close a combinational loop (exact check on the config's dependencies) keeps
               mode 0. The router graph keeps the mode-0 edges; the grade is exact.
+              m8off=K: the m8 configs K earlier in each period (as enoff).
 
 What the fault simulation applies is in the config's sels ("__comb"; the EN tree is plain
 mux selects and a "__lut" table); nothing here is read at simulation time.
@@ -295,7 +296,7 @@ def m8_modes(g, sels: dict, bias: int) -> int:
     each tile's mode kept only when none of its outputs then depends on itself. Returns the
     tiles set."""
     p = int(_opt("m8"))
-    if p <= 0 or bias % p != p - 1:
+    if p <= 0 or bias % p != (p - 1 - int(_opt("m8off"))) % p:   # m8off: as enoff
         return 0
     arr = g.arr
     deps = arr.deps(sels)
