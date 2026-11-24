@@ -72,6 +72,10 @@ MEM_INIT_N = 8
 #   rst2=V    (with the SR pulse) a second pulse at vector V ("__rst_at" a list): the SR paths are
 #             tested with the chain flops defined (an SR stuck at 0 then shows, as the early
 #             meminit=2 pulse no longer does)
+#   rfinit=1  (with --mem-init) the pads on each RegFile's write address bits 0 / 1 count too
+#             (init roles (j >> s) & 1, s = 0 / 1 / 2, prefix-compatible with the BlockRAM roles,
+#             the two bits on different roles): all four words are written before the pulse, so
+#             no read after it returns a word never written (X kept in a flop loop otherwise)
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -1041,6 +1045,48 @@ def sr_tree(cfg) -> tuple[int, int]:
     return len(cfg.sr_tiles), miss
 
 
+def rf_init_roles(cfg: Cfg, wsrc: list) -> int:
+    """rfinit=1: init roles for the pads on the RegFiles' write address bits 0 / 1 (wsrc: per
+    RegFile [pad of bit 0, pad of bit 1], None for a constant), so that every word a RegFile
+    uses is written in the init vectors, before the SR pulse. A pad without a role gets a
+    counter role (j >> s) & 1 (s = 0 / 1 / 2: the BlockRAM write address and data roles), the
+    first that, with the roles the RegFile's other pad has, gives every address combination;
+    a pad that already has a role (a BlockRAM's, another RegFile's) keeps it. With meminit=2
+    the pulse moves to the end of the RegFile writes. Returns the RegFiles still missing a word."""
+    n = MEM_INIT_N
+    roles = [[(j >> s) & 1 for j in range(n)] for s in range(3)]
+
+    def span(pads):   # vectors until every combination of the pads' init values was seen
+        bits = [cfg.mem_init[q] for q in pads]
+        seen = set()
+        for j in range(min(len(b) for b in bits)):
+            seen.add(tuple(b[j] for b in bits))
+            if len(seen) == 1 << len(pads):
+                return j + 1
+        return None
+    miss, need = 0, 0
+    for w in wsrc:
+        pads = list(dict.fromkeys(q for q in w if q is not None))   # one pad on both bits: 2 words
+        if not pads:
+            continue
+        for q in pads:
+            if q in cfg.mem_init:
+                continue
+            for r in roles:
+                cfg.mem_init[q] = r
+                if all(o in cfg.mem_init for o in pads) and span(pads) is None:
+                    continue   # this role repeats the other pad's: the next one
+                break
+        m = span(pads)
+        if m is None:
+            miss += 1
+        else:
+            need = max(need, m)
+    if opt("meminit") == 2 and need:
+        cfg.mem_rst_at = max(getattr(cfg, "mem_rst_at", 0), need - 1)
+    return miss
+
+
 def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     """Observation backbone: per row, the LUTs of the row linked into one chain
     (each LUT output routed into an input of the next LUT, from the east tile to
@@ -1084,6 +1130,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     if rffix:   # rffix=1: the far-route cap, a data bit without a pad gets a constant
         cap_rf, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
     fails_rf = fails
+    rf_wsrc = []   # rfinit=1: per RegFile, the pads on its write address bits 0 / 1 (None: a constant)
     for ri, (r, p) in enumerate(rf.items()):
         if not arr.lut_tiles:
             break
@@ -1093,6 +1140,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             fails += 1
         pads = _rot(pads_near(arr, r[1], ("A_O", "B_O"), sr_avoid(cfg)), bias + ri)
         helpers_t = _rot(lut_rank(arr, r, -1, 3), bias + ri)
+        rf_wsrc.append([None, None])
         for i in range(2):
             got = False
             for src in pads[2 * i:2 * i + 6]:
@@ -1108,6 +1156,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                                 all(route_to(cfg, arr.canon(t, f"L{x}_O"), {p[port][i]}, True) for port in "AB"):
                             cfg.lut_const.setdefault(t, {})[x] = {"tt": 0x7FFF}   # NAND: NOT pad
                             got = True
+                            rf_wsrc[-1][i] = src
                             break
                     _undo(cfg, before)
                     _drop_consts(cfg, n_before)
@@ -1231,6 +1280,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             if mi2:   # the pulse after the last init write; with C5 one vector later
                 cfg.mem_rst_at = max(getattr(cfg, "mem_rst_at", 0), n_init - 1 + cval[5])
         cfg.g.max_pop = cap
+    rf_miss = rf_init_roles(cfg, rf_wsrc) if opt("rfinit") and MEM_INIT and cfg.sr_pad is not None else None
     cfg.pinned = set(cfg.sel) - sel0 if (rf or br) else set()   # RegFile / BRAM routes: never moved
     for y in sorted({t[1] for t in arr.lut_tiles}):
         row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: -t[0])
@@ -1261,6 +1311,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         rep.update(bram_cfail=cfail, bram_dmiss=dmiss, rst_at=getattr(cfg, "mem_rst_at", None))
     if rffix:
         rep["rf_fails"] = fails_rf
+    if rf_miss is not None:
+        rep["rf_init_miss"] = rf_miss
     if cfg.sr_pad is not None:   # after the chains: the reset tree takes what they leave
         rep["sr_tiles"], rep["sr_fails"] = sr_tree(cfg)
     return rep

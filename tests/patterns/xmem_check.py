@@ -35,6 +35,22 @@ def route(work: Path, base: Path, name: str, extra: list) -> dict:
     return json.loads((base / work.name / name / "configs.json").read_text())
 
 
+def rfinit_check() -> list[str]:
+    """rfinit=1 role choice (fab_router.rf_init_roles) on made-up pads: a pad that has a
+    BlockRAM role keeps it, the other bit gets a different counter role, one pad on both bits
+    counts alone, a write-enable role (all 1) on an address pad is a miss."""
+    from types import SimpleNamespace
+    from fabtest.patterns.config import fab_router as fr
+    cfg = SimpleNamespace(mem_init={"pa": [j & 1 for j in range(8)], "we": [1] * 8})
+    miss = fr.rf_init_roles(cfg, [["pa", "p1"], ["p1", "p2"], ["p3", "p3"], [None, None], ["we", None]])
+    want = {"pa": [j & 1 for j in range(8)], "p1": [(j >> 1) & 1 for j in range(8)],
+            "p2": [j & 1 for j in range(8)], "p3": [j & 1 for j in range(8)]}
+    bad = [f"rfinit: {q} role {cfg.mem_init.get(q)} (want {r})" for q, r in want.items() if cfg.mem_init.get(q) != r]
+    if miss != 1:
+        bad.append(f"rfinit: {miss} RegFiles missing a word (want 1: the write-enable pad)")
+    return bad
+
+
 def main() -> None:
     args = sys.argv[1:]
     works = [Path(args[args.index("--work") + 1])] if "--work" in args else \
@@ -72,7 +88,8 @@ def main() -> None:
         ones = [k for k, v in enumerate(stimuli.config_vectors(ff, d2, c, sels)) if (v >> j) & 1]
         if ats != [want] or ones != want:
             bad.append(f"rst2 config {c}: __rst_at {ats}, reset pad 1 in {ones} (want {want})")
-    print(f"  {work.name}: meminit=2 pulses / init lengths, xreport ({len(out)} configs), rst2")
+    bad += rfinit_check()
+    print(f"  {work.name}: meminit=2 pulses / init lengths, xreport ({len(out)} configs), rst2, rfinit roles")
     for b in bad:
         print(f"  FAIL {b}")
     print(f"xmem_check: {'pass' if not bad else 'FAIL'}")
