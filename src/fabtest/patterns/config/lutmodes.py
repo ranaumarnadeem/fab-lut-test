@@ -8,6 +8,7 @@
   combpad=1   with combcfg: those configs take no reset pad (sr_pad None, no SR tree): the pad
               is a stimulus pad again; the BlockRAM init values are kept (mem-init without a
               reset pad) and the BlockRAM output register is on (C5 = 1). Re-routes.
+  srmix=P     every P-th config: half the chain LUTs of every reset tile back to SR = GND (sr_mix).
   en=P        every P-th config: an EN tree. A combinational helper LUT ORs the reset pad and
               enk (default 2) other pads (its unused inputs from a constant 0); its output is
               routed (wires only) to J_EN_END0 of every LUT4AB tile it reaches and the tile's
@@ -88,6 +89,9 @@ def after_chains(cfg, bias: int) -> dict:
         rep["comb_luts"] = sum(len(v) for v in cfg.lut_comb.values())
     if getattr(cfg, "en_src", None) is not None:
         rep["en_tiles"], rep["en_fails"] = en_tree(cfg)
+    p = int(_opt("srmix"))
+    if p > 0 and bias % p == p - 1 and getattr(cfg, "sr_tiles", None):
+        rep["sr_gnd"] = sr_mix(cfg, bias)
     if getattr(cfg, "t2_carry", None) is not None:
         rep.update(cfg.t2_carry)
         if int(_opt("carrydrv", 1)):
@@ -318,3 +322,36 @@ def _reaches(deps: dict, out: str) -> bool:
             seen.add(q)
             stack.extend(deps.get(q, ()))
     return False
+
+
+# ---------------------------------------------------------------- SR = GND on some LUTs
+
+def sr_mix(cfg, bias: int) -> int:
+    """srmix=P (every P-th config, after the SR tree): the last srk (default 2) LUTs of every
+    chain (the backbone's chain order) back to SR = GND (code 0) where the tree reached their
+    tile: their flops take no reset, so the SR mux's code 0 and its select bit at 0 are used.
+    An unreset flop is X until a defined value is clocked in, and that X moves down the chain
+    one LUT per clock: near the chain end it costs at most srk clocks. Returns the SR muxes
+    set to GND."""
+    from fabtest.patterns.config import fab_router as fr
+    arr = cfg.g.arr
+    kk = max(1, int(_opt("srk", 2)))
+    pick = []
+    for y in sorted({t[1] for t in arr.lut_tiles}):
+        row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: -t[0])
+        order = [(t, sc.LUTS[(k + bias) % 8]) for t in row for k in range(8)
+                 if sc.LUTS[(k + bias) % 8] not in cfg.lut_const.get(t, {})]
+        n_ = len(order)
+        for i in range(fr.CHAINS):
+            pick += order[i * n_ // fr.CHAINS:(i + 1) * n_ // fr.CHAINS][-kk:]
+    n = 0
+    for t, x in pick:
+        if t in cfg.sr_tiles:
+            i = (t, f"L{x}_SR")
+            if cfg.sel.get(i) == 1:
+                del cfg.sel[i]
+                if cfg.assign(i, 0):
+                    n += 1
+                else:
+                    cfg.assign(i, 1)
+    return n
