@@ -7,13 +7,17 @@ on it:
   1. the free check: U (proven untestable) or C (not decided) end it;
   2. its nearest switch-matrix muxes (pack.nearest_muxes): none, the fault is outside the
      mux trees (LUT, flop, carry, memory or IO logic);
-  3. per mux, one solve per assignment of its select latches (the rest of the window free):
-     the select codes that can show the fault locally;
-  4. per loaded config, the select latches it loads (kernel dump at the end of its
-     stimulus): does it select a showing code; the router model (fab_router.grade_as_driven)
-     says whether that config shows any item at the mux, i.e. its output is observed with
-     a toggling input; and one solve with every config latch of the window fixed to that
-     config: can the config show the fault in the tile at all.
+  3. per mux, one solve per assignment of its select latches, the other nearest muxes on a
+     constant input (when their code map is known; else free), the rest of the window free:
+     the select codes that show the fault through that mux (the dictionary); with several
+     nearest muxes and a config whose selects cannot show it (step 4), again with the other
+     muxes as that config loads them (a second CNF), which keeps the fault off them;
+  4. per loaded config, one solve with the select latches of every nearest mux as the
+     config loads them (kernel dump at the end of its stimulus), the rest free: does it
+     select a code that can show the fault; the router model (fab_router.grade_as_driven)
+     says whether that config shows any item at a nearest mux, i.e. its output is observed
+     with a toggling input; and one solve with every config latch of the window fixed to
+     that config: can the config show the fault in the tile at all.
 
 Classes (the first that applies):
   untestable        free check UNSAT (proof)
@@ -21,8 +25,10 @@ Classes (the first that applies):
   outside mux trees no switch-matrix mux in the fault's first forward level
   code never used   no loaded config selects a code that can show it
   not observed      a config selects a showing code, none of those observes the mux output
-  reconvergence     selected and observed, but with that config's latches fixed the tile
-                    masks the fault (another setting of the tile hides it)
+  masked in the tile  selected and observed, but with every latch of the tile as that config
+                    loads it the fault cannot show in the tile: another setting hides it
+                    (reconvergence, a LUT table, a register mode, or a faulty config bit
+                    that holds the value the config loads)
   vector / X        selected, observed and locally testable in some config: the vectors,
                     the timing (chain depth, the pulse) or X keep it undetected
 
@@ -50,7 +56,7 @@ import numpy as np
 LATCH, DFF = 4, 5
 MAX_DEPTH = 16   # gate levels from a select latch to its mux output
 CLASSES = ("untestable", "undecided", "outside mux trees", "code never used", "not observed",
-           "reconvergence", "vector / X")
+           "masked in the tile", "vector / X")
 
 
 def select_latches(nl, mux_of: dict) -> dict:
@@ -146,44 +152,73 @@ class _Fix:
 def _one(item):
     """Classify one fault (worker)."""
     fid, bit, pol, near = item
-    ck, cfix, sel, cfg_tuple, cfg_obs = _G
-    # per mux: the select assignments that can show the fault (then one solve per config)
+    ck, cfix, sel, cfg_tuple, cfg_obs, neutral = _G
+    nc = len(cfix)
+    # (a) per mux and select assignment, the other nearest muxes on a constant input (neutral,
+    # when known): the codes that show the fault through that mux (the dictionary);
+    # (b) per config, the select latches of every nearest mux as it loads them, the rest of
+    # the tile free: does it select a showing code; (c) per config, every latch as it loads.
     fixes, owner = [], []
     for m in near:
         ls = [b for b, _ in sel.get(m, ())]
+        on, ov = [], []
+        for m2 in near:
+            if m2 != m and neutral.get(m2) is not None:
+                on += [b for b, _ in sel[m2]]
+                ov += list(neutral[m2])
         for a in range(1 << len(ls)):
-            fixes.append(_Fix(ls, [(a >> j) & 1 for j in range(len(ls))]))
+            fixes.append(_Fix(ls + on, [(a >> j) & 1 for j in range(len(ls))] + ov))
             owner.append((m, tuple((a >> j) & 1 for j in range(len(ls)))))
     n_sel = len(fixes)
+    for c in range(nc if near else 0):
+        ns, vs = [], []
+        for m in near:
+            ns += [b for b, _ in sel.get(m, ())]
+            vs += list(cfg_tuple[c].get(m, ()))
+        fixes.append(_Fix(ns, vs))
+    nb = len(fixes)   # (c) from here
     st = ck.check(bit, pol, fixes=fixes + cfix)   # one CNF: the free solve, then under assumptions
     if st == "U":
         return fid, {"class": "untestable", "why": ck.why}
     if st == "C":
         return fid, {"class": "undecided"}
     hits, und = set(ck.hits), set(ck.undecided)
+    local = {k - nb for k in hits if k >= nb}
     if not near:
-        return fid, {"class": "outside mux trees", "local": sorted(k for k in hits)}
+        return fid, {"class": "outside mux trees", "local": sorted(local)}
     show = defaultdict(set)
     for k in hits:
         if k < n_sel:
             show[owner[k][0]].add(owner[k][1])
-    local = {k - n_sel for k in hits if k >= n_sel}
-    rec = {"mux": [], "sel": [], "obs": [], "local": sorted(local)}
-    for m in near:
-        rec["mux"].append([m, sorted(show[m])])
-    sel_c = sorted({c for c in range(len(cfix)) for m in near if cfg_tuple[c].get(m, ()) in show[m]})
-    obs_c = [c for c in sel_c if any(cfg_tuple[c].get(m, ()) in show[m] and m in cfg_obs[c] for m in near)]
+    sel_c = sorted(k - n_sel for k in hits if n_sel <= k < nb)
+    miss = [c for c in range(nc) if c not in set(sel_c)]
+    if len(near) > 1 and miss:   # (a) again, the other muxes as a config loads them that cannot show it
+        c0 = miss[0]
+        fixes, owner = [], []
+        for m in near:
+            ls = [b for b, _ in sel.get(m, ())]
+            on = [b for m2 in near if m2 != m for b, _ in sel.get(m2, ())]
+            ov = [v for m2 in near if m2 != m for v in cfg_tuple[c0].get(m2, ())]
+            for a in range(1 << len(ls)):
+                fixes.append(_Fix(ls + on, [(a >> j) & 1 for j in range(len(ls))] + ov))
+                owner.append((m, tuple((a >> j) & 1 for j in range(len(ls)))))
+        if ck.check(bit, pol, fixes=fixes) == "T":
+            show = defaultdict(set)
+            for k in ck.hits:
+                show[owner[k][0]].add(owner[k][1])
+    rec = {"mux": [[m, sorted(show[m])] for m in near], "local": sorted(local)}
+    obs_c = [c for c in sel_c if any(m in cfg_obs[c] for m in near)]
     rec["sel"], rec["obs"] = sel_c, obs_c
-    if not any(show.values()):
-        rec["class"] = "undecided" if any(k < n_sel for k in und) else "code never used"
+    if not sel_c:
+        rec["class"] = "undecided" if any(n_sel <= k < n_sel + nc for k in und) else "code never used"
     elif not obs_c:
         rec["class"] = "not observed"
     elif any(c in local for c in obs_c):
         rec["class"] = "vector / X"
-    elif any(c + n_sel in und for c in obs_c):
+    elif any(c + nb in und for c in obs_c):
         rec["class"] = "undecided"
     else:
-        rec["class"] = "reconvergence"
+        rec["class"] = "masked in the tile"
     return fid, rec
 
 
@@ -255,10 +290,17 @@ def gaps(spec, work: Path, run: Path, jobs: int = 2, limit: int | None = None) -
         else:
             n_map["inferred"] += 1
         maps[m] = cm
+    neutral = {}   # mux -> select values of a constant input (it passes no fault), when known
+    for m, cm in maps.items():
+        mt = fr.MM(mid[m])
+        inv_cm = {k: v for v, k in cm.items()}
+        k0 = next((k for k in range(mt.fan_in) if mt.inputs[k].kind == "const" and k in inv_cm), None)
+        if k0 is not None:
+            neutral[m] = inv_cm[k0]
     print(f"fabtest gaps: {len(und)} undetected faults of {len(rows)}, {len(idx)} configs; "
           f"{len(sel)} muxes with select latches ({n_map['inferred']} code maps inferred, "
-          f"{n_map['from configs only']} from the configs only); {len(sel_nets)} select latches "
-          f"({time.time() - t0:.0f} s)", flush=True)
+          f"{n_map['from configs only']} from the configs only, {len(neutral)} with a constant input); "
+          f"{len(sel_nets)} select latches ({time.time() - t0:.0f} s)", flush=True)
     # observed per config: the muxes at which the router model shows an item
     _G = (arr, data)
     with mp.get_context("fork").Pool(jobs) as pool:
@@ -274,7 +316,7 @@ def gaps(spec, work: Path, run: Path, jobs: int = 2, limit: int | None = None) -
         b = int(nl.net_bit[nets[r["id"]]])
         near = sorted(bit_of[mm] for mm in pk.nearest_muxes(nl, mux_of, b) if mm in bit_of)
         items.append((r["id"], b, int(r["polarity"]), near))
-    _G = (ck, cfix, sel, cfg_tuple, cfg_obs)
+    _G = (ck, cfix, sel, cfg_tuple, cfg_obs, neutral)
     with mp.get_context("fork").Pool(jobs) as pool:
         res = dict(pool.imap_unordered(_one, items, chunksize=16))
     _G = None
@@ -309,4 +351,6 @@ def gaps(spec, work: Path, run: Path, jobs: int = 2, limit: int | None = None) -
         if cls[k]:
             L.append(f"  {k:20s} {cls[k]:6d}  " + ", ".join(f"{p} {n[k]}" for p, n in sorted(by_part.items(),
                                                                                          key=lambda x: -x[1][k]) if n[k]))
+    no_local = sum(1 for v in res.values() if v["class"] == "outside mux trees" and not v.get("local"))
+    L.append(f"  outside mux trees with no config that can show it in its tile: {no_local} of {cls['outside mux trees']}")
     return "\n".join(L) + "\n"
