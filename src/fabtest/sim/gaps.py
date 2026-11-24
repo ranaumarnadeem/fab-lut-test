@@ -1,0 +1,312 @@
+"""fabtest gaps: why the undetected faults of a run are missed (a fault dictionary).
+
+Per undetected fault of the run's fault simulation (any D counts as detected; drop mode
+works), one CNF on its tile window (untestable.Checker) and many solves under assumptions
+on it:
+
+  1. the free check: U (proven untestable) or C (not decided) end it;
+  2. its nearest switch-matrix muxes (pack.nearest_muxes): none, the fault is outside the
+     mux trees (LUT, flop, carry, memory or IO logic);
+  3. per mux, one solve per assignment of its select latches (the rest of the window free):
+     the select codes that can show the fault locally;
+  4. per loaded config, the select latches it loads (kernel dump at the end of its
+     stimulus): does it select a showing code; the router model (fab_router.grade_as_driven)
+     says whether that config shows any item at the mux, i.e. its output is observed with
+     a toggling input; and one solve with every config latch of the window fixed to that
+     config: can the config show the fault in the tile at all.
+
+Classes (the first that applies):
+  untestable        free check UNSAT (proof)
+  undecided         free check over the conflict budget, or every deciding solve over it
+  outside mux trees no switch-matrix mux in the fault's first forward level
+  code never used   no loaded config selects a code that can show it
+  not observed      a config selects a showing code, none of those observes the mux output
+  reconvergence     selected and observed, but with that config's latches fixed the tile
+                    masks the fault (another setting of the tile hides it)
+  vector / X        selected, observed and locally testable in some config: the vectors,
+                    the timing (chain depth, the pulse) or X keep it undetected
+
+Select latches of a mux: the config latches of its tile whose forward cone (combinational
+cells of the tile instance, stopping at switch-matrix outputs) reaches that mux only, the
+ceil(log2 fan_in) closest to it. Their bit order and polarity are inferred from the loaded
+configs' codes and dumped values (a latch whose value is bit i of the code, or its
+complement, in every config); a mux where that fails keeps its codes as seen in the configs
+only. run/gaps.json: classes, per part, and per fault the showing codes (pack --weights
+dict reads them), keyed by the configs and the netlist.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import numpy as np
+
+LATCH, DFF = 4, 5
+MAX_DEPTH = 16   # gate levels from a select latch to its mux output
+CLASSES = ("untestable", "undecided", "outside mux trees", "code never used", "not observed",
+           "reconvergence", "vector / X")
+
+
+def select_latches(nl, mux_of: dict) -> dict:
+    """mux bit -> [(latch net, depth)] of its select latches (module docstring)."""
+    from fabtest.patterns.config import fab_router as fr
+    inst = [n.split(".", 1)[0] for n in nl.cell_names]
+    own = defaultdict(list)
+    for k, c in enumerate(nl.store):
+        if not nl.store_is_latch[k]:
+            continue
+        b = int(nl.out[c])
+        i0 = inst[c]
+        hit: dict = {}
+        front, seen = [b], {b}
+        for d in range(MAX_DEPTH):
+            nxt = []
+            for n in front:
+                for r in nl.rd_idx[nl.rd_off[n]:nl.rd_off[n + 1]]:
+                    r = int(r)
+                    if nl.type[r] >= LATCH or inst[r] != i0:
+                        continue
+                    o = int(nl.out[r])
+                    if o in mux_of:
+                        hit.setdefault(o, d + 1)
+                        continue
+                    if o not in seen:
+                        seen.add(o)
+                        nxt.append(o)
+            front = nxt
+            if len(hit) > 1 or not front:
+                break
+        if len(hit) == 1:
+            m, d = next(iter(hit.items()))
+            own[m].append((b, d))
+    out = {}
+    for m, ls in own.items():
+        t, o = mux_of[m]
+        mt = fr.MM((t, o))
+        want = math.ceil(math.log2(mt.fan_in)) if mt.fan_in > 1 and mt.model != "direct" else 0
+        out[m] = sorted(sorted(ls, key=lambda x: (x[1], x[0]))[:want])
+    return out
+
+
+def dump_latches(nl, st, latch_nets: np.ndarray) -> np.ndarray:
+    """Values (0 / 1 / 2 = X) of latch_nets at the end of stimulus st (kernel dump)."""
+    from fabtest.sim.fastsim import fastsim
+    eng = fastsim.Engine(nl, [st], W=1, limit_factor=200)
+    h = np.zeros(nl.n_nets, dtype=np.uint64)
+    lo = np.zeros(nl.n_nets, dtype=np.uint64)
+    eng.lib.set_dump(fastsim._p(h), fastsim._p(lo))
+    try:
+        eng.run_one([], 0)
+    finally:
+        eng.lib.set_dump(None, None)
+    h1, l1 = (h & np.uint64(1)).astype(np.int8), (lo & np.uint64(1)).astype(np.int8)
+    v = np.where(h1 & l1, 2, np.where(h1, 1, 0)).astype(np.int8)
+    return v[latch_nets]
+
+
+def code_map(codes: list[int], vals: list[tuple], n_bits: int, fan_in: int) -> dict | None:
+    """Select-latch values -> code for every code < fan_in, when each latch is bit i of the
+    code (or its complement) in every config (codes / vals: per config); None otherwise."""
+    if not n_bits:
+        return {(): 0}
+    pick = []
+    for j in range(n_bits):
+        cand = [(i, inv) for i in range(n_bits) for inv in (0, 1)
+                if all(v[j] == ((k >> i) & 1) ^ inv for k, v in zip(codes, vals))]
+        if len(cand) != 1:
+            return None
+        pick.append(cand[0])
+    if len({i for i, _ in pick}) != n_bits:
+        return None
+    out = {}
+    for k in range(fan_in):
+        out[tuple(((k >> i) & 1) ^ inv for i, inv in pick)] = k
+    return out
+
+
+_G = None   # (checker, per-config fix arrays, the select data) for the forked workers
+
+
+class _Fix:
+    """A fix array of the free nets: the given nets fixed, every other net free (2)."""
+
+    def __init__(self, nets, vals):
+        self.d = dict(zip(nets, vals))
+
+    def __getitem__(self, idx):
+        return np.array([self.d.get(int(i), 2) for i in idx], dtype=np.int8)
+
+
+def _one(item):
+    """Classify one fault (worker)."""
+    fid, bit, pol, near = item
+    ck, cfix, sel, cfg_tuple, cfg_obs = _G
+    # per mux: the select assignments that can show the fault (then one solve per config)
+    fixes, owner = [], []
+    for m in near:
+        ls = [b for b, _ in sel.get(m, ())]
+        for a in range(1 << len(ls)):
+            fixes.append(_Fix(ls, [(a >> j) & 1 for j in range(len(ls))]))
+            owner.append((m, tuple((a >> j) & 1 for j in range(len(ls)))))
+    n_sel = len(fixes)
+    st = ck.check(bit, pol, fixes=fixes + cfix)   # one CNF: the free solve, then under assumptions
+    if st == "U":
+        return fid, {"class": "untestable", "why": ck.why}
+    if st == "C":
+        return fid, {"class": "undecided"}
+    hits, und = set(ck.hits), set(ck.undecided)
+    if not near:
+        return fid, {"class": "outside mux trees", "local": sorted(k for k in hits)}
+    show = defaultdict(set)
+    for k in hits:
+        if k < n_sel:
+            show[owner[k][0]].add(owner[k][1])
+    local = {k - n_sel for k in hits if k >= n_sel}
+    rec = {"mux": [], "sel": [], "obs": [], "local": sorted(local)}
+    for m in near:
+        rec["mux"].append([m, sorted(show[m])])
+    sel_c = sorted({c for c in range(len(cfix)) for m in near if cfg_tuple[c].get(m, ()) in show[m]})
+    obs_c = [c for c in sel_c if any(cfg_tuple[c].get(m, ()) in show[m] and m in cfg_obs[c] for m in near)]
+    rec["sel"], rec["obs"] = sel_c, obs_c
+    if not any(show.values()):
+        rec["class"] = "undecided" if any(k < n_sel for k in und) else "code never used"
+    elif not obs_c:
+        rec["class"] = "not observed"
+    elif any(c in local for c in obs_c):
+        rec["class"] = "vector / X"
+    elif any(c + n_sel in und for c in obs_c):
+        rec["class"] = "undecided"
+    else:
+        rec["class"] = "reconvergence"
+    return fid, rec
+
+
+def _grade(c):
+    from fabtest.patterns.config import fab_router as fr
+    arr, data = _G
+    sels = {t: dict(data["configs"][c][arr.tn(t)]) for t in arr.tiles}
+    return c, {(t, o) for (t, o, _k), v in fr.grade_as_driven(arr, sels).items() if v}
+
+
+def gaps(spec, work: Path, run: Path, jobs: int = 2, limit: int | None = None) -> str:
+    """The fault dictionary and the miss classes of a run (module docstring): run/gaps.json,
+    and the class table (returned). limit: only the first N undetected faults (a smoke)."""
+    global _G
+    from fabtest import pipeline, synth
+    from fabtest.patterns.config import fab_router as fr
+    from fabtest.patterns.config import pack as pk
+    from fabtest.sim import untestable as ut
+    from fabtest.sim.fastsim import fastsim
+    t0 = time.time()
+    fdir = run / "faultsim"
+    rows = pipeline._rows(fdir)
+    if not rows:
+        raise SystemExit("fabtest gaps: no fault simulation results (run faultsim first)")
+    pipeline._same_netlist(work, fdir, "gaps")
+    cols = [c for c in rows[0] if c not in ("id", "path", "polarity")]
+    und = [r for r in rows if not any(r[c] == "D" for c in cols)]
+    if limit:
+        und = und[:limit]
+    nets = {r["id"]: None for r in und}
+    with (work / "synth" / "faults.csv").open() as fh:
+        for f in csv.DictReader(fh):
+            if f["id"] in nets:
+                nets[f["id"]] = f["net"]
+    data = json.loads((run / "configs.json").read_text())
+    kept = json.loads((fdir / "configs.json").read_text())["kept"]
+    idx = [int(n[2:]) for n in kept]
+    nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    arr = pipeline.model(spec)
+    pipeline.apply_caps(arr, spec)
+    fr.Graph(arr)   # fr.MM (mux models) of this array
+    mux_of = pk.mux_nets(nl)
+    sel = select_latches(nl, mux_of)
+    mid = {m: mux_of[m] for m in mux_of}   # bit -> (tile, mux)
+    # per config: its select-latch values per mux, and every latch value (the per-config fixes)
+    from fabtest.sim import stimuli as rf
+    latch = np.array(sorted(int(nl.out[c]) for k, c in enumerate(nl.store) if nl.store_is_latch[k]), dtype=np.int64)
+    sel_nets = sorted({b for ls in sel.values() for b, _ in ls})
+    pos = {int(b): j for j, b in enumerate(latch)}
+    cfix, cfg_tuple = [], []
+    for c in idx:
+        st = rf.build_stim(arr, data, c)
+        v = dump_latches(nl, st, latch)
+        fx = np.full(nl.n_nets, 2, dtype=np.int8)
+        fx[latch] = v
+        cfix.append(fx)
+        cfg_tuple.append({m: tuple(int(v[pos[b]]) for b, _ in ls) for m, ls in sel.items()})
+    # code maps per mux from the configs' codes
+    maps, n_map = {}, Counter()
+    for m, ls in sel.items():
+        t, o = mid[m]
+        mt = fr.MM((t, o))
+        codes = [data["configs"][c][arr.tn(t)].get(o, 0) for c in idx]
+        vals = [cfg_tuple[j][m] for j in range(len(idx))]
+        cm = code_map(codes, vals, len(ls), mt.fan_in)
+        if cm is None:
+            cm = {v: k for k, v in zip(codes, vals)}
+            n_map["from configs only"] += 1
+        else:
+            n_map["inferred"] += 1
+        maps[m] = cm
+    print(f"fabtest gaps: {len(und)} undetected faults of {len(rows)}, {len(idx)} configs; "
+          f"{len(sel)} muxes with select latches ({n_map['inferred']} code maps inferred, "
+          f"{n_map['from configs only']} from the configs only); {len(sel_nets)} select latches "
+          f"({time.time() - t0:.0f} s)", flush=True)
+    # observed per config: the muxes at which the router model shows an item
+    _G = (arr, data)
+    with mp.get_context("fork").Pool(jobs) as pool:
+        got = dict(pool.imap_unordered(_grade, idx))
+    cfg_obs = []
+    bit_of = {v: k for k, v in mid.items()}
+    for c in idx:
+        cfg_obs.append({bit_of[i] for i in got[c] if i in bit_of})
+    print(f"  {len(idx)} configs graded ({time.time() - t0:.0f} s)", flush=True)
+    ck = ut.Checker(nl)
+    items = []
+    for r in und:
+        b = int(nl.net_bit[nets[r["id"]]])
+        near = sorted(bit_of[mm] for mm in pk.nearest_muxes(nl, mux_of, b) if mm in bit_of)
+        items.append((r["id"], b, int(r["polarity"]), near))
+    _G = (ck, cfix, sel, cfg_tuple, cfg_obs)
+    with mp.get_context("fork").Pool(jobs) as pool:
+        res = dict(pool.imap_unordered(_one, items, chunksize=16))
+    _G = None
+    part = {r["id"]: pipeline.part_of(spec, r["path"]) for r in und}
+    cls = Counter(v["class"] for v in res.values())
+    by_part = defaultdict(Counter)
+    for fid, v in res.items():
+        by_part[part[fid]][v["class"]] += 1
+    out = {}
+    for fid, v in res.items():
+        e = {"class": v["class"], "part": part[fid]}
+        if "mux" in v:
+            e["codes"] = []
+            for m, ts in v["mux"]:
+                t, o = mid[m]
+                ks = sorted({maps[m].get(tuple(x), -1) for x in ts})
+                e["codes"].append([arr.tn(t), o, ks])
+            e["sel"] = [kept[j] for j in v["sel"]]
+            e["obs"] = [kept[j] for j in v["obs"]]
+        if "local" in v:
+            e["local"] = [kept[j] for j in v["local"]]
+        out[fid] = e
+    meta = {"configs": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
+            "netlist": synth.netlist_key(work), "faults_sampled": len(rows), "undetected": len(und),
+            "kept": kept, "classes": dict(cls), "by_part": {k: dict(v) for k, v in by_part.items()},
+            "maps": dict(n_map), "seconds": round(time.time() - t0)}
+    from fabtest.util import atomic_write_text
+    atomic_write_text(run / "gaps.json", json.dumps({**meta, "faults": out}, indent=0))
+    L = [f"fabtest gaps: {len(und)} undetected of {len(rows)} sampled faults, {len(idx)} configs "
+         f"({time.time() - t0:.0f} s) -> {run / 'gaps.json'}"]
+    for k in CLASSES:
+        if cls[k]:
+            L.append(f"  {k:20s} {cls[k]:6d}  " + ", ".join(f"{p} {n[k]}" for p, n in sorted(by_part.items(),
+                                                                                         key=lambda x: -x[1][k]) if n[k]))
+    return "\n".join(L) + "\n"

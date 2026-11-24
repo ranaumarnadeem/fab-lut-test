@@ -838,14 +838,18 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
 
 def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = None, time_limit: float = 300,
          types: list[str] | None = None, jobs: int = 4, solver: str = "cpsat", kinds=("mux",),
-         opts: dict | None = None) -> Path:
+         opts: dict | None = None, weights: str | None = None, order: str = "weight") -> Path:
     """n_configs more configs for the faults the run's fault simulation leaves undetected
     (fault-targeted bin packing, patterns.config.pack; types: only faults of these tile types).
     The new configs take the options of the run's last pass (pass_opts: chains, SR pulse,
     mem-init, --opt), opts on top of them; the new pass entry records them.
     The new run <run>_p<k> holds the run's configs and the new ones; its fault simulation is
     the run's, with columns of the new configs added (only they are simulated). The new run is
-    never the run itself or another run (only an earlier packing of this run is replaced)."""
+    never the run itself or another run (only an earlier packing of this run is replaced).
+    A drop-mode fault simulation (faultsim --drop, with cfg_shas) is appended to instead:
+    the new configs only on the sampled faults the run leaves undetected. weights: a
+    fabtest gaps JSON (the fault dictionary: pack.fault_weights codes=); order / solver
+    "hint": pack._solve."""
     from fabtest import config
     from fabtest.patterns.config import fab_router as fr
     from fabtest.patterns.config import pack as pk
@@ -889,7 +893,9 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
     print(f"fabtest pack: {len(data['configs'])} configs, {len(und)} of {len(rows)} sampled faults undetected"
           + (f" in {', '.join(types)}" if types else ""), flush=True)
-    new, log, info = pk.pack(ff, data["configs"], nl, und, n_configs, time_limit, jobs, solver=solver, kinds=kinds)
+    codes = pk.load_codes(ff, weights) if weights else None
+    new, log, info = pk.pack(ff, data["configs"], nl, und, n_configs, time_limit, jobs, solver=solver, kinds=kinds,
+                             codes=codes, order=order)
     if out.exists():
         shutil.rmtree(out)   # an earlier packing of this run: made again from the run
     (out / "faultsim").mkdir(parents=True)
@@ -902,6 +908,22 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
                              **({"sr_pulse": 1} if fr.SR_PULSE else {}), **({"mem_init": 1} if fr.MEM_INIT else {}),
                              **({"opts": dict(fr.OPTS)} if fr.OPTS else {})}],
         "packed_from": str(run)}, indent=0))
+    if meta.get("drop") and "cfg_shas" in meta:   # drop mode: appended, the new configs on the undetected faults
+        for p in [*chunks, fdir / "sample.json", fdir / "configs.json"]:
+            shutil.copy(p, out / "faultsim" / p.name)
+        faultsim(spec, work, out, meta["n"], meta["seed"], meta["chunk"], jobs, drop=True, ff=ff, nl=nl)
+        rows2 = _rows(out / "faultsim")
+        names = [c for c in rows2[0] if c not in ("id", "path", "polarity") and c not in cols]
+        got = sum(1 for r in rows2 if any(r[c] == "D" for c in names))
+        cov0 = sum(any(r[c] == "D" for c in cols) for r in rows)
+        info.update({"from": str(run), "configs": len(new), "detected_before": cov0, "newly_detected": got,
+                     "sampled": len(rows), "seconds": round(time.time() - t0), "drop_append": True,
+                     **({"weights": str(weights)} if weights else {}), **({"order": order} if order != "weight" else {})})
+        atomic_write_text(out / "pack.json", json.dumps(info, indent=0))
+        print(f"fabtest pack: {len(new)} configs packed, {got} of {len(und)} undetected faults now detected; "
+              f"sample {100 * cov0 / len(rows):.2f}% -> {100 * (cov0 + got) / len(rows):.2f}% "
+              f"({time.time() - t0:.0f} s) -> {out}", flush=True)
+        return out
     # fault simulation of the new configs only, on the run's sample
     idx = list(range(len(data["configs"]), len(data["configs"]) + len(new)))
     stims = _stims(spec, out / "configs.json", only=idx)

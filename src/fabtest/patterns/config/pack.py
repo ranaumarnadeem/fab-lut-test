@@ -117,11 +117,15 @@ def nearest_muxes(nl, mux_of: dict, bit: int, pins=None, flops=None) -> set:
     return set()
 
 
-def fault_weights(nl, g, faults, kinds=("mux",)) -> tuple[dict, dict]:
+def fault_weights(nl, g, faults, kinds=("mux",), codes: dict | None = None) -> tuple[dict, dict]:
     """(target, code) -> weight (each fault 1, over its nearest targets, each mux over its
     codes) and a count of mapped / unmapped faults (and of those with a carry or EN / SR
     target). kinds: see the module docstring; with ensr an EN / SR mux takes only its
-    non-constant codes."""
+    non-constant codes. codes (pack --weights dict, fabtest gaps): fault id -> {mux id: the
+    codes that can show it}; such a fault's share of a mux goes to those of its codes only
+    (uniform when the dictionary has none for that mux), a fault proven untestable gets none."""
+    if codes is not None:
+        return _dict_weights(nl, g, faults, kinds, codes)
     mux_of = mux_nets(nl)
     pins, flops = lut_pins(nl, g, kinds) if {"carry", "ensr"} & set(kinds) else (None, None)
     wm: dict = defaultdict(float)
@@ -152,6 +156,66 @@ def fault_weights(nl, g, faults, kinds=("mux",)) -> tuple[dict, dict]:
         for k in ks:
             w[(i, k)] = v / len(ks)
     return w, stat
+
+
+def _codes_ok(g, i, kinds) -> list:
+    return [k for k in range(fr.MM(i).fan_in) if not g.forbidden(i, k)
+            and not ("ensr" in kinds and ENSR_RE.match(i[1]) and g.src(i, k) is None)]
+
+
+def _dict_weights(nl, g, faults, kinds, codes: dict) -> tuple[dict, dict]:
+    """fault_weights with the fault dictionary (codes): per fault, its share of each nearest
+    target over the codes that can show it."""
+    mux_of = mux_nets(nl)
+    pins, flops = lut_pins(nl, g, kinds) if {"carry", "ensr"} & set(kinds) else (None, None)
+    w: dict = defaultdict(float)
+    stat = {"mapped": 0, "unmapped": 0, "carry": 0, "ensr": 0, "dict": 0, "untestable": 0}
+    for f in faults:
+        d = codes.get(f["id"])
+        if d == "untestable":
+            stat["untestable"] += 1
+            continue
+        near = nearest_muxes(nl, mux_of, int(nl.net_bit[f["net"]]), pins, flops)
+        hit = {i for i in near if not is_ci(i) and i in g.pos and fr.MM(i).model != "direct"}
+        if "mux" not in kinds:
+            hit = {i for i in hit if ENSR_RE.match(i[1])} if "ensr" in kinds else set()
+        if "carry" in kinds:
+            hit |= {i for i in near if is_ci(i) and (i[0], i[1][4:]) in g.ci_ok}
+            for t, o in near:   # as fault_weights: a netlist keeping the switch-matrix name of a Ci
+                m = None if is_ci((t, o)) else CI_RE.match(o)
+                if m and (t, o) in g.pos and fr.MM((t, o)).model == "direct" and (t, m.group(1)) in g.ci_ok:
+                    hit.add((t, f"__ci{m.group(1)}"))
+        stat["mapped" if hit else "unmapped"] += 1
+        stat["carry"] += any(is_ci(i) for i in hit)
+        stat["ensr"] += "ensr" in kinds and any(ENSR_RE.match(i[1]) for i in hit if not is_ci(i))
+        used = False
+        for i in hit:
+            share = 1 / len(hit)
+            if is_ci(i):
+                w[(i, 1)] += share
+                continue
+            ks = _codes_ok(g, i, kinds)
+            show = [k for k in (d or {}).get(i, ()) if k in ks]
+            used |= bool(show)
+            for k in show or ks:
+                w[(i, k)] += share / len(show or ks)
+        stat["dict"] += used
+    return dict(w), stat
+
+
+def load_codes(arr, gaps_json) -> dict:
+    """fabtest gaps' run/gaps.json -> fault id -> {mux id: codes that show it} (or
+    "untestable"), for fault_weights(codes=)."""
+    import json
+    inv = {arr.tn(t): t for t in arr.tiles}
+    d = json.loads(open(gaps_json).read())["faults"]
+    out = {}
+    for fid, e in d.items():
+        if e["class"] == "untestable":
+            out[fid] = "untestable"
+        elif e.get("codes"):
+            out[fid] = {(inv[tn], o): [k for k in ks if k >= 0] for tn, o, ks in e["codes"] if tn in inv}
+    return out
 
 
 def _clone(c):
@@ -215,9 +279,58 @@ def _grade(c: int) -> dict:
     return fr.grade_as_driven(arr, {t: dict(prior[c][arr.tn(t)]) for t in arr.tiles})
 
 
-def _solve(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsat") -> tuple[list, str]:
+def _greedy(cand: dict, weight, K: int, order: str = "weight") -> list:
+    """Greedy first fit; order "rarity": targets with candidates on fewer backbones first,
+    then by weight (else by weight only, as _solve's greedy)."""
+    rar: dict = defaultdict(int)
+    for key, _b in cand:
+        rar[key] += 1
+    keyf = (lambda kb: (rar[kb[0]], -weight(kb[0]))) if order == "rarity" else (lambda kb: -weight(kb[0]))
+    bins = [dict() for _ in range(K)]
+    out = [[] for _ in range(K)]
+    done = set()
+    for (key, b) in sorted(cand, key=keyf):
+        if key in done:
+            continue
+        r = cand[(key, b)]
+        if all(bins[b].get(m, c) == c for m, c in r.items()):
+            bins[b].update(r)
+            out[b].append(key)
+            done.add(key)
+    return out
+
+
+def _objective(cand: dict, weight, out: list) -> int:
+    """The CP-SAT objective of a solution: the rounded weight of every (mux, code) its routes set."""
+    got = {mc for b, keys in enumerate(out) for key in keys for mc in cand[(key, b)].items()}
+    return sum(int(round(weight(mc))) for mc in got)
+
+
+def _solve(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsat", order: str = "weight",
+           jobs: int = 4) -> tuple[list, str]:
     """cand: (target, bin) -> {mux: code}. Bins of targets: CP-SAT (solver="cpsat", when
-    OR-Tools is installed), else greedy first fit (by weight)."""
+    OR-Tools is installed), else greedy first fit (by weight). solver="hint": greedy first fit
+    (order: _greedy), then CP-SAT started from it (AddHint, min(jobs, 2) workers); the better
+    of the two by the CP-SAT objective is kept."""
+    if solver == "hint":
+        g = _greedy(cand, weight, K, order)
+        og = _objective(cand, weight, g)
+        try:
+            from ortools.sat.python import cp_model  # noqa: F401
+        except ImportError:
+            return g, f"greedy first fit ({order}; OR-Tools not installed), objective {og}"
+        c, how = _solve_cp(cand, weight, K, time_limit, "cpsat", hint=g, workers=max(1, min(jobs, 2)))
+        oc = _objective(cand, weight, c)
+        if oc > og:
+            return c, f"{how}; greedy ({order}) {og}: CP-SAT kept"
+        return g, f"{how}; greedy ({order}) {og} kept"
+    if solver == "greedy" and order != "weight":
+        return _greedy(cand, weight, K, order), f"greedy first fit ({order})"
+    return _solve_cp(cand, weight, K, time_limit, solver)
+
+
+def _solve_cp(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsat", hint=None,
+              workers: int = 4) -> tuple[list, str]:
     cp_model = None
     if solver == "cpsat":
         try:
@@ -269,9 +382,12 @@ def _solve(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsat")
             mdl.AddBoolOr(vs).OnlyEnforceIf(cov)
             obj.append(w * cov)
     mdl.Maximize(sum(obj))
+    if hint is not None:   # solver "hint": start from the greedy solution
+        for (key, b), v in x.items():
+            mdl.AddHint(v, key in hint[b])
     sol = cp_model.CpSolver()
     sol.parameters.max_time_in_seconds = time_limit
-    sol.parameters.num_workers = 4
+    sol.parameters.num_workers = workers
     st = sol.Solve(mdl)
     if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return [[] for _ in range(K)], f"CP-SAT {sol.StatusName(st)}"
@@ -284,9 +400,14 @@ def _solve(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsat")
 
 def pack(arr: fabric.Array, prior: list, nl, faults: list, K: int, time_limit: float = 300,
          jobs: int = 4, max_targets: int = 4000, verbose: bool = True, solver: str = "cpsat",
-         kinds=("mux",)):
+         kinds=("mux",), open_work: dict | None = None, codes: dict | None = None, order: str = "weight",
+         bias0: int | None = None):
     """K configs after the prior ones (selects per tile name) for the undetected faults.
-    kinds: target kinds (KINDS, module docstring). Returns (configs, log, info)."""
+    kinds: target kinds (KINDS, module docstring). Returns (configs, log, info).
+    open_work (fabtest tail): the router items still open after the prior configs, carried
+    between rounds instead of grading every prior config again (updated in place by the new
+    configs). codes: fault_weights(codes=); order / solver "hint": _solve; bias0: the bias
+    of the first new config (default len(prior))."""
     global _JOB
     t0 = time.time()
     bad = set(kinds) - set(KINDS)
@@ -294,25 +415,26 @@ def pack(arr: fabric.Array, prior: list, nl, faults: list, K: int, time_limit: f
         raise SystemExit(f"fabtest pack: target kinds are {', '.join(KINDS)} (got {', '.join(sorted(bad)) or 'none'})")
     ensr = "ensr" in kinds
     g = fr.Graph(arr, carry="carry" in kinds, ensr=ensr)
-    reach = g.reachable()
-    open_work = {(t, o, k): fabric.work_items_m(fr.MM((t, o)), k) for t, o in g.ids if (t, o) in reach
-                 for k in range(fr.MM((t, o)).fan_in) if not g.forbidden((t, o), k)}
-    _JOB = (arr, prior)
-    with mp.get_context("fork").Pool(jobs) as pool:
-        for shown in pool.imap_unordered(_grade, range(len(prior))):
-            for key, items in shown.items():
-                if key in open_work:
-                    open_work[key] -= items
+    if open_work is None:
+        reach = g.reachable()
+        open_work = {(t, o, k): fabric.work_items_m(fr.MM((t, o)), k) for t, o in g.ids if (t, o) in reach
+                     for k in range(fr.MM((t, o)).fan_in) if not g.forbidden((t, o), k)}
+        _JOB = (arr, prior)
+        with mp.get_context("fork").Pool(jobs) as pool:
+            for shown in pool.imap_unordered(_grade, range(len(prior))):
+                for key, items in shown.items():
+                    if key in open_work:
+                        open_work[key] -= items
     if verbose:
         print(f"  {len(prior)} prior configs graded: {sum(len(v) for v in open_work.values())} router items open "
               f"({time.time() - t0:.0f} s)", flush=True)
-    fw, stat = fault_weights(nl, g, faults, kinds)
+    fw, stat = fault_weights(nl, g, faults, kinds, codes=codes)
     targets = sorted(fw, key=lambda ik: -fw[ik])[:max_targets]
     if verbose:
         extra = "".join(f", {stat[k]} with a {k} target" for k in ("carry", "ensr") if k in kinds)
         print(f"  {len(faults)} undetected faults: {stat['mapped']} mapped to {len({i for i, _ in fw})} targets"
               f"{extra}, {len(targets)} target codes ({time.time() - t0:.0f} s)", flush=True)
-    idx0 = len(prior)
+    idx0 = len(prior) if bias0 is None else bias0
     _JOB = (g, open_work, targets, tuple(kinds))
     cand = {}
     with mp.get_context("fork").Pool(min(jobs, K)) as pool:
@@ -339,7 +461,7 @@ def pack(arr: fabric.Array, prior: list, nl, faults: list, K: int, time_limit: f
 
     def weight(ik):
         return 1000 * fw.get(ik, 0) + len(open_work.get((*ik[0], ik[1]), ()))
-    bins, how = _solve(cand, weight, K, time_limit, solver)
+    bins, how = _solve(cand, weight, K, time_limit, solver, order, jobs)
     if verbose:
         print(f"  {how}: {[len(b) for b in bins]} routes per config ({time.time() - t0:.0f} s)", flush=True)
     configs, log = [], []
