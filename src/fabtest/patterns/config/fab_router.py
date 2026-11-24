@@ -53,6 +53,17 @@ SR_PULSE = int(os.environ.get("FABTEST_SRP", "0") or 0)
 # meanwhile. A pad has one such role per config (later BlockRAMs take other pads).
 MEM_INIT = int(os.environ.get("FABTEST_MEMINIT", "0") or 0)
 MEM_INIT_N = 8
+# fabtest route / pack --opt KEY[=VAL] (pipeline.route / pack set it per call): experiment
+# options, every one off when not given; read through opt(). What the fault simulation must
+# apply goes into the config's own sels as a "__" marker (as "__rst", "__ini"), never from here.
+#   idx0=N    bias offset of the new configs (pipeline.route; neutral replicates: multiples of 1152)
+OPTS: dict = {}
+
+
+def opt(key: str, default=0):
+    """Route option key (OPTS, --opt), default when not given."""
+    return OPTS.get(key, default)
+
 BACK_MAX_POP = 4000   # backward search cap (nets popped)
 BIDIR_STATS = defaultdict(int)   # drive_input: already driven / routed / failed
 CBITS_PATTERN = [0x0F, 0xF0, 0x33, 0xCC, 0x55, 0xAA]   # W_IO Config_access bits per config

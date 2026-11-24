@@ -108,20 +108,25 @@ def apply_caps(ff, spec) -> None:
 
 
 def route(spec, run: Path, n_configs: int, chains: int = 2, extend: bool = False, ff=None,
-          sr_pulse: bool = False, mem_init: bool = False) -> Path:
+          sr_pulse: bool = False, mem_init: bool = False, opts: dict | None = None) -> Path:
+    """Route n_configs configs into run/configs.json (extend: after the run's configs). opts:
+    experiment options (--opt, fab_router.OPTS), recorded in the new pass entry when given."""
     from fabtest.patterns.config import fab_router as fr
     out = run / "configs.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     ff = ff or model(spec)
     apply_caps(ff, spec)
     fr.CHAINS = chains
+    fr.OPTS = dict(opts or {})
     if sr_pulse or mem_init:
         fr.SR_PULSE = 1   # the LUT flops' SR from a pad, 1 in the first vector only
     if mem_init:
         fr.MEM_INIT = 1   # BlockRAM words written in the first vectors, the SR pulse after them
-    opts = {"sr_pulse": 1} if fr.SR_PULSE else {}
+    popts = {"sr_pulse": 1} if fr.SR_PULSE else {}   # the pass entry's options
     if fr.MEM_INIT:
-        opts["mem_init"] = 1
+        popts["mem_init"] = 1
+    if fr.OPTS:
+        popts["opts"] = dict(fr.OPTS)
     prior, plog, ppass = [], [], []
     if extend and out.exists():
         d = json.loads(out.read_text())
@@ -131,11 +136,11 @@ def route(spec, run: Path, n_configs: int, chains: int = 2, extend: bool = False
 
     def save(cs, lg, total, left):   # chains: of the last pass (passes: every pass)
         atomic_write_text(out, json.dumps({"configs": prior + cs, "log": plog + lg, "chains": chains,
-                                           "passes": ppass + [{"configs": len(cs), "chains": chains, **opts}],
+                                           "passes": ppass + [{"configs": len(cs), "chains": chains, **popts}],
                                            "items": {"total": total, "shown": total - left}}, indent=0))
     configs, open_work, total, log, _ = fr.route_all(ff, n_configs, prior=prior or None,
                                                      seed=lambda cfg, b: fr.backbone(cfg, b),
-                                                     idx0=len(prior), checkpoint=save)
+                                                     idx0=len(prior) + int(fr.opt("idx0")), checkpoint=save)
     done = total - sum(len(v) for v in open_work.values())
     save(configs, log, total, total - done)
     print(f"fabtest route: {len(prior) + len(configs)} configs, {done} of {total} items "
@@ -570,9 +575,11 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
 
 
 def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = None, time_limit: float = 300,
-         types: list[str] | None = None, jobs: int = 4, solver: str = "cpsat", kinds=("mux",)) -> Path:
+         types: list[str] | None = None, jobs: int = 4, solver: str = "cpsat", kinds=("mux",),
+         opts: dict | None = None) -> Path:
     """n_configs more configs for the faults the run's fault simulation leaves undetected
-    (fault-targeted bin packing, patterns.config.pack; types: only faults of these tile types).
+    (fault-targeted bin packing, patterns.config.pack; types: only faults of these tile types;
+    opts: experiment options, fab_router.OPTS, recorded in the new pass entry when given).
     The new run <run>_p<k> holds the run's configs and the new ones; its fault simulation is
     the run's, with columns of the new configs added (only they are simulated). The new run is
     never the run itself or another run (only an earlier packing of this run is replaced)."""
@@ -610,6 +617,7 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     ff = model(spec)
     apply_caps(ff, spec)
     fr.CHAINS = data.get("chains") or 2
+    fr.OPTS = dict(opts or {})
     nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
     print(f"fabtest pack: {len(data['configs'])} configs, {len(und)} of {len(rows)} sampled faults undetected"
           + (f" in {', '.join(types)}" if types else ""), flush=True)
@@ -622,7 +630,8 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     passes = data.get("passes") or [{"configs": len(data["configs"]), "chains": data.get("chains")}]
     atomic_write_text(out / "configs.json", json.dumps({
         "configs": data["configs"] + new, "log": (data.get("log") or []) + log, "chains": fr.CHAINS,
-        "passes": passes + [{"configs": len(new), "chains": fr.CHAINS, "packed": True}],
+        "passes": passes + [{"configs": len(new), "chains": fr.CHAINS, "packed": True,
+                             **({"opts": dict(fr.OPTS)} if fr.OPTS else {})}],
         "packed_from": str(run)}, indent=0))
     # fault simulation of the new configs only, on the run's sample
     idx = list(range(len(data["configs"]), len(data["configs"]) + len(new)))

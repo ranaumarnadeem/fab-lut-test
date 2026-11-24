@@ -7,6 +7,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check).
   python3 -m fabtest info <work dir> [--bels]
   python3 -m fabtest synth <work dir> [--jobs 4]
   python3 -m fabtest route <work dir> [--run NAME] [--configs 24] [--chains 2] [--extend]
+                           [--sr-pulse] [--mem-init] [--opt KEY[=VAL] ...]
   python3 -m fabtest faultsim <work dir> [--run NAME] [--configs-from JSON] [--sample 2000] [--jobs 4] [--force]
   python3 -m fabtest report <work dir> [--run NAME]
   python3 -m fabtest powerup <work dir> [--run NAME] [--sample 400] [--max-u 10]
@@ -14,7 +15,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check).
   python3 -m fabtest clockcheck <work dir> [--run NAME] [--states 4] [--configs 8]
   python3 -m fabtest compact <work dir> [--run NAME] [--target 99 | --configs N] [--to NAME] [--by items]
   python3 -m fabtest pack <work dir> [--run NAME] [--configs 8] [--types LUT4AB,DSP_top] [--to NAME] [--solver cpsat|greedy]
-      [--kinds mux,carry,ensr]
+      [--kinds mux,carry,ensr] [--opt KEY[=VAL] ...]
   python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test]
   python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs 4]
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
@@ -115,11 +116,31 @@ def _jobs(a, s) -> int:
     return a.jobs or s.cfg["faultsim"]["jobs"]
 
 
+def _opts(items) -> dict:
+    """--opt KEY[=VAL] (repeatable): {KEY: VAL}, VAL an int when it reads as one, else the
+    string; a bare KEY is 1."""
+    out = {}
+    for s in items or ():
+        k, eq, v = s.partition("=")
+        k = k.strip()
+        if not k:
+            raise SystemExit(f"fabtest: --opt {s}: KEY or KEY=VAL")
+        if not eq:
+            out[k] = 1
+            continue
+        try:
+            out[k] = int(v)
+        except ValueError:
+            out[k] = v
+    return out
+
+
 def cmd_route(a) -> None:
     from fabtest import pipeline, spec
+    opts = _opts(a.opt)
     w = _work(a.work)
     pipeline.route(spec.load(w), _run(a, w, create=True), a.configs, a.chains, a.extend,
-                   sr_pulse=a.sr_pulse, mem_init=a.mem_init)
+                   sr_pulse=a.sr_pulse, mem_init=a.mem_init, opts=opts)
 
 
 def cmd_faultsim(a) -> None:
@@ -184,10 +205,11 @@ def cmd_compact(a) -> None:
 
 def cmd_pack(a) -> None:
     from fabtest import pipeline, spec
+    opts = _opts(a.opt)
     w = _work(a.work)
     s = spec.load(w)
     pipeline.pack(s, w, _run(a, w), a.configs, a.to, a.time, a.types.split(",") if a.types else None, _jobs(a, s),
-                  a.solver, tuple(k for k in a.kinds.split(",") if k))
+                  a.solver, tuple(k for k in a.kinds.split(",") if k), opts=opts)
 
 
 def cmd_export(a) -> None:
@@ -260,6 +282,8 @@ def main(argv=None) -> None:
                    help="LUT flops' SR from a pad, 1 in the first vector only (rotated pad, reset tree)")
     p.add_argument("--mem-init", action="store_true",
                    help="with the SR pulse: BlockRAM words written in the first 8 vectors, the pulse after them")
+    p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
+                   help="experiment option (repeatable; fab_router.OPTS), e.g. idx0=1152 (bias offset), cutfix")
     p.add_argument("--run", help="run name (default: a new timestamped run)")
     p = sub.add_parser("faultsim", help="sampled fault simulation, resumable in chunks")
     p.add_argument("work")
@@ -311,6 +335,8 @@ def main(argv=None) -> None:
     p.add_argument("--kinds", default="mux",
                    help="target kinds: mux (switch-matrix codes), carry (LUTs with I0 from Ci), "
                         "ensr (non-constant EN / SR of the LUT flops), e.g. mux,carry,ensr")
+    p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
+                   help="experiment option (repeatable; fab_router.OPTS), as fabtest route --opt")
     p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
     p = sub.add_parser("export", help="bitstreams, vectors, Icarus testbench, plan, manifest")
     p.add_argument("work")
@@ -333,7 +359,21 @@ def main(argv=None) -> None:
     p.add_argument("--run", help="run name (default: the latest run)")
     p.add_argument("--only", help="config indices (default 0,1)")
     a = ap.parse_args(argv)
-    {"run": cmd_run, "init": cmd_init, "info": cmd_info, "synth": cmd_synth, "route": cmd_route,
-     "faultsim": cmd_faultsim, "report": cmd_report, "powerup": cmd_powerup, "untestable": cmd_untestable,
-     "compact": cmd_compact, "pack": cmd_pack, "clockcheck": cmd_clockcheck, "export": cmd_export,
-     "cfgtest": cmd_cfgtest, "bitgen-check": cmd_bitgen_check}[a.cmd](a)
+    cmds = {   # one line per command
+        "run": cmd_run,
+        "init": cmd_init,
+        "info": cmd_info,
+        "synth": cmd_synth,
+        "route": cmd_route,
+        "faultsim": cmd_faultsim,
+        "report": cmd_report,
+        "powerup": cmd_powerup,
+        "untestable": cmd_untestable,
+        "compact": cmd_compact,
+        "pack": cmd_pack,
+        "clockcheck": cmd_clockcheck,
+        "export": cmd_export,
+        "cfgtest": cmd_cfgtest,
+        "bitgen-check": cmd_bitgen_check,
+    }
+    cmds[a.cmd](a)
