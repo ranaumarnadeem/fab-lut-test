@@ -1,5 +1,5 @@
 """fabtest command line (run, init, info, synth, route, faultsim, report, powerup, untestable,
-compact, pack, clockcheck, export, cfgtest, bitgen-check).
+compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport).
 
   python3 -m fabtest run <FABulous project> [--suite default] [--run NAME] [--configs N]
                          [--sample N] [--jobs N] [--no-export] [--cfgtest] [--work DIR] [--force]
@@ -20,6 +20,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check).
   python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test]
   python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs 4]
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
+  python3 -m fabtest xreport <work dir> [--run NAME] [--only 0,1] [--gates] [--json OUT]
 
 <work dir>: build/fabtest/<fabric> (fabtest init), or the FABulous project itself (its work
 dir, made by init when needed); every run writes results/<fabric>/<run>/. Nothing a step made
@@ -205,6 +206,17 @@ def cmd_compact(a) -> None:
     pipeline.compact(s, w, _run(a, w), a.target, a.configs, a.to, a.by, _jobs(a, s))
 
 
+def cmd_xreport(a) -> None:
+    import json
+    from fabtest import spec
+    from fabtest.sim import xdiag
+    w = _work(a.work)
+    text, out = xdiag.xreport(spec.load(w), w, _run(a, w), _only(a.only), a.gates)
+    print(text, end="")
+    if a.json:
+        Path(a.json).write_text(json.dumps(out, indent=1))
+
+
 def cmd_pack(a) -> None:
     from fabtest import pipeline, spec
     opts = _opts(a.opt)
@@ -365,6 +377,12 @@ def main(argv=None) -> None:
     p.add_argument("--configs-from", help="a config JSON (default: the run's configs)")
     p.add_argument("--run", help="run name (default: the latest run)")
     p.add_argument("--only", help="config indices (default 0,1)")
+    p = sub.add_parser("xreport", help="X per pad output and vector of each config, and its source nets")
+    p.add_argument("work")
+    p.add_argument("--run", help="run name (default: the latest run)")
+    p.add_argument("--only", help="config indices, e.g. 0,1 or 0-3")
+    p.add_argument("--gates", action="store_true", help="also the gate-level fault-free run (model pessimism)")
+    p.add_argument("--json", help="write the per-config entries to this file")
     a = ap.parse_args(argv)
     cmds = {   # one line per command
         "run": cmd_run,
@@ -382,5 +400,6 @@ def main(argv=None) -> None:
         "export": cmd_export,
         "cfgtest": cmd_cfgtest,
         "bitgen-check": cmd_bitgen_check,
+        "xreport": cmd_xreport,
     }
     cmds[a.cmd](a)
