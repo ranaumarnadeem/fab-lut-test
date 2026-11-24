@@ -1217,21 +1217,27 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     return rep
 
 
-def _invec_patch(arr, sels) -> dict:
-    """MEM_INIT: border inputs as the config's vectors drive them (stimuli.config_vectors):
-    the BlockRAM pads' init values, the reset pad's pulse after them (PAD/ name -> samples)."""
-    out = {}
-    for t in arr.io_tiles:
-        s = sels.get(t, {})
-        for p, bits in s.get("__ini", {}).items():
-            n = f"PAD/{arr.out_or_pad(t, p)}"
-            v = arr.invec[n]
-            for k, b in enumerate(bits):
-                v = v | (1 << k) if b else v & ~(1 << k)
-            out[n] = v
-        if "__rst" in s:
-            out[f"PAD/{arr.out_or_pad(t, s['__rst'])}"] = 1 << s.get("__rst_at", 0)
-    return out
+def grade_as_driven(arr, sels: dict, **kw) -> dict:
+    """fabric.grade of a config (selects per tile) with the border inputs as its own vectors
+    drive them (stimuli.config_vectors: the reset pulse, the "__ini" init values) instead of
+    the fabric's shared vectors; arr.invec is restored after. A config with neither marker
+    is graded as it is."""
+    io = getattr(arr, "io_tiles", ())
+    if not any("__rst" in sels.get(t, {}) or "__ini" in sels.get(t, {}) for t in io):
+        return fabric.grade(arr, sels, **kw)
+    from fabtest.sim import stimuli
+    vecs = stimuli.config_vectors(arr, None, None, sels)
+    patch = {}
+    for j, n in enumerate(arr.border_in):
+        v = sum(((vecs[s] >> j) & 1) << s for s in range(arr.NS))
+        if v != arr.invec[n]:
+            patch[n] = v
+    keep = {n: arr.invec[n] for n in patch}
+    arr.invec.update(patch)
+    try:
+        return fabric.grade(arr, sels, **kw)
+    finally:
+        arr.invec.update(keep)
 
 
 def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
@@ -1248,7 +1254,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
     hist: dict = defaultdict(int, hist0 or {})
     for cfg in prior or ():
         sels = {t: dict(cfg[arr.tn(t)]) for t in arr.tiles}
-        for key, items in fabric.grade(arr, sels).items():
+        for key, items in grade_as_driven(arr, sels).items():
             if key in open_work:
                 open_work[key] -= items
     if prior and verbose:
@@ -1257,22 +1263,8 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
     configs, log, stall = [], [], 0
     while len(configs) < max_configs and any(open_work.values()):
         t0 = time.time()
-        pad = sr_pad(arr, idx0 + len(configs))
-        saved = arr.invec.get(pad) if pad is not None else None
-        if pad is not None:   # the reset pad as the vectors drive it: 1 in the first vector only
-            arr.invec[pad] = 1
-        try:
-            sels = build_config(g, open_work, hist, idx0 + len(configs), seed)
-            post = _invec_patch(arr, sels) if MEM_INIT else {}   # init values, the later pulse
-            keep = {n: arr.invec[n] for n in post}
-            arr.invec.update(post)
-            try:
-                shown = fabric.grade(arr, sels)
-            finally:
-                arr.invec.update(keep)
-        finally:
-            if pad is not None:
-                arr.invec[pad] = saved
+        sels = build_config(g, open_work, hist, idx0 + len(configs), seed)
+        shown = grade_as_driven(arr, sels)   # the reset pulse, the BlockRAM init values
         for t, o in g.ids:
             k = sels[t].get(o, 0) if arr.MT(t)[o].model != "direct" else 0
             key = (t, o, k)

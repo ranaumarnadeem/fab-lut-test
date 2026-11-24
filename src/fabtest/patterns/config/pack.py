@@ -212,7 +212,7 @@ def _candidates(bias: int):
 
 def _grade(c: int) -> dict:
     arr, prior = _JOB
-    return fabric.grade(arr, {t: dict(prior[c][arr.tn(t)]) for t in arr.tiles})
+    return fr.grade_as_driven(arr, {t: dict(prior[c][arr.tn(t)]) for t in arr.tiles})
 
 
 def _solve(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsat") -> tuple[list, str]:
@@ -372,7 +372,7 @@ def pack(arr: fabric.Array, prior: list, nl, faults: list, K: int, time_limit: f
             return {**rep, "packed": placed, "routes": len(chosen), "carry": len(ci_b)}
         sels = fr.build_config(g, open_work, defaultdict(int), idx0 + b, seed)
         gained = 0
-        for key, items in fabric.grade(arr, sels).items():
+        for key, items in fr.grade_as_driven(arr, sels).items():
             if key in open_work:
                 n0 = len(open_work[key])
                 open_work[key] -= items
