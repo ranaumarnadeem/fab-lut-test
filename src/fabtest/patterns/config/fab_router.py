@@ -73,9 +73,11 @@ MEM_INIT_N = 8
 #             tested with the chain flops defined (an SR stuck at 0 then shows, as the early
 #             meminit=2 pulse no longer does)
 #   rfinit=1  (with --mem-init) the pads on each RegFile's write address bits 0 / 1 count too
-#             (init roles (j >> s) & 1, s = 0 / 1 / 2, prefix-compatible with the BlockRAM roles,
-#             the two bits on different roles): all four words are written before the pulse, so
-#             no read after it returns a word never written (X kept in a flop loop otherwise)
+#             (init roles parity(j & m), m = 1 .. 7, the BlockRAM roles kept, the two bits on
+#             different roles): all four words are written before the pulse, so no read after it
+#             returns a word never written (X kept in a flop loop otherwise); with 8 init vectors
+#             each BlockRAM gets its own three independent masks (bram_masks), so RegFile pads on
+#             two BlockRAMs' pads rarely share a role
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -1045,16 +1047,34 @@ def sr_tree(cfg) -> tuple[int, int]:
     return len(cfg.sr_tiles), miss
 
 
+LIN_MASKS = (1, 2, 4, 3, 5, 6, 7)   # rfinit=1: the init roles parity(j & m), m = 1 .. 7
+
+
+def lin_role(m: int, n: int) -> list[int]:
+    """Init role parity(j & m) over n vectors (m = 1 / 2 / 4: j & 1, (j >> 1) & 1, (j >> 2) & 1)."""
+    return [bin(j & m).count("1") & 1 for j in range(n)]
+
+
+def bram_masks(k: int) -> tuple[int, int, int]:
+    """rfinit=1: the role masks of BlockRAM k (write address bit 0, even, odd data bits): three
+    linearly independent masks, so the eight init vectors still take every (word, half / byte)
+    combination; BlockRAM 0 keeps (1, 2, 4), the others start at other masks, so that two pads
+    of different BlockRAMs rarely share a role (a RegFile on two such pads writes 2 words only)."""
+    a, b = LIN_MASKS[k % 7], LIN_MASKS[(k + 1) % 7]
+    c = next(LIN_MASKS[(k + j) % 7] for j in range(2, 9) if LIN_MASKS[(k + j) % 7] not in (a, b, a ^ b))
+    return a, b, c
+
+
 def rf_init_roles(cfg: Cfg, wsrc: list) -> int:
     """rfinit=1: init roles for the pads on the RegFiles' write address bits 0 / 1 (wsrc: per
     RegFile [pad of bit 0, pad of bit 1], None for a constant), so that every word a RegFile
     uses is written in the init vectors, before the SR pulse. A pad without a role gets a
-    counter role (j >> s) & 1 (s = 0 / 1 / 2: the BlockRAM write address and data roles), the
-    first that, with the roles the RegFile's other pad has, gives every address combination;
+    role parity(j & m) (LIN_MASKS: m = 1 / 2 / 4 are the default BlockRAM roles), the first
+    that, with the roles the RegFile's other pad has, gives every address combination;
     a pad that already has a role (a BlockRAM's, another RegFile's) keeps it. With meminit=2
     the pulse moves to the end of the RegFile writes. Returns the RegFiles still missing a word."""
     n = MEM_INIT_N
-    roles = [[(j >> s) & 1 for j in range(n)] for s in range(3)]
+    roles = [lin_role(m, n) for m in LIN_MASKS]
 
     def span(pads):   # vectors until every combination of the pads' init values was seen
         bits = [cfg.mem_init[q] for q in pads]
@@ -1248,6 +1268,9 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             cfail += sum(want[j_] and not cval[j_] for j_ in range(6))
         init = {}   # MEM_INIT: pad -> its values in the first n_init vectors
         init[pa] = [j_ & 1 for j_ in range(n_init)]
+        masks = bram_masks(k) if opt("rfinit") and n_init == MEM_INIT_N else None   # rfinit=1: per BlockRAM
+        if masks:
+            init[pa] = lin_role(masks[0], n_init)
         # data: even bits from one pad, odd bits from another (the half / byte selects
         # wr_data[17:16] and [25:24] then take all four values)
         used = {pa}
@@ -1260,7 +1283,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                     links += sum(got)
                     fails += len(got) - sum(got)
                     used.add(src)
-                    init[src] = [(j_ >> (1 + par)) & 1 for j_ in range(n_init)]
+                    init[src] = lin_role(masks[1 + par], n_init) if masks else \
+                        [(j_ >> (1 + par)) & 1 for j_ in range(n_init)]
                     dmiss += len(got) - sum(got)
                     break
                 _undo(cfg, before)
