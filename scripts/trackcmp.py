@@ -10,7 +10,8 @@ the same arms on another seed, is optional) it prints:
   - coverage of all sampled faults, with the 95% interval;
   - "fabric without memories": all faults minus those of the BlockRAM macros (paths of a
     RAM macro instance, the part pipeline.report gives them) and the RegFile BEL faults
-    (driver cell src attribute in RegFile_32x4.v; synth/faults.csv column driver);
+    (driver cell inside the BEL: reached from its input nets, or src in RegFile_32x4.v;
+    synth/faults.csv column driver);
   - per part, as fabtest report groups them (pipeline.part_of);
   - per category of the LUT4AB faults, from the driver cell (src file:line of
     LUT4c_frame_config_dffesr.v: carry Co, flop always block; LUT4c I0 mux, table mux and
@@ -118,6 +119,55 @@ class Classifier:
         macros = spec.d["top"]["macros"]
         self.mem_macros = {m["module"] for m in macros if "RAM" in m["module"].upper()}
         self.mem_insts = tuple(m["inst"] + "." for m in macros if m["module"] in self.mem_macros)
+        self.rf_cells = self._regfile_cells(spec)
+
+    def _regfile_cells(self, spec) -> set:
+        """Cell names inside the RegFile BELs (module name with "regfile"): every cell of the
+        tile reached forward from the BEL's input nets (stopping at its output nets). The flat
+        netlist keeps the tile-level nets (D0, A_ADR0, AD0, ...) or the BEL-scoped ones
+        (Inst_RegFile_32x4.W_ADR[0]); both are seeds / stops. The storage flops, the address
+        decoders, the read muxes and the output registers have no RegFile_32x4.v src of their own,
+        so the src rule alone finds only a few of them."""
+        nl = self.nl
+        out: set = set()
+        for ty, t in spec.d.get("types", {}).items():
+            for bel in t.get("bels", []):
+                if "regfile" not in bel["module"].lower():
+                    continue
+                pre, inst = bel.get("prefix", ""), f"Inst_{bel.get('prefix', '')}{bel['name']}"
+
+                def names(ports):
+                    s = set()
+                    for p in ports:
+                        s.add(pre + p)
+                        m = re.match(r"(.*?)(\d+)$", p)
+                        s.update({f"{inst}.{m.group(1)}[{m.group(2)}]", f"{inst}.{p}"} if m else {f"{inst}.{p}"})
+                    return s
+                ins, outs = names(bel["inputs"]), names(bel["outputs"])
+                rx = re.compile(rf"^(Tile_X\d+Y\d+_{re.escape(ty)})\.(.+)$")
+                tiles: dict = defaultdict(lambda: (set(), set()))
+                for n, b in nl.net_bit.items():
+                    m = rx.match(n)
+                    if m and m.group(2) in ins:
+                        tiles[m.group(1)][0].add(int(b))
+                    elif m and m.group(2) in outs:
+                        tiles[m.group(1)][1].add(int(b))
+                for tn, (seed, stop) in tiles.items():
+                    seen, front = set(seed), list(seed)
+                    while front:
+                        nxt = []
+                        for b in front:
+                            for c in nl.rd_idx[nl.rd_off[b]:nl.rd_off[b + 1]]:
+                                name = nl.cell_names[int(c)]
+                                if not name.startswith(tn + "."):
+                                    continue
+                                out.add(name)
+                                o = int(nl.out[int(c)])
+                                if o not in stop and o not in seen:
+                                    seen.add(o)
+                                    nxt.append(o)
+                        front = nxt
+        return out
 
     def _src(self, fid: str) -> list[tuple[str, int]]:
         """(file, line) of the driver cell's src attribute, the fabtest_top.v wrapper left out."""
@@ -139,7 +189,8 @@ class Classifier:
         path = self.info[fid]["path"]
         if path.startswith(self.mem_insts) or self.part(fid) in self.mem_macros:
             return "BlockRAM"
-        if any("RegFile_32x4" in f for f, _ in self._src(fid)):
+        dr = self.info[fid]["driver"]
+        if (dr and dr.rsplit(".", 1)[0] in self.rf_cells) or any("RegFile_32x4" in f for f, _ in self._src(fid)):
             return "RegFile"
         return None
 
