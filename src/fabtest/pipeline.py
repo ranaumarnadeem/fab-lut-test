@@ -107,15 +107,43 @@ def apply_caps(ff, spec) -> None:
     fr.BRAM_MAX_POP, fr.CONST_RADIUS = c["bram_max_pop"], c["const_radius"]
 
 
-def route(spec, run: Path, n_configs: int, chains: int = 2, extend: bool = False, ff=None,
-          sr_pulse: bool = False, mem_init: bool = False, opts: dict | None = None) -> Path:
+def pass_opts(data: dict) -> dict:
+    """The options of a config set's last pass (configs.json "passes"): sr_pulse and mem_init
+    (0 / 1), chains, opts (route / pack --opt). A set without passes (compact, older fabtest):
+    its chains, and sr_pulse / mem_init when a config carries their markers (__rst / __ini)."""
+    ps = data.get("passes")
+    if ps:
+        p = ps[-1]
+        return {"sr_pulse": int(bool(p.get("sr_pulse"))), "mem_init": int(bool(p.get("mem_init"))),
+                "chains": p.get("chains") or data.get("chains") or 2, "opts": dict(p.get("opts") or {})}
+    marks = {k for c in data.get("configs", ()) for s in c.values() for k in s if k in ("__rst", "__ini")}
+    return {"sr_pulse": int("__rst" in marks), "mem_init": int("__ini" in marks),
+            "chains": data.get("chains") or 2, "opts": {}}
+
+
+def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool = False, ff=None,
+          sr_pulse: bool = False, mem_init: bool = False, opts: dict | None = None,
+          inherit: bool = False) -> Path:
     """Route n_configs configs into run/configs.json (extend: after the run's configs). opts:
-    experiment options (--opt, fab_router.OPTS), recorded in the new pass entry when given."""
+    experiment options (--opt, fab_router.OPTS), recorded in the new pass entry when given.
+    extend with inherit (route --extend without --sr-pulse / --mem-init / --opt): those of
+    the run's last pass (pass_opts); chains None: the last pass's (2 for a new run)."""
     from fabtest.patterns.config import fab_router as fr
     out = run / "configs.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     ff = ff or model(spec)
     apply_caps(ff, spec)
+    prior, plog, ppass = [], [], []
+    if extend and out.exists():
+        d = json.loads(out.read_text())
+        prior, plog = d["configs"], d["log"]
+        ppass = d.get("passes") or [{"configs": len(prior), "chains": d["chains"]}]
+        po = pass_opts(d)
+        if inherit:
+            sr_pulse, mem_init, opts = bool(po["sr_pulse"]), bool(po["mem_init"]), po["opts"]
+        if chains is None:
+            chains = po["chains"]
+    chains = 2 if chains is None else chains
     fr.CHAINS = chains
     fr.OPTS = dict(opts or {})
     if sr_pulse or mem_init:
@@ -127,11 +155,6 @@ def route(spec, run: Path, n_configs: int, chains: int = 2, extend: bool = False
         popts["mem_init"] = 1
     if fr.OPTS:
         popts["opts"] = dict(fr.OPTS)
-    prior, plog, ppass = [], [], []
-    if extend and out.exists():
-        d = json.loads(out.read_text())
-        prior, plog = d["configs"], d["log"]
-        ppass = d.get("passes") or [{"configs": len(prior), "chains": d["chains"]}]
     t0 = time.time()
 
     def save(cs, lg, total, left):   # chains: of the last pass (passes: every pass)
@@ -578,8 +601,9 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
          types: list[str] | None = None, jobs: int = 4, solver: str = "cpsat", kinds=("mux",),
          opts: dict | None = None) -> Path:
     """n_configs more configs for the faults the run's fault simulation leaves undetected
-    (fault-targeted bin packing, patterns.config.pack; types: only faults of these tile types;
-    opts: experiment options, fab_router.OPTS, recorded in the new pass entry when given).
+    (fault-targeted bin packing, patterns.config.pack; types: only faults of these tile types).
+    The new configs take the options of the run's last pass (pass_opts: chains, SR pulse,
+    mem-init, --opt), opts on top of them; the new pass entry records them.
     The new run <run>_p<k> holds the run's configs and the new ones; its fault simulation is
     the run's, with columns of the new configs added (only they are simulated). The new run is
     never the run itself or another run (only an earlier packing of this run is replaced)."""
@@ -616,8 +640,13 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
            and (not types or part_of(spec, r["path"]) in types)]
     ff = model(spec)
     apply_caps(ff, spec)
-    fr.CHAINS = data.get("chains") or 2
-    fr.OPTS = dict(opts or {})
+    po = pass_opts(data)   # the run's last pass: the new configs are routed as it was
+    fr.CHAINS = po["chains"]
+    if po["sr_pulse"] or po["mem_init"]:
+        fr.SR_PULSE = 1
+    if po["mem_init"]:
+        fr.MEM_INIT = 1
+    fr.OPTS = {**po["opts"], **(opts or {})}
     nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
     print(f"fabtest pack: {len(data['configs'])} configs, {len(und)} of {len(rows)} sampled faults undetected"
           + (f" in {', '.join(types)}" if types else ""), flush=True)
@@ -631,6 +660,7 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     atomic_write_text(out / "configs.json", json.dumps({
         "configs": data["configs"] + new, "log": (data.get("log") or []) + log, "chains": fr.CHAINS,
         "passes": passes + [{"configs": len(new), "chains": fr.CHAINS, "packed": True,
+                             **({"sr_pulse": 1} if fr.SR_PULSE else {}), **({"mem_init": 1} if fr.MEM_INIT else {}),
                              **({"opts": dict(fr.OPTS)} if fr.OPTS else {})}],
         "packed_from": str(run)}, indent=0))
     # fault simulation of the new configs only, on the run's sample

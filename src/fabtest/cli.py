@@ -140,7 +140,8 @@ def cmd_route(a) -> None:
     opts = _opts(a.opt)
     w = _work(a.work)
     pipeline.route(spec.load(w), _run(a, w, create=True), a.configs, a.chains, a.extend,
-                   sr_pulse=a.sr_pulse, mem_init=a.mem_init, opts=opts)
+                   sr_pulse=a.sr_pulse, mem_init=a.mem_init, opts=opts,
+                   inherit=not (a.sr_pulse or a.mem_init or opts))   # --extend: the last pass's
 
 
 def cmd_faultsim(a) -> None:
@@ -276,8 +277,10 @@ def main(argv=None) -> None:
     p = sub.add_parser("route", help="routed test configs (LUT chain backbone)")
     p.add_argument("work")
     p.add_argument("--configs", type=int, default=24)
-    p.add_argument("--chains", type=int, default=2)
-    p.add_argument("--extend", action="store_true", help="add configs to the run's configs.json")
+    p.add_argument("--chains", type=int, help="chains per row (default 2; --extend: the last pass's)")
+    p.add_argument("--extend", action="store_true",
+                   help="add configs to the run's configs.json (without --sr-pulse / --mem-init / --opt: "
+                        "the options of its last pass)")
     p.add_argument("--sr-pulse", action="store_true",
                    help="LUT flops' SR from a pad, 1 in the first vector only (rotated pad, reset tree)")
     p.add_argument("--mem-init", action="store_true",
