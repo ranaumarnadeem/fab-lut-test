@@ -80,6 +80,13 @@ public:
         for (int32_t i : muxes) open_mux_.at(i) = 1;
     }
     int32_t last_end() const { return last_end_; }
+    // Graph.loop (route --opt loopedges=1): loop-only edges a -> b (combinational BEL ops of
+    // other tiles), followed by reaches / path_muxes after the fixed and mux edges, never by
+    // route / mark. An empty list: none (the default).
+    void set_loop(const std::vector<std::vector<int32_t>>& e) {
+        if (!e.empty() && (int32_t)e.size() != n_) throw py::value_error("Router.set_loop: n entries");
+        loop_ = e;
+    }
 
     // ---------------------------------------------------------------- searches
     // Cfg._mark: every predecessor of v (fixed, or the selected source of v's mux) observed
@@ -123,6 +130,11 @@ public:
                 if (seen_[t] == epoch_) continue;
                 seen_[t] = epoch_; ++nseen; stack.push_back(t);
             }
+            if (!loop_.empty())
+                for (int32_t t : loop_[v]) {
+                    if (seen_[t] == epoch_) continue;
+                    seen_[t] = epoch_; ++nseen; stack.push_back(t);
+                }
         }
         return false;
     }
@@ -152,6 +164,7 @@ public:
             };
             for (auto& [t, c] : fixed_[v]) { (void)c; if (!cut_[t]) visit(t); }
             for (auto& [i, k] : readers_[v]) if (sel_[i] == k) visit(net_of_[i]);
+            if (!loop_.empty()) for (int32_t t : loop_[v]) visit(t);
         }
         return out;
     }
@@ -222,6 +235,7 @@ private:
     std::vector<std::vector<Code>> readers_;
     std::vector<int32_t> net_of_, mux_of_;
     std::vector<std::vector<int32_t>> src_;
+    std::vector<std::vector<int32_t>> loop_;
     std::vector<int32_t> sel_;
     std::vector<char> obs_, cut_, open_mux_;
     std::vector<std::vector<char>> open_code_;
@@ -252,6 +266,7 @@ void init_router(py::module_& m) {
         .def("del_cut", &Router::del_cut)
         .def("set_open", &Router::set_open)
         .def("last_end", &Router::last_end)
+        .def("set_loop", &Router::set_loop)
         .def("mark", &Router::mark)
         .def("reaches", &Router::reaches)
         .def("path_muxes", &Router::path_muxes)

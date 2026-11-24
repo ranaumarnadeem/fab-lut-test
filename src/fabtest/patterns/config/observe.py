@@ -6,7 +6,8 @@
                  2 row direction reversed on odd configs (west to east),
                  4 link pin rotated: the pin (bias + link) % n of fab_router.link_pins first;
                  any nonzero MASK: a chain end without a free pad falls back to any observed net
-                 (REVIEW R2). 7 = all three.
+                 (REVIEW R2). 7 = all three. 8: LUT letters of a tile in a stride order
+                 (1, 3, 5, 7 by config and row) instead of a rotation only.
   ofill=1        observation-directed fill (fill_loop): free muxes from the observed frontier
                  backwards, the code chosen to bring an unobserved mux with open work into view.
   fillonly=P     configs from the P-th of the pass on: backbone and fill only, no targeted cover.
@@ -18,6 +19,8 @@
                  items or failed covers), least observed mux and code first, N codes at most
                  (reobserve; n-detect for the gate-level mux faults).
   rlog=1         route log per config (observed muxes, covers tried / failed) in configs.json.
+  loopedges=1    loop-only edges for the combinational BEL ops of the other tile types and an
+                 uncapped loop check (loop_edges; REVIEW 1.5; native router.cpp set_loop).
 """
 from __future__ import annotations
 
@@ -44,8 +47,9 @@ def chain_block(cfg, bias: int) -> tuple[int, int]:
     links = fails = 0
     for ri, y in enumerate(sorted({t[1] for t in arr.lut_tiles})):
         row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: t[0] if rev else -t[0])
-        order = [(t, sc.LUTS[(k + bias) % 8]) for t in row for k in range(8)
-                 if sc.LUTS[(k + bias) % 8] not in cfg.lut_const.get(t, {})]
+        st = (1, 3, 5, 7)[(bias // 2 + ri) % 4] if mask & 8 else 1   # 8: letter order by a stride
+        order = [(t, sc.LUTS[(k * st + bias) % 8]) for t in row for k in range(8)
+                 if sc.LUTS[(k * st + bias) % 8] not in cfg.lut_const.get(t, {})]
         n = len(order)
         nch = cyc[(bias + ri) % len(cyc)] if mask & 1 else fr.CHAINS
         nch = max(1, min(nch, n)) if n else 0
@@ -280,6 +284,24 @@ def difficulty(g, i, open_work: dict) -> int:
     srcs = [g.src(i, k) for k in ks]
     c = min((cc.get(s, 50.0) for s in srcs if s is not None), default=0.0)
     return int(round(10 * (o + c + 10 * miss)))
+
+
+def loop_edges(g) -> dict:
+    """opt loopedges (REVIEW 1.5): g.loop, net -> BEL outputs it reaches combinationally in
+    the other tile types (bel_ops: DSP MULADD, RegFile read address), the edges the Graph
+    does not route through but a loop can close through. Cfg.succ (reaches, path_muxes)
+    follows them, route / _mark / drive_input do not; reaches is then uncapped."""
+    from fabtest.model import fabric
+    arr = g.arr
+    loop: dict = defaultdict(list)
+    for t in getattr(arr, "other_tiles", ()):
+        for n, (op, a) in sorted(arr.bel_ops(t).items()):
+            b = arr.canon(t, n)
+            for p in fabric._deps(op, a):
+                if b not in loop[p]:
+                    loop[p].append(b)
+    g.loop = dict(loop)
+    return g.loop
 
 
 def route_log(g, cfg, tried: int, failed: int) -> dict:

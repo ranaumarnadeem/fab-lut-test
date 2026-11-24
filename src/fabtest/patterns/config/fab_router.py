@@ -59,7 +59,7 @@ MEM_INIT_N = 8
 #   idx0=N    bias offset of the new configs (pipeline.route; neutral replicates: multiples of 1152)
 #   cutfix=1  Cfg.route / native Router::route do not enter cut nets (constant LUT outputs, cut
 #             carry nodes), as succ / reaches / path_muxes already do (REVIEW item 1.6)
-#   chainvar, chaincyc, ofill, fillonly, order, retry, rlog: observation levers (observe.py)
+#   chainvar, chaincyc, ofill, reobs, fillonly, order, retry, rlog, loopedges: observe.py
 OPTS: dict = {}
 
 
@@ -264,6 +264,9 @@ class Cfg:
         for i, k in self.g.readers.get(n, ()):
             if self.sel.get(i) == k:
                 yield self.g.net_of[i]
+        loop = self.g.__dict__.get("loop")
+        if loop:   # loopedges: combinational BEL ops of other tiles (loop check only)
+            yield from loop.get(n, ())
 
     def preds(self, n):
         out = [] if n in self.cut else list(self.g.fixed_pred.get(n, ()))
@@ -288,7 +291,7 @@ class Cfg:
         (fabric.route_max_reach): past it no loop is assumed; build_config's exact
         check (cycles + break_loops) catches the rest."""
         seen, stack = {a}, [a]
-        cap = self.g.max_reach
+        cap = None if opt("loopedges") else self.g.max_reach   # loopedges: an exact check
         while stack:
             n = stack.pop()
             if n == b:
@@ -452,6 +455,9 @@ def _native_router(g: Graph):
         return None
     nets = set(g.fixed) | {b for lst in g.fixed.values() for b, _c in lst} | set(g.fixed_pred)
     nets |= set(g.readers) | set(g.net_of.values()) | set(g.out_nets)
+    loop = g.__dict__.get("loop")
+    if loop:   # loopedges (observe.loop_edges)
+        nets |= set(loop) | {b for lst in loop.values() for b in lst}
     src = []
     for i in g.ids:
         row = [g.src(i, k) for k in range(MM(i).fan_in)]
@@ -470,6 +476,8 @@ def _native_router(g: Graph):
         [nid[g.net_of[i]] for i in g.ids], mux_of,
         [[-1 if s is None else nid[s] for s in row] for row in src])
     g._nnames, g._nid = names, nid
+    if loop:
+        g._native.set_loop([[nid[b] for b in loop.get(n, ())] for n in names])
     return g._native
 
 
@@ -512,7 +520,7 @@ class NativeCfg(Cfg):
         self._r.mark(self._id(n))
 
     def reaches(self, a, b) -> bool:
-        return self._r.reaches(self._id(a), self._id(b), self.g.max_reach or 0)
+        return self._r.reaches(self._id(a), self._id(b), 0 if opt("loopedges") else self.g.max_reach or 0)
 
     def path_muxes(self, a, b) -> list:
         return [self.g.ids[m] for m in self._r.path_muxes(self._id(a), self._id(b))]
@@ -1296,6 +1304,9 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
     are removed first and the new configs only add to them (--extend). idx0: index
     of the first new config (fill decorrelation, frame order)."""
     g = Graph(arr)
+    if opt("loopedges"):   # observe.py: loop-only edges of the BEL ops (REVIEW 1.5)
+        from fabtest.patterns.config import observe
+        observe.loop_edges(g)
     reach = g.reachable()
     open_work = {(t, o, k): fabric.work_items_m(MM((t, o)), k) for t, o in g.ids if (t, o) in reach
                  for k in range(MM((t, o)).fan_in) if not g.forbidden((t, o), k)}
