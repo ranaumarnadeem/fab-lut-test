@@ -1,0 +1,320 @@
+"""LUT4AB BEL features the plain router configs never use (track T2), all opt-in (--opt):
+
+  comb=K      every K-th chain LUT combinational (ff bit 0; marker "__comb": tile -> letters),
+              K = 1: every LUT of every config. The chains are routed as before (the router
+              graph treats every LUT as combinational already): the configs stay the same,
+              only the LUT modes change, so it is a zero-churn design.
+  combcfg=P   every P-th config fully combinational (every chain LUT "__comb"), routes as before.
+  combpad=1   with combcfg: those configs take no reset pad (sr_pad None, no SR tree): the pad
+              is a stimulus pad again; the BlockRAM init values are kept (mem-init without a
+              reset pad) and the BlockRAM output register is on (C5 = 1). Re-routes.
+  en=P        every P-th config: an EN tree. A combinational helper LUT ORs the reset pad and
+              enk (default 2) other pads (its unused inputs from a constant 0); its output is
+              routed (wires only) to J_EN_END0 of every LUT4AB tile it reaches and the tile's
+              eight L*_EN muxes select it (code 1): EN = 1 at the reset pulse, 0 in about
+              1 / 2^enk of the later vectors (the flops hold). No pad consumed.
+
+  carry=P     every P-th config is routed on the carry graph (fab_router.Graph(carry=True); the
+              other configs keep the plain graph, so they do not churn) with carry-mode LUTs
+              ("__ci": I0 from Ci): every carryk-th (default 2) LUT along each carry column
+              (rotated by the config), the column's bottom LUT excepted. X stopper: that bottom
+              LUT, whose Ci is undriven, gets a constant 0 on I1 and I2 (Co = maj(X, 0, 0) = 0),
+              so the column's carry chain is X-free; it stays a chain LUT (I1 = I2 = 0 cancel
+              nothing in the XOR), its link lands on I0 / I3. A column whose stopper cannot be
+              routed keeps only the LUTs CI_MIN_DEPTH stages up (as pack). carrydrv=0: the
+              previous LUT's I1 / I2 of a carry LUT are not driven from pads (default: driven,
+              fab_router.drive_input, after the chains). Routes on the carry graph never enter
+              a cut net (as --opt cutfix=1, which then need not be given for the others).
+
+  m8=P        every P-th config: MUX8LUT wide modes ("__m8" = c0 + 2 c1 per LUT4AB tile, 1..3
+              rotated by config and tile), chosen in fill after routing: a tile whose mode
+              would close a combinational loop (exact check on the config's dependencies) keeps
+              mode 0. The router graph keeps the mode-0 edges; the grade is exact.
+
+What the fault simulation applies is in the config's sels ("__comb"; the EN tree is plain
+mux selects and a "__lut" table); nothing here is read at simulation time.
+"""
+from __future__ import annotations
+
+from fabtest.model import sm_configs as sc
+
+
+def _opt(key, default=0):
+    from fabtest.patterns.config import fab_router as fr
+    return fr.opt(key, default)
+
+
+def all_comb(bias: int) -> bool:
+    """Config `bias` fully combinational (combcfg=P: every P-th config, the last of each P)."""
+    p = int(_opt("combcfg"))
+    return p > 0 and bias % p == p - 1
+
+
+def free_pad(bias: int) -> bool:
+    """Config `bias` takes no reset pad (combpad with an all-comb config)."""
+    return bool(_opt("combpad")) and all_comb(bias)
+
+
+def comb_luts(cfg, bias: int) -> dict:
+    """tile -> letters of the LUTs made combinational in config `bias` (comb / combcfg); the
+    constant and helper LUTs ("__lut") are combinational anyway and not listed. Chain position
+    as the backbone's chain order: per row east to west, within a tile LA..LH rotated by bias."""
+    k = int(_opt("comb"))
+    allc = all_comb(bias)
+    if k <= 0 and not allc:
+        return {}
+    arr = cfg.g.arr
+    out: dict = {}
+    for y in sorted({t[1] for t in arr.lut_tiles}):
+        row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: -t[0])
+        p = 0
+        for t in row:
+            for j in range(8):
+                x = sc.LUTS[(j + bias) % 8]
+                if x in cfg.lut_const.get(t, {}):
+                    continue
+                if allc or (p + bias) % k == 0:
+                    out.setdefault(t, set()).add(x)
+                p += 1
+    return out
+
+
+def after_chains(cfg, bias: int) -> dict:
+    """Backbone hook after the chains and the SR tree: the LUT modes of the config (cfg.lut_comb,
+    written by fill as "__comb") and the EN tree. Returns report entries."""
+    rep = {}
+    cfg.lut_comb = comb_luts(cfg, bias)
+    if cfg.lut_comb:
+        rep["comb_luts"] = sum(len(v) for v in cfg.lut_comb.values())
+    if getattr(cfg, "en_src", None) is not None:
+        rep["en_tiles"], rep["en_fails"] = en_tree(cfg)
+    if getattr(cfg, "t2_carry", None) is not None:
+        rep.update(cfg.t2_carry)
+        if int(_opt("carrydrv", 1)):
+            rep["carry_drv"] = carry_drive(cfg)
+    return rep
+
+
+def after_pins(cfg, bias: int) -> None:
+    """Backbone hook after the RegFile / BlockRAM pins (before the chains): the X stopper's
+    routes pinned, the EN helper LUT."""
+    cfg.pinned = set(getattr(cfg, "pinned", ())) | getattr(cfg, "t2_pin", set())
+    en_helper(cfg, bias)
+
+
+# ---------------------------------------------------------------- carry
+
+def carry_config(bias: int) -> bool:
+    p = int(_opt("carry"))
+    return p > 0 and bias % p == p - 1
+
+
+def graph_for(g, bias: int):
+    """The routing graph of config `bias`: the carry graph in carry configs (built once per
+    plain graph), else g itself."""
+    if not carry_config(bias) or getattr(g, "ci_nodes", None):
+        return g
+    gc = g.__dict__.get("_t2_carry_graph")
+    if gc is None:
+        from fabtest.patterns.config import fab_router as fr
+        gc = g._t2_carry_graph = fr.Graph(g.arr, carry=True)
+        gc.t2_carry = True
+    return gc
+
+
+def _depths(g) -> tuple[dict, dict]:
+    """Per LUT its stage along the carry column (0: the bottom LUT, Ci not from a Co) and
+    the column's bottom LUT."""
+    depth, root = {}, {}
+    for k0 in list(g.ci_prev) + [k for k in g.ci_nodes if k not in g.ci_prev]:
+        path, k = [], k0
+        while k not in depth and k in g.ci_prev and k not in path:
+            path.append(k)
+            k = g.ci_prev[k]
+        if k not in depth:
+            depth[k], root[k] = (0, k) if k not in g.ci_prev else (99, k)
+        d, r = depth[k], root[k]
+        for p in reversed(path):
+            d = min(d + 1, 99)
+            depth[p], root[p] = d, r
+    return depth, root
+
+
+def carry_setup(cfg, bias: int) -> None:
+    """Backbone hook after the EN / SR defaults: in a carry config on the T2 carry graph (no
+    carry LUTs given), the X stoppers, then the carry-mode LUTs and the graph cuts as the
+    backbone sets them for ci (I0a cut for a carry LUT, I0b for every other)."""
+    from fabtest.patterns.config import fab_router as fr
+    g = cfg.g
+    if not getattr(g, "t2_carry", False) or any(cfg.lut_ci.values()):
+        return
+    arr = g.arr
+    depth, root = _depths(g)
+    kk = max(1, int(_opt("carryk", 2)))
+    rot = bias // max(1, int(_opt("carry")))
+    want = {k for k, d in depth.items() if 0 < d < 99 and (d + rot) % kk == 0}
+    before = set(cfg.sel)
+    stopped, failed = set(), set()
+    for r in sorted({root[k] for k in want}):
+        t, x = r
+        if fr.route_const(cfg, 0, [arr.canon(t, f"L{x}_I{j}") for j in (1, 2)], t, bias):
+            stopped.add(r)
+        else:
+            failed.add(r)
+    ci = {k for k in want if (root[k] in stopped or depth[k] >= fr.CI_MIN_DEPTH)
+          and k[1] not in cfg.lut_const.get(k[0], {})}
+    cfg.t2_pin = set(cfg.sel) - before
+    cuts = set()
+    for k, (a, b) in g.ci_nodes.items():
+        cuts.add(a if k in ci else b)
+        if k in ci:
+            cfg.lut_ci.setdefault(k[0], set()).add(k[1])
+    cuts |= fr._const_nets(cfg)   # the stoppers' constant LUTs
+    cfg.set_cut(cuts)
+    cfg.__dict__["_lutcut"] = {n for k, ab in g.ci_nodes.items() for n in ab if n in cuts}
+    cfg.t2_carry = {"carry_luts": len(ci), "stoppers": len(stopped), "stopper_fails": len(failed)}
+
+
+def carry_drive(cfg) -> int:
+    """After the chains: I1 / I2 of the LUT before each carry-mode LUT driven by a pad-driven
+    signal (fab_router.drive_input), so its Co varies. Returns the inputs driven."""
+    from fabtest.patterns.config import fab_router as fr
+    g, arr = cfg.g, cfg.g.arr
+    n = 0
+    for t, xs in sorted(cfg.lut_ci.items()):
+        for x in sorted(xs):
+            p = g.ci_prev.get((t, x))
+            if p is None:
+                continue
+            for j in (1, 2):
+                n += bool(fr.drive_input(cfg, arr.canon(p[0], f"L{p[1]}_I{j}")))
+    return n
+
+
+# ---------------------------------------------------------------- EN tree
+
+OR_TT = 0xFFFE   # 4-input OR
+
+
+def en_config(bias: int) -> bool:
+    p = int(_opt("en"))
+    return p > 0 and bias % p == p - 1
+
+
+def en_helper(cfg, bias: int) -> bool:
+    """EN source of an en config (before the chains, so its LUT leaves them): a helper LUT
+    with table OR over the reset pad and enk other border inputs (wires only), its other
+    inputs from a constant 0 (an X input gives X in the model's LUT and the gates). Sets
+    cfg.en_src (the LUT output net); False when no helper LUT could be wired."""
+    from fabtest.patterns.config import fab_router as fr
+    cfg.en_src = None
+    if not en_config(bias) or getattr(cfg, "sr_pad", None) is None:
+        return False
+    arr = cfg.g.arr
+    nk = max(1, min(3, int(_opt("enk", 2))))
+    others = fr._rot([p for p in arr.border_in if p != cfg.sr_pad], bias)
+    srcs = [cfg.sr_pad] + others[:nk]
+    from fabtest.model import wio_model as wm
+    py = arr.io_tiles[arr.border_in.index(cfg.sr_pad) // len(wm.PADS_IN)][1]
+    before0 = set(cfg.sel)
+    # helper tiles: the westmost LUT4AB tiles near the reset pad's row (the pads are west)
+    cand = sorted(arr.lut_tiles, key=lambda t: (t[0], abs(t[1] - py), t[1]))[:3]
+    for t, x in fr._free_luts(cfg, fr._rot(cand, bias), bias):
+        before = set(cfg.sel)
+        n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
+        pins = [arr.canon(t, f"L{x}_I{i}") for i in range(4)]
+        ok = True
+        used = []
+        for s in srcs:
+            got = next((p for p in pins if p not in used and fr.route_to(cfg, s, {p}, True)), None)
+            if got is None:
+                ok = False
+                break
+            used.append(got)
+        rest = [p for p in pins if p not in used]
+        if ok and rest and not fr.route_const(cfg, 0, rest, t, bias):
+            ok = False
+        if ok:
+            cfg.lut_const.setdefault(t, {})[x] = {"tt": OR_TT}
+            cfg.en_src = arr.canon(t, f"L{x}_O")
+            cfg.en_lut = (t, x)
+            cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
+            return True
+        fr._undo(cfg, before)
+        fr._drop_consts(cfg, n_before)
+    return False
+
+
+def en_tree(cfg) -> tuple[int, int]:
+    """Route cfg.en_src to J_EN_END0 of every LUT4AB tile (wires only, nearest first) and select
+    it (code 1) on the tile's eight EN muxes; a tile it does not reach keeps EN = VCC. The
+    tree and the helper's input routes are pinned. Returns (tiles reached, not reached)."""
+    from fabtest.patterns.config import fab_router as fr
+    arr, g = cfg.g.arr, cfg.g
+    src = cfg.en_src
+    t0 = cfg.en_lut[0]
+    before0 = set(cfg.sel)
+    got = miss = 0
+    cfg.en_tiles = set()
+    for t in sorted(arr.lut_tiles, key=lambda t: (abs(t[0] - t0[0]) + abs(t[1] - t0[1]), t[1], t[0])):
+        ens = [(t, f"L{x}_EN") for x in sc.LUTS]
+        tgt = g.src(ens[0], 1) if ens[0] in g.pos else None   # J_EN_END0 (code 0: VCC)
+        if tgt is None:
+            continue
+        before = set(cfg.sel)
+        if not fr.route_to(cfg, src, {tgt}, True):
+            miss += 1
+            continue
+        for i in ens:
+            if i in cfg.sel:
+                del cfg.sel[i]
+        if all(cfg.assign(i, 1) for i in ens):
+            cfg.en_tiles.add(t)
+            got += 1
+            continue
+        for i in ens:
+            if i in cfg.sel:
+                del cfg.sel[i]
+            cfg.assign(i, 0)
+        fr._undo(cfg, before)
+        miss += 1
+    cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
+    return got, miss
+
+
+# ---------------------------------------------------------------- MUX8LUT wide modes
+
+def m8_modes(g, sels: dict, bias: int) -> int:
+    """fill hook (before the loop check): MUX8LUT modes of an m8 config into sels ("__m8"),
+    each tile's mode kept only when none of its outputs then depends on itself. Returns the
+    tiles set."""
+    p = int(_opt("m8"))
+    if p <= 0 or bias % p != p - 1:
+        return 0
+    arr = g.arr
+    deps = arr.deps(sels)
+    n = 0
+    for j, t in enumerate(sorted(arr.lut_tiles)):
+        mode = 1 + (bias // p + j) % 3
+        new = {arr.canon(t, o): [arr.canon(t, q) for q in ins]
+               for o, ins in sc.mux8_deps(mode & 1, mode >> 1).items()}
+        trial = {**deps, **new}
+        if any(_reaches(trial, out) for out in new if not out.split("/")[-1].startswith("M8_")):
+            continue
+        deps = trial
+        sels[t]["__m8"] = mode
+        n += 1
+    return n
+
+
+def _reaches(deps: dict, out: str) -> bool:
+    """out depends on itself (a combinational loop through out)."""
+    seen, stack = set(), list(deps.get(out, ()))
+    while stack:
+        q = stack.pop()
+        if q == out:
+            return True
+        if q not in seen:
+            seen.add(q)
+            stack.extend(deps.get(q, ()))
+    return False

@@ -71,11 +71,29 @@ def lut_deps(x: str) -> dict[str, list[str]]:
 
 
 def mux8_deps(c0: int, c1: int) -> dict[str, list[str]]:
-    if (c0, c1) != (0, 0):
-        raise NotImplementedError("MUX8LUT model only for c0 = c1 = 0")
-    # c0 = c1 = 0: sCD = S1, sEF = S2, sEH = sGH = S3; M_AD = CD, M_AH = GH
-    return {"M_AB": ["A", "B", "S0"], "M_AD": ["C", "D", "S1"],
-            "M_AH": ["G", "H", "S3"], "M_EF": ["E", "F", "S2"]}
+    """MUX8LUT as 2:1 muxes out -> [A0, A1, S] (out = S ? A1 : A0), MUX8LUT_frame_config_mux.v;
+    internal nodes as pseudo-nets M8_*. c0 = c1 = 0 (every plain config): sCD = S1, sEF = S2,
+    sEH = sGH = S3; M_AD = CD, M_AH = GH. Other modes ("__m8" = c0 + 2 c1, route --opt m8):
+    sCD = c0 ? S0 : S1, sEF = c1 ? S0 : S2, sEH = c1 ? S1 : S3, sGH = c0 ? sEF : sEH;
+    M_AD = c0 ? AD : CD, M_AH = c1 ? AH : (c0 ? EH : GH)."""
+    if (c0, c1) == (0, 0):
+        return {"M_AB": ["A", "B", "S0"], "M_AD": ["C", "D", "S1"],
+                "M_AH": ["G", "H", "S3"], "M_EF": ["E", "F", "S2"]}
+    s_cd, s_ef, s_eh = ("S0" if c0 else "S1"), ("S0" if c1 else "S2"), ("S1" if c1 else "S3")
+    s_gh = s_ef if c0 else s_eh
+    d = {"M_AB": ["A", "B", "S0"], "M_EF": ["E", "F", s_ef],
+         "M8_AB": ["A", "B", "S0"], "M8_CD": ["C", "D", s_cd], "M8_EF": ["E", "F", s_ef],
+         "M8_GH": ["G", "H", s_gh], "M8_EH": ["M8_EF", "M8_GH", s_eh]}
+    d["M_AD"] = ["M8_AB", "M8_CD", "S1"] if c0 else ["C", "D", s_cd]
+    if c1:
+        d["M8_AD"] = ["M8_AB", "M8_CD", "S1"]
+        d["M_AH"] = ["M8_AD", "M8_EH", "S3"]
+    else:   # c0 = 1, c1 = 0: M_AH = EH_GH = EH
+        d["M_AH"] = ["M8_EF", "M8_GH", s_eh]
+    return d
+
+
+M8_LO = TILE.bels["Inst_MUX8LUT_frame_config_mux"][0]   # c0, c1 config bits
 
 
 def deps(sel: dict[str, int]) -> dict[str, list[str]]:
@@ -145,6 +163,9 @@ def config_word(sel: dict[str, int], lut_bits: dict[str, int] | None = None) -> 
     for o, k in sel.items():
         if not o.startswith("__"):    # "__lut": constant LUTs (full-fabric RegFile configs)
             v.update(MUXES[o].code_for(k))
+    m8 = sel.get("__m8", 0)   # MUX8LUT mode c0 + 2 c1 (route --opt m8)
+    if m8:
+        v[M8_LO], v[M8_LO + 1] = m8 & 1, (m8 >> 1) & 1
     return v
 
 
