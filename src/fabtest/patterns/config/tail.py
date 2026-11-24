@@ -135,10 +135,12 @@ def _count(nl, arr, data: dict, new: list, und: list, jobs: int) -> int:
 
 
 def reverse_compact(spec, work: Path, run: Path, name: str | None = None, jobs: int = 2) -> Path:
-    """Reverse-order compaction (fabtest compact --by reverse): the run's configs simulated
-    last to first with fault dropping on the run's sample (each with its own index, so its
-    own stimulus); a config with no first detection is redundant (every fault it detects is
-    detected by a later one). The new run <run>_rc<k> keeps the others in their order,
+    """Reverse-order compaction (fabtest compact --by reverse): the configs without a first
+    detection in the run's drop-mode curve are left out (earlier configs detect all they
+    detect), the others simulated last to first with fault dropping on the run's sample
+    (each with its own index, so its own stimulus); a config with no first detection then is
+    redundant too (every fault it detects is detected by a later one). Both steps keep the
+    sample's detected set. The new run <run>_rc<k> keeps the others in their order,
     renumbered FF00..; its fault simulation is not carried over (renumbering changes the
     LUT parity and frame order of a config's stimulus): run faultsim on it, on faults outside
     the sample the choice was made on (trackcmp --exclude-sample)."""
@@ -159,7 +161,14 @@ def reverse_compact(spec, work: Path, run: Path, name: str | None = None, jobs: 
     det = bytearray(n)
     first = {}
     left_out = []
+    # forward: a config with no first detection in the run's own drop-mode curve detects only
+    # faults that earlier configs detect: redundant, left out before the reverse pass
+    fwd0 = set()
+    if (fdir / "curve.json").exists() and meta.get("drop"):
+        fwd0 = {int(e["config"][2:]) for e in json.loads((fdir / "curve.json").read_text())["curve"] if e["new"] == 0}
     for c in reversed(range(len(data["configs"]))):
+        if c in fwd0:
+            continue
         todo = [j for j in range(n) if not det[j]]
         st = rf.build_stim(arr, data, c)
         ffr, stat = pipeline._drop_group(nl, [st], [faults[smp[j]] for j in todo], jobs)
@@ -190,9 +199,11 @@ def reverse_compact(spec, work: Path, run: Path, name: str | None = None, jobs: 
     atomic_write_text(out / "rcompact.json", json.dumps({
         "from": str(run), "sample": {k: meta[k] for k in ("seed", "n", "of")}, "configs": len(data["configs"]),
         "kept": [f"FF{c:02d}" for c in keep], "first_reverse": {f"FF{c:02d}": v for c, v in sorted(first.items())},
+        "forward_zero": [f"FF{c:02d}" for c in sorted(fwd0)],
         "left_out": left_out, "detected": sum(det), "seconds": round(time.time() - t0)}, indent=0))
-    print(f"fabtest compact: reverse order, {len(keep)} of {len(data['configs'])} configs have a first detection "
-          f"({sum(det)} of {n} sampled faults, {time.time() - t0:.0f} s) -> {out}", flush=True)
+    print(f"fabtest compact: {len(fwd0)} configs without a first detection (forward), then reverse order: "
+          f"{len(keep)} of {len(data['configs'])} configs kept ({sum(det)} of {n} sampled faults, "
+          f"{time.time() - t0:.0f} s) -> {out}", flush=True)
     return out
 
 
