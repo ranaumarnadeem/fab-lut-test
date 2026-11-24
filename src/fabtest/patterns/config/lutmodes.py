@@ -14,6 +14,7 @@
               routed (wires only) to J_EN_END0 of every LUT4AB tile it reaches and the tile's
               eight L*_EN muxes select it (code 1): EN = 1 at the reset pulse, 0 in about
               1 / 2^enk of the later vectors (the flops hold). No pad consumed.
+              enoff=K: the EN configs K earlier in each period (off the carry configs).
 
   carry=P     every P-th config is routed on the carry graph (fab_router.Graph(carry=True); the
               other configs keep the plain graph, so they do not churn) with carry-mode LUTs
@@ -201,8 +202,9 @@ OR_TT = 0xFFFE   # 4-input OR
 
 
 def en_config(bias: int) -> bool:
+    """EN config: the last of every en configs, enoff earlier (enoff: off the carry configs)."""
     p = int(_opt("en"))
-    return p > 0 and bias % p == p - 1
+    return p > 0 and bias % p == (p - 1 - int(_opt("enoff"))) % p
 
 
 def en_helper(cfg, bias: int) -> bool:
