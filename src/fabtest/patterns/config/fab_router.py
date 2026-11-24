@@ -63,6 +63,15 @@ MEM_INIT_N = 8
 #             bit: 2 / 4 / 8 vectors) and the SR pulse at the end of the longest init, one
 #             vector later with the output register (C5: it holds the read of the vector
 #             before); backbone reports C bits that fell back to GND and unrouted data bits
+#   meminit=3 as meminit=2 with the init always MEM_INIT_N vectors (only the C5 shift of the pulse)
+#   srfix=1   sr_tree routes with the BlockRAM far-route cap (BRAM_MAX_POP) instead of the route
+#             cap: with it the reset tree reaches every LUT4AB tile of F4 and the demo
+#   rffix=1   the RegFile pins are routed with BRAM_MAX_POP too (the route cap left W_en, address
+#             and data pins to fill: X sources that stay in the entries), a data pin without a
+#             pad gets a constant
+#   rst2=V    (with the SR pulse) a second pulse at vector V ("__rst_at" a list): the SR paths are
+#             tested with the chain flops defined (an SR stuck at 0 then shows, as the early
+#             meminit=2 pulse no longer does)
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -628,6 +637,8 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         sels[rt]["__rst"] = wm.PADS_IN[j % len(wm.PADS_IN)]
         if getattr(cfg, "mem_init", None):   # MEM_INIT: the pulse after the BlockRAM init vectors
             sels[rt]["__rst_at"] = getattr(cfg, "mem_rst_at", MEM_INIT_N - 1)
+        if opt("rst2") > sels[rt].get("__rst_at", 0):   # rst2=V: a second pulse at vector V
+            sels[rt]["__rst_at"] = [sels[rt].get("__rst_at", 0), opt("rst2")]
     for net, bits in getattr(cfg, "mem_init", {}).items():   # MEM_INIT: the pads' init values
         t, p = pad_port(g.arr, net)
         sels[t].setdefault("__ini", {})[p] = list(bits)
@@ -1001,6 +1012,9 @@ def sr_tree(cfg) -> tuple[int, int]:
     py = arr.io_tiles[j // len(wm.PADS_IN)][1]
     before0 = set(cfg.sel)
     miss = 0
+    cap = g.max_pop
+    if opt("srfix"):   # the far-route cap of the BlockRAM pins: the route cap alone left most tiles
+        g.max_pop = BRAM_MAX_POP   # unreached (demo 10 of 84, F4 9-11 of 15); all are reachable
     for t in sorted(arr.lut_tiles, key=lambda t: (abs(t[1] - py), t[0], t[1])):
         srs = [(t, f"L{x}_SR") for x in sc.LUTS]
         tgt = g.src(srs[0], 1) if srs[0] in g.pos else None   # J_SR_END0 (code 0: GND)
@@ -1022,6 +1036,7 @@ def sr_tree(cfg) -> tuple[int, int]:
             cfg.assign(i, 0)
         _undo(cfg, before)
         miss += 1
+    g.max_pop = cap
     cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
     return len(cfg.sr_tiles), miss
 
@@ -1043,7 +1058,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     cfg.lut_ci = {}
     cfg.sr_pad, cfg.sr_tiles = sr_pad(arr, bias), set()   # SR_PULSE: chosen now (_ctrl), routed last
     cfg.mem_init = {}   # MEM_INIT: BlockRAM pad net -> its values in the first MEM_INIT_N vectors
-    mi2 = opt("meminit") == 2 and MEM_INIT and cfg.sr_pad is not None
+    mi2 = opt("meminit") in (2, 3) and MEM_INIT and cfg.sr_pad is not None
     cfg.__dict__.pop("mem_rst_at", None)   # meminit=2: the SR pulse vector (fill: "__rst_at")
     cfail = dmiss = 0                      # meminit=2: C bits at GND against the plan, data bits missed
     if getattr(cfg.g, "ci_nodes", None):
@@ -1065,6 +1080,10 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     # 4 words per config, a read never returns a word before it is written once), bits 2..4
     # the config index on all three ports, data from pads: the RegFile is a 4-bit register
     # on a few words (AD = BD = D one clock later)
+    rffix = opt("rffix") and rf
+    if rffix:   # rffix=1: the far-route cap, a data bit without a pad gets a constant
+        cap_rf, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
+    fails_rf = fails
     for ri, (r, p) in enumerate(rf.items()):
         if not arr.lut_tiles:
             break
@@ -1110,8 +1129,13 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         for k in range(4):   # write data from pad inputs (defined every vector)
             if any(route_to(cfg, src, {p["D"][k]}, True) for src in _rot(pads, k)):
                 links += 1
+            elif rffix and any(route_const(cfg, v, [p["D"][k]], r, bias + ri) for v in (k & 1, 1 - (k & 1))):
+                links += 1   # a constant: never an X source left to fill (X kept in the entries)
             else:
                 fails += 1
+    if rffix:
+        cfg.g.max_pop = cap_rf
+        fails_rf = fails - fails_rf
     # BRAM: C by the config index (write width C0 C1: 32 / 16 / 8 bit, read width C2 C3,
     # output register C5; C4 = 1: write every cycle, else wr_data[20] from a pad), the 0s
     # from the muxes' GND inputs; read address = write address (a constant, config index
@@ -1171,7 +1195,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         links += 6
         n_init = MEM_INIT_N
         if mi2:   # the write width the C bits really got: 2 / 4 / 8 writes cover both words
-            n_init = MEM_INIT_LEN[2 * cval[0] + cval[1]]
+            n_init = MEM_INIT_LEN[2 * cval[0] + cval[1]] if opt("meminit") == 2 else MEM_INIT_N
             cfail += sum(want[j_] and not cval[j_] for j_ in range(6))
         init = {}   # MEM_INIT: pad -> its values in the first n_init vectors
         init[pa] = [j_ & 1 for j_ in range(n_init)]
@@ -1235,6 +1259,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     rep = {"links": links, "fails": fails, "const_luts": n_const}
     if mi2 and br:   # silent degradations of the BlockRAM pinning, logged (configs.json log)
         rep.update(bram_cfail=cfail, bram_dmiss=dmiss, rst_at=getattr(cfg, "mem_rst_at", None))
+    if rffix:
+        rep["rf_fails"] = fails_rf
     if cfg.sr_pad is not None:   # after the chains: the reset tree takes what they leave
         rep["sr_tiles"], rep["sr_fails"] = sr_tree(cfg)
     return rep
