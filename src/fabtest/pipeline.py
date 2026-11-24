@@ -7,7 +7,7 @@ results/<fabric>/<run>/:
                             config; --extend adds configs) or copied (--configs-from)
   work.json                 the work dir the run belongs to
   faultsim/sample.json      the fault sample (seed, size) and what it was simulated from
-                            (configs, netlist, kernel, vectors)
+                            (configs, netlist, kernel, vectors, stimulus code)
   faultsim/chunk_<i>.csv    per sampled fault: status per config (D detected, P possibly,
                             T / U not); a chunk that exists is not run again
   faultsim/configs.json     configs that pass the fault-free check, and those left out
@@ -179,16 +179,20 @@ def _stims(spec, cfg_path: Path, only: list[int] | None = None):
 
 def _inputs_meta(work: Path, run: Path, vectors: int) -> dict:
     """What a fault simulation is simulated from (sample.json): the configs, the netlist
-    (content hash), the random vectors, the kernel and its mode."""
+    (content hash), the random vectors, the kernel and its mode, the stimulus / model code
+    (stimuli.code_key, the content of what stimuli._code_hash covers)."""
     from fabtest import synth
+    from fabtest.sim import stimuli
     from fabtest.sim.fastsim import fastsim
     return {"configs": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
             "netlist": synth.netlist_key(work), "vectors": vectors, "kernel": fastsim.kernel_key(),
-            "osc": os.environ.get("FASTSIM_OSC", "kill"), "limit_factor": LIMIT_FACTOR}
+            "osc": os.environ.get("FASTSIM_OSC", "kill"), "limit_factor": LIMIT_FACTOR,
+            "stim": stimuli.code_key()}
 
 
 _INPUT_KEYS = {"configs": "other configs", "of": "another fault list", "kernel": "another fault-simulation kernel",
-               "osc": "another FASTSIM_OSC mode", "limit_factor": "another step limit"}
+               "osc": "another FASTSIM_OSC mode", "limit_factor": "another step limit",
+               "stim": "other stimulus / model code"}
 
 
 def _stale(old: dict, new: dict, work: Path) -> tuple[str, str] | None:

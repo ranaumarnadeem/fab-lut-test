@@ -178,6 +178,12 @@ def t_stale(fails: list) -> None:
         got = pipeline._stale(old, meta, work)
         if (got and got[0]) != want:
             fails.append(f"stale chunks: {old} -> {got}, want {want}")
+    # the stimulus / model code (sample.json "stim"): another one is stale, none stored is not
+    new = {**meta, "stim": "s2"}
+    for old, want in (({**meta, "stim": "s1"}, "inputs"), ({**meta, "stim": "s2"}, None), (meta, None)):
+        got = pipeline._stale(old, new, work)
+        if (got and got[0]) != want:
+            fails.append(f"stale chunks (stim): {old.get('stim')} -> {got}, want {want}")
 
 
 def main() -> None:

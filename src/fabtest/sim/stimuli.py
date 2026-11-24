@@ -96,6 +96,27 @@ def _code_hash() -> str:
     return _CODE_HASH
 
 
+_CODE_KEY = None
+
+
+def code_key() -> str:
+    """Content hash of the same code as _code_hash (model, BEL plugins, this file, rtl/), by
+    path relative to the package / rtl/ and content only: a fault simulation's sample.json
+    keeps it ("stim"), so another checkout or a touched file of the same code is not stale."""
+    global _CODE_KEY
+    if _CODE_KEY is None:
+        from fabtest.paths import RTL
+        pkg = Path(__file__).resolve().parent.parent
+        h = hashlib.sha1()
+        for f in sorted([*(pkg / "model").glob("*.py"), *(pkg / "bels").glob("*.py"), Path(__file__).resolve()]):
+            h.update(f"{f.relative_to(pkg)}:".encode() + f.read_bytes())
+        for f in sorted(RTL.rglob("*")):
+            if f.is_file():
+                h.update(f"rtl/{f.relative_to(RTL)}:".encode() + f.read_bytes())
+        _CODE_KEY = h.hexdigest()
+    return _CODE_KEY
+
+
 def _fabric_key(ff) -> str:
     """What the model of ff is built from: the spec (or the demo default), its options."""
     spec = getattr(ff, "spec", None)
