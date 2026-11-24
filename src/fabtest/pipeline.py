@@ -949,6 +949,18 @@ def report(spec, run: Path) -> str:
             continue
         ci = 1.96 * math.sqrt(p * (1 - p) / tot[k])
         L.append(f"  {k:20s} {tot[k]:8d} sampled: {100 * p:6.2f}% +- {100 * ci:.2f}{tail}")
+    exc = spec.cfg.get("report", {}).get("exclude") or []
+    if exc and work_of(run) is not None:   # [report] exclude: the memories out of the test scope
+        from fabtest import memscope
+        ex = memscope.excluded(spec, work_of(run), exc, {r["id"] for r in rows})
+        keep = [r for r in rows if r["id"] not in ex]
+        k = sum(any(r[c] == "D" for c in cfgs) for r in keep)
+        p = k / max(len(keep), 1)
+        left = Counter(ex.values())
+        acc = f"{100 * p:6.2f}%" if every else \
+            f"{100 * p:6.2f}% +- {100 * 1.96 * math.sqrt(p * (1 - p) / max(len(keep), 1)):.2f}"
+        L.append(f"  {'fabric w/o memories':20s} {len(keep):8d} {'faults: ' if every else 'sampled:'} {acc}"
+                 f"   (left out: {', '.join(f'{m} {n}' for m, n in sorted(left.items()))})")
     if unt is not None:
         L.append("  untestable: proven by SAT on the fault's tile (fabtest untestable)")
     left = json.loads((fdir / "configs.json").read_text()).get("left_out", []) if (fdir / "configs.json").exists() else []
