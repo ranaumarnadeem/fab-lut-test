@@ -177,7 +177,11 @@ def config_x(ff, data: dict, c: int, nl=None) -> dict:
     if nl is not None and pads:
         from fabtest.sim.fastsim import fastsim
         st = stimuli.build_stim(ff, data, c)
-        rows = fastsim.outputs(nl, st)
+        try:
+            rows = fastsim.outputs(nl, st)
+        except RuntimeError as err:   # the fault-free check fails: the config is left out anyway
+            e["gates_error"] = str(err)
+            return e
         oi = pads   # st.out_names in border_out order (as trackcmp.x_profile reads them)
         samp = [k for k in range(nv) if flags[k]]
         gx = [0] * nv
@@ -217,7 +221,8 @@ def xreport(spec, work, run, only=None, gates: bool = False, top: int = 6) -> tu
             continue
         e = config_x(ff, data, c, nl)
         out.append(e)
-        g = f", gates {e['x_gates']:.1f}% (model X / gates defined: {e['pessimistic']})" if "x_gates" in e else ""
+        g = f", gates {e['x_gates']:.1f}% (model X / gates defined: {e['pessimistic']})" if "x_gates" in e else \
+            f", gates: {e['gates_error']}" if "gates_error" in e else ""
         L.append(f"  {e['config']}: pad X model {e['x_model']:.1f}%{g}; pulse {e['rst_at']}, "
                  f"X after it in {e['x_vectors_after_pulse']} vectors (first {e['first_x_after_pulse']}), "
                  f"last X {e['last_x']}")
@@ -234,7 +239,8 @@ def xreport(spec, work, run, only=None, gates: bool = False, top: int = 6) -> tu
         mean = sum(e["x_model"] for e in out) / len(out)
         worst = max(out, key=lambda e: e["x_model"])
         L.append(f"  mean pad X model {mean:.2f}%, worst {worst['config']} {worst['x_model']:.1f}%"
-                 + (f"; gates mean {sum(e['x_gates'] for e in out) / len(out):.2f}%" if gates else ""))
+                 + (f"; gates mean {sum(e['x_gates'] for e in out if 'x_gates' in e) / max(sum('x_gates' in e for e in out), 1):.2f}%"
+                    if gates else ""))
         tot = Counter()
         for e in out:
             tot.update(e["sources"])
