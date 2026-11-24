@@ -157,8 +157,10 @@ public:
     }
 
     // Cfg.route: Dijkstra from start to the nearest observed net; None or the path's new
-    // (mux, code) steps from start on. use_open: the open-work costs (set_open) apply
-    py::object route(int32_t start, const std::vector<Code>& banned_list, int64_t cap, bool wires_only, bool use_open) {
+    // (mux, code) steps from start on. use_open: the open-work costs (set_open) apply;
+    // cutfix (route --opt cutfix=1): no fixed edge into a cut net, as reaches / path_muxes
+    py::object route(int32_t start, const std::vector<Code>& banned_list, int64_t cap, bool wires_only, bool use_open,
+                     bool cutfix) {
         if (start < 0 || start >= n_) return py::none();
         for (int32_t v : touched_) { dist_[v] = kInf; prev_[v] = Prev{-1, -1, -1}; }
         touched_.clear();
@@ -193,7 +195,7 @@ public:
                 }
             };
             for (auto& [t, c] : fixed_[v])
-                if (!(wires_only && c > 0)) relax(t, c, -1, -1);
+                if (!(wires_only && c > 0) && !(cutfix && cut_[t])) relax(t, c, -1, -1);
             for (auto& [i, k] : readers_[v]) {
                 bool is_banned = false;
                 for (auto& bk : banned_list) if (bk.first == i && bk.second == k) { is_banned = true; break; }

@@ -41,8 +41,10 @@ FULL = {
     "run": [T / "cli" / "test_run.py"],
     "cfgtest_full": [T / "cfgtest" / "test_cfgtest_demo.py", "--full"],
 }
-EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), about 25 min
+EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), about 25 min;
+    # cutfix: route --opt cutfix=1 native = Python on F1 (local work dir, else SKIP)
     "r2_python": ["--env", "FABTEST_NATIVE=0", T / "patterns" / "regress_demo.py", "--level", "R2"],
+    "cutfix": [T / "patterns" / "cutfix_check.py"],
 }
 
 

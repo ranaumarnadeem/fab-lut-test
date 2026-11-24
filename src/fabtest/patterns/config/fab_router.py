@@ -57,6 +57,8 @@ MEM_INIT_N = 8
 # options, every one off when not given; read through opt(). What the fault simulation must
 # apply goes into the config's own sels as a "__" marker (as "__rst", "__ini"), never from here.
 #   idx0=N    bias offset of the new configs (pipeline.route; neutral replicates: multiples of 1152)
+#   cutfix=1  Cfg.route / native Router::route do not enter cut nets (constant LUT outputs, cut
+#             carry nodes), as succ / reaches / path_muxes already do (REVIEW item 1.6)
 OPTS: dict = {}
 
 
@@ -334,6 +336,7 @@ class Cfg:
         dist, prev, pq = {start: 0.0}, {}, [(0.0, start)]
         cap = self.g.max_pop
         pops = 0
+        cut = self.cut if opt("cutfix") else ()   # cutfix: no fixed edge into a cut net (as succ)
         while pq:
             d, n = heapq.heappop(pq)
             if d > dist.get(n, 1e18):
@@ -353,7 +356,7 @@ class Cfg:
             # wires_only (routes that carry a value: constants, addresses, data): no BEL
             # edges (cost > 0, LUT input -> output), whose output is a different signal
             cand = [(t, c, None) for t, c in self.g.fixed.get(n, ())
-                    if not (getattr(self, "wires_only", False) and c > 0)]
+                    if not (getattr(self, "wires_only", False) and c > 0) and t not in cut]
             for i, k in self.g.readers.get(n, ()):
                 if (i, k) in banned:
                     continue
@@ -521,7 +524,7 @@ class NativeCfg(Cfg):
                              [pos[i] for i in self._open_muxes(open_work)])
         pos = self.g.pos
         res = self._r.route(self._id(start), [(pos[i], k) for i, k in banned], self.g.max_pop or 0,
-                            bool(getattr(self, "wires_only", False)), bool(open_work))
+                            bool(getattr(self, "wires_only", False)), bool(open_work), bool(opt("cutfix")))
         if res is None:
             return None
         self.last_end = self._names[self._r.last_end()]
