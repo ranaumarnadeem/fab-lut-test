@@ -59,6 +59,7 @@ MEM_INIT_N = 8
 #   idx0=N    bias offset of the new configs (pipeline.route; neutral replicates: multiples of 1152)
 #   cutfix=1  Cfg.route / native Router::route do not enter cut nets (constant LUT outputs, cut
 #             carry nodes), as succ / reaches / path_muxes already do (REVIEW item 1.6)
+#   chainvar, chaincyc, ofill, fillonly, order, retry, rlog: observation levers (observe.py)
 OPTS: dict = {}
 
 
@@ -551,17 +552,49 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
 
     def work(i):
         return sum(len(open_work.get((*i, k), ())) for k in range(MM(i).fan_in))
-    order = sorted((i for i in g.ids if work(i)),
-                   key=lambda i: (-hist.get(i, 0), -work(i), (g.pos[i] + bias * 7) % len(g.ids)))
+    if opt("order"):   # observe.py: hard-first (static + learned difficulty) after history
+        from fabtest.patterns.config import observe
+        key = lambda i: (-hist.get(i, 0), -observe.difficulty(g, i, open_work), -work(i),  # noqa: E731
+                         (g.pos[i] + bias * 7) % len(g.ids))
+    else:
+        key = lambda i: (-hist.get(i, 0), -work(i), (g.pos[i] + bias * 7) % len(g.ids))  # noqa: E731
+    order = sorted((i for i in g.ids if work(i)), key=key)
+    if opt("fillonly") and bias - int(opt("idx0")) >= int(opt("fillonly")):
+        order = []   # observe.py fillonly: backbone and fill only
+    global BACK_MAX_POP
+    retry, cap0, back0, tried, failed = int(opt("retry")), g.max_pop, BACK_MAX_POP, 0, 0
     for i in order:
         if i in cfg.sel:
             continue
         ks = sorted((k for k in range(MM(i).fan_in) if open_work.get((*i, k))),
                     key=lambda k: (-len(open_work[(*i, k)]), (k + bias) % MM(i).fan_in))
-        for k in ks:
-            if cfg.try_cover(i, k, open_work):
-                break
-    return fill(g, cfg, open_work, bias)
+        if retry and hist.get(i, 0) >= 2:   # observe.py retry: a larger search for a target that failed twice
+            g.max_pop = cap0 * retry if cap0 else cap0
+            BACK_MAX_POP = back0 * retry
+        try:
+            for k in ks:
+                tried += 1
+                if cfg.try_cover(i, k, open_work):
+                    break
+            else:
+                failed += bool(ks)
+        finally:
+            g.max_pop, BACK_MAX_POP = cap0, back0
+    if opt("reobs"):   # observe.py: covers for the free unobserved muxes (n-detect)
+        from fabtest.patterns.config import observe
+        t2, g2 = observe.reobserve(g, cfg, open_work, bias)
+        tried, failed = tried + t2, failed + t2 - g2
+    if opt("rlog"):   # observe.py route log: the free muxes the fill gets, observed ones among them
+        free = [i for i in g.real if i not in cfg.sel]
+        nfree, nfree_obs = len(free), sum(1 for i in free if cfg.obs_has(g.net_of[i]))
+    sels = fill(g, cfg, open_work, bias)
+    if opt("order") or opt("rlog") or opt("reobs"):   # observe.py: after the fill, whose codes observe more
+        from fabtest.patterns.config import observe
+        if opt("rlog"):
+            g.last_rlog = {**observe.route_log(g, cfg, tried, failed), "free": nfree, "free_obs": nfree_obs}
+        if opt("order") or opt("reobs"):
+            observe.learn(g, cfg)
+    return sels
 
 
 def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
@@ -576,6 +609,10 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
     for i, k in cfg.sel.items():
         used[i[0]].add(g.src(i, k))
     tries = 0
+    if opt("ofill"):   # observe.py: from the observed frontier backwards
+        from fabtest.patterns.config import observe
+        observe.fill_loop(g, cfg, open_work, bias, todo, used)
+        todo = []
     while todo:
         i = todo.pop(0)
         fan = MM(i).fan_in
@@ -1020,6 +1057,12 @@ def sr_tree(cfg) -> tuple[int, int]:
     return len(cfg.sr_tiles), miss
 
 
+def link_pins(cfg: Cfg, t, x) -> list:
+    """The input pins (0..3) of LUT x of tile t that a chain link may enter, in order (a hook
+    for restrictions such as a carry stopper's): all four, I0 not in carry mode (it reads Ci)."""
+    return [j for j in range(4) if j or x not in cfg.lut_ci.get(t, ())]
+
+
 def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     """Observation backbone: per row, the LUTs of the row linked into one chain
     (each LUT output routed into an input of the next LUT, from the east tile to
@@ -1190,7 +1233,11 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             cfg.mem_init.update(init)
         cfg.g.max_pop = cap
     cfg.pinned = set(cfg.sel) - sel0 if (rf or br) else set()   # RegFile / BRAM routes: never moved
-    for y in sorted({t[1] for t in arr.lut_tiles}):
+    if opt("chainvar"):   # observe.py: chain variety per config
+        from fabtest.patterns.config import observe
+        l2, f2 = observe.chain_block(cfg, bias)
+        links, fails = links + l2, fails + f2
+    for y in () if opt("chainvar") else sorted({t[1] for t in arr.lut_tiles}):
         row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: -t[0])
         order = [(t, sc.LUTS[(k + bias) % 8]) for t in row for k in range(8)
                  if sc.LUTS[(k + bias) % 8] not in cfg.lut_const.get(t, {})]
@@ -1203,8 +1250,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             if not seg:   # a row with fewer free LUTs than CHAINS: no chain here
                 continue
             for (ta, xa), (tb, xb) in zip(seg, seg[1:]):
-                pins = {arr.canon(tb, f"L{xb}_I{j}") for j in range(4)
-                        if j or xb not in cfg.lut_ci.get(tb, ())}   # carry mode: I0 not read
+                pins = {arr.canon(tb, f"L{xb}_I{j}") for j in link_pins(cfg, tb, xb)}
                 if route_to(cfg, arr.canon(ta, f"L{xa}_O"), pins):
                     links += 1
                 else:
@@ -1290,7 +1336,8 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
             continue
         stall = 0
         configs.append({arr.tn(t): s for t, s in sels.items()})
-        log.append({"gain": gained, "open": left, **({"backbone": g.last_seed} if getattr(g, "last_seed", None) else {})})
+        log.append({"gain": gained, "open": left, **({"backbone": g.last_seed} if getattr(g, "last_seed", None) else {}),
+                    **({"rlog": g.last_rlog} if opt("rlog") else {})})
         if checkpoint is not None:
             checkpoint(configs, log, total, left)
     return configs, open_work, total, log, hist
