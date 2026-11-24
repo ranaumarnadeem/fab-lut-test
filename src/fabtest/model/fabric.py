@@ -515,6 +515,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     XW = [(1, 1)] * 32
     bst = {k: {"mem": {}, "a1": [(1, 1)] * 8, "col": (1, 1), "sel": [(1, 1)] * 2,
                "oreg": list(XW), "q": list(XW)} for k in br}
+    for k in br:   # what-if (bels/std.py "bypass"): the SRAM bypassed, read data = last write data
+        if br[k].get("bypass"):
+            bst[k].update(bypass=1, byp=list(XW))
 
     def defd(x):
         return not (x[0] and x[1])
@@ -527,7 +530,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
 
     def rd_muxed(st, rdc):
         """BlockRAM_1KB rd_dout_muxed from the current state."""
-        if st["col"] != (0, 1) or not all(defd(b) for b in st["a1"]):
+        if st.get("bypass"):
+            dout = list(st["byp"])
+        elif st["col"] != (0, 1) or not all(defd(b) for b in st["a1"]):
             dout = list(XW)
         else:
             dout = list(st["mem"].get(num(st["a1"]), XW))
@@ -554,6 +559,8 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             c = [v[n] for n in p["C"]]
             if not all(defd(x) for x in c):
                 st.update(mem={}, a1=[(1, 1)] * 8, col=(1, 1), oreg=list(XW), q=list(XW))
+                if st.get("bypass"):
+                    st["byp"] = list(XW)
                 continue
             c = [x[0] for x in c]
             wrc, rdc, c4, c5 = 2 * c[0] + c[1], 2 * c[2] + c[3], c[4], c[5]
@@ -587,6 +594,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                     old = st["mem"].get(a, XW)
                     st["mem"][a] = [place[i] if (sure and i in place) else
                                     (merge(old[i], place[i]) if i in place else old[i]) for i in range(32)]
+                if st.get("bypass"):   # bypass_q <= muxed_data_in (0 outside the written part)
+                    new = [place.get(i, (0, 1)) for i in range(32)]
+                    st["byp"] = new if el == 0 else [merge(o, n) for o, n in zip(st["byp"], new)]
             # read-during-write of the same address (undefined for the macro): X
             if not eh:
                 col = (0, 1)
