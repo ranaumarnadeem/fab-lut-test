@@ -184,6 +184,12 @@ def t_stale(fails: list) -> None:
         got = pipeline._stale(old, new, work)
         if (got and got[0]) != want:
             fails.append(f"stale chunks (stim): {old.get('stim')} -> {got}, want {want}")
+    # drop mode (faultsim --drop, sample.json "drop"): the other mode is another sample
+    dm = {**meta, "drop": True}
+    for old, new, want in ((dm, meta, "sample"), (meta, dm, "sample"), (dm, dm, None), (meta, meta, None)):
+        got = pipeline._stale(old, new, work)
+        if (got and got[0]) != want:
+            fails.append(f"stale chunks (drop): {old.get('drop')} / {new.get('drop')} -> {got}, want {want}")
 
 
 def main() -> None:

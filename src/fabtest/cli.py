@@ -9,6 +9,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check).
   python3 -m fabtest route <work dir> [--run NAME] [--configs 24] [--chains 2] [--extend]
                            [--sr-pulse] [--mem-init] [--opt KEY[=VAL] ...]
   python3 -m fabtest faultsim <work dir> [--run NAME] [--configs-from JSON] [--sample 2000] [--jobs 4] [--force]
+                              [--drop]
   python3 -m fabtest report <work dir> [--run NAME]
   python3 -m fabtest powerup <work dir> [--run NAME] [--sample 400] [--max-u 10]
   python3 -m fabtest untestable <work dir> [--run NAME] [--jobs 4]
@@ -153,7 +154,7 @@ def cmd_faultsim(a) -> None:
     fs = s.cfg["faultsim"]
     pick = lambda v, k: fs[k] if v is None else v   # noqa: E731
     pipeline.faultsim(s, w, run, pick(a.sample, "sample"), pick(a.seed, "seed"), pick(a.chunk, "chunk"),
-                      pick(a.jobs, "jobs"), a.force)
+                      pick(a.jobs, "jobs"), a.force, drop=a.drop)
     print(pipeline.report(s, run), end="")
 
 
@@ -298,6 +299,9 @@ def main(argv=None) -> None:
     p.add_argument("--run", help="run name (default: the latest run)")
     p.add_argument("--force", action="store_true",
                    help="the run holds another sample: move it to faultsim/stale/ and simulate this one")
+    p.add_argument("--drop", action="store_true",
+                   help="fault dropping: configs in order, each only on the faults no earlier config "
+                        "detects (- in the chunks; faultsim/curve.json)")
     p = sub.add_parser("report", help="coverage from the fault simulation results")
     p.add_argument("work")
     p.add_argument("--run", help="run name (default: the latest run)")
