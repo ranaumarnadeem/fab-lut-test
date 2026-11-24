@@ -46,6 +46,13 @@ BIDIR = int(os.environ.get("FABTEST_BIDIR", "2") or 0)
 # the SR muxes, the J_SR path and both reset values are tested. The reset pad rotates over
 # the border inputs per config and drives no test route.
 SR_PULSE = int(os.environ.get("FABTEST_SRP", "0") or 0)
+# FABTEST_MEMINIT=1 (fabtest route --mem-init, with the SR pulse): the first MEM_INIT_N vectors
+# count through each BlockRAM's pads (write address bit 0, even and odd data bits: the half /
+# byte selects), so every half / byte of both words a config uses is written before the
+# chains read it; the SR pulse comes at the last of them and clears the X the chains took
+# meanwhile. A pad has one such role per config (later BlockRAMs take other pads).
+MEM_INIT = int(os.environ.get("FABTEST_MEMINIT", "0") or 0)
+MEM_INIT_N = 8
 BACK_MAX_POP = 4000   # backward search cap (nets popped)
 BIDIR_STATS = defaultdict(int)   # drive_input: already driven / routed / failed
 CBITS_PATTERN = [0x0F, 0xF0, 0x33, 0xCC, 0x55, 0xAA]   # W_IO Config_access bits per config
@@ -597,7 +604,13 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         for t in cfg.sr_tiles:
             sels[t]["__srp"] = 1
         j = g.arr.border_in.index(cfg.sr_pad)
-        sels[g.arr.io_tiles[j // len(wm.PADS_IN)]]["__rst"] = wm.PADS_IN[j % len(wm.PADS_IN)]
+        rt = g.arr.io_tiles[j // len(wm.PADS_IN)]
+        sels[rt]["__rst"] = wm.PADS_IN[j % len(wm.PADS_IN)]
+        if getattr(cfg, "mem_init", None):   # MEM_INIT: the pulse after the BlockRAM init vectors
+            sels[rt]["__rst_at"] = MEM_INIT_N - 1
+    for net, bits in getattr(cfg, "mem_init", {}).items():   # MEM_INIT: the pads' init values
+        t, p = pad_port(g.arr, net)
+        sels[t].setdefault("__ini", {})[p] = list(bits)
     if g.arr.cycles(sels):
         moves = g.arr.break_loops(sels, max_moves=getattr(g.arr, "loop_max_moves", 2000),
                                   pinned=getattr(cfg, "pinned", frozenset()))
@@ -839,6 +852,17 @@ def pads_near(arr, y: int, names, avoid=()) -> list:
     return [n for yy in rows for q in names if (n := arr.canon((-1, yy), q)) not in avoid]
 
 
+def pad_port(arr, net):
+    """(W_IO tile, PADS_IN port) of a border input, given as its PAD/ name or its fabric-side
+    net (A_O / B_O of the W_IO); None for any other net."""
+    from fabtest.model import wio_model as wm
+    for j, n in enumerate(arr.border_in):
+        t, p = arr.io_tiles[j // len(wm.PADS_IN)], wm.PADS_IN[j % len(wm.PADS_IN)]
+        if net in (n, arr.canon(t, p.removesuffix("_top"))):
+            return t, p
+    return None
+
+
 def sr_avoid(cfg) -> set:
     """The reset pad of an SR-pulse config and its fabric-side net (A_O / B_O of its W_IO):
     no RegFile / BlockRAM pin takes it (a write enable or address stuck after the first
@@ -998,6 +1022,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     cfg.set_cut(())
     cfg.lut_ci = {}
     cfg.sr_pad, cfg.sr_tiles = sr_pad(arr, bias), set()   # SR_PULSE: chosen now (_ctrl), routed last
+    cfg.mem_init = {}   # MEM_INIT: BlockRAM pad net -> its values in the first MEM_INIT_N vectors
     if getattr(cfg.g, "ci_nodes", None):
         ci, cuts = set(ci), set()
         for k, (a, b) in cfg.g.ci_nodes.items():
@@ -1097,7 +1122,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 links += 2
             else:
                 fails += 1
-        pads = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg)), bias + k)
+        pads = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | set(cfg.mem_init)), bias + k)
         helpers_t = _rot(lut_rank(arr, near, -1, 3), bias + k)
         cap, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
         pa = None
@@ -1121,6 +1146,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             cfg.g.max_pop = cap
             continue
         links += 6
+        init = {}   # MEM_INIT: pad -> its values in the first MEM_INIT_N vectors
+        init[pa] = [j_ & 1 for j_ in range(MEM_INIT_N)]
         # data: even bits from one pad, odd bits from another (the half / byte selects
         # wr_data[17:16] and [25:24] then take all four values)
         used = {pa}
@@ -1133,15 +1160,20 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                     links += sum(got)
                     fails += len(got) - sum(got)
                     used.add(src)
+                    init[src] = [(j_ >> (1 + par)) & 1 for j_ in range(MEM_INIT_N)]
                     break
                 _undo(cfg, before)
             else:
                 fails += len(bits)
         if we_pad:
-            if any(route_to(cfg, src, {bp["wr_data"][20]}, True) for src in pads if src not in used):
+            src = next((s_ for s_ in pads if s_ not in used and route_to(cfg, s_, {bp["wr_data"][20]}, True)), None)
+            if src is not None:
                 links += 1
+                init[src] = [1] * MEM_INIT_N   # write enable on through the init vectors
             else:
                 fails += 1
+        if MEM_INIT and cfg.sr_pad is not None:
+            cfg.mem_init.update(init)
         cfg.g.max_pop = cap
     cfg.pinned = set(cfg.sel) - sel0 if (rf or br) else set()   # RegFile / BRAM routes: never moved
     for y in sorted({t[1] for t in arr.lut_tiles}):
@@ -1174,6 +1206,23 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     return rep
 
 
+def _invec_patch(arr, sels) -> dict:
+    """MEM_INIT: border inputs as the config's vectors drive them (stimuli.config_vectors):
+    the BlockRAM pads' init values, the reset pad's pulse after them (PAD/ name -> samples)."""
+    out = {}
+    for t in arr.io_tiles:
+        s = sels.get(t, {})
+        for p, bits in s.get("__ini", {}).items():
+            n = f"PAD/{arr.out_or_pad(t, p)}"
+            v = arr.invec[n]
+            for k, b in enumerate(bits):
+                v = v | (1 << k) if b else v & ~(1 << k)
+            out[n] = v
+        if "__rst" in s:
+            out[f"PAD/{arr.out_or_pad(t, s['__rst'])}"] = 1 << s.get("__rst_at", 0)
+    return out
+
+
 def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
               hist0: dict | None = None, prior: list | None = None, seed=None, idx0: int = 0,
               checkpoint=None):
@@ -1203,7 +1252,13 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
             arr.invec[pad] = 1
         try:
             sels = build_config(g, open_work, hist, idx0 + len(configs), seed)
-            shown = fabric.grade(arr, sels)
+            post = _invec_patch(arr, sels) if MEM_INIT else {}   # init values, the later pulse
+            keep = {n: arr.invec[n] for n in post}
+            arr.invec.update(post)
+            try:
+                shown = fabric.grade(arr, sels)
+            finally:
+                arr.invec.update(keep)
         finally:
             if pad is not None:
                 arr.invec[pad] = saved

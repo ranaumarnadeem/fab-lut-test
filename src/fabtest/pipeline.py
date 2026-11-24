@@ -108,16 +108,20 @@ def apply_caps(ff, spec) -> None:
 
 
 def route(spec, run: Path, n_configs: int, chains: int = 2, extend: bool = False, ff=None,
-          sr_pulse: bool = False) -> Path:
+          sr_pulse: bool = False, mem_init: bool = False) -> Path:
     from fabtest.patterns.config import fab_router as fr
     out = run / "configs.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     ff = ff or model(spec)
     apply_caps(ff, spec)
     fr.CHAINS = chains
-    if sr_pulse:
+    if sr_pulse or mem_init:
         fr.SR_PULSE = 1   # the LUT flops' SR from a pad, 1 in the first vector only
+    if mem_init:
+        fr.MEM_INIT = 1   # BlockRAM words written in the first vectors, the SR pulse after them
     opts = {"sr_pulse": 1} if fr.SR_PULSE else {}
+    if fr.MEM_INIT:
+        opts["mem_init"] = 1
     prior, plog, ppass = [], [], []
     if extend and out.exists():
         d = json.loads(out.read_text())
