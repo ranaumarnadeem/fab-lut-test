@@ -28,8 +28,10 @@ Classes (the first that applies):
   masked in the tile  selected and observed, but with every latch of the tile as that config
                     loads it the fault cannot show in the tile: another setting hides it
                     (reconvergence, a LUT table, a register mode, or a faulty config bit
-                    that holds the value the config loads)
-  vector / X        selected, observed and locally testable in some config: the vectors,
+                    that holds the value the config loads); split by _masked_why into the
+                    fault site being a config latch, the other muxes' select latches, the
+                    other latches (LUT tables, mode bits), either group or both groups
+  vector / X       selected, observed and locally testable in some config: the vectors,
                     the timing (chain depth, the pulse) or X keep it undetected
 
 Select latches of a mux: the config latches of its tile whose forward cone (combinational
@@ -57,6 +59,9 @@ LATCH, DFF = 4, 5
 MAX_DEPTH = 16   # gate levels from a select latch to its mux output
 CLASSES = ("untestable", "undecided", "outside mux trees", "code never used", "not observed",
            "masked in the tile", "vector / X")
+MASKED = ("own latch", "other mux selects", "LUT / mode latches", "either group", "both groups", "undecided")
+_LATCHES: frozenset = frozenset()   # config latch outputs (set by gaps(), read by the workers)
+_SEL_NETS: frozenset = frozenset()   # the select latches of every mux
 
 
 def select_latches(nl, mux_of: dict) -> dict:
@@ -219,7 +224,36 @@ def _one(item):
         rec["class"] = "undecided"
     else:
         rec["class"] = "masked in the tile"
+        rec["masked"] = _masked_why(ck, bit, pol, near, sel, cfix[obs_c[0]])
     return fid, rec
+
+
+def _masked_why(ck, bit, pol, near, sel, fx0) -> str:
+    """Which latches of the first observing config (fx0: its latch values) mask a fault
+    (MASKED): the fault site is a config latch itself; else two solves, (1) the select
+    latches of the other switch-matrix muxes free, every other latch as loaded, (2) every
+    select latch as loaded, the other latches (LUT tables, mode bits) free: the fault shows
+    in the tile with (1) only, (2) only, either, or neither (both groups must change)."""
+    if bit in _LATCHES:
+        return MASKED[0]
+    own = {b for m in near for b, _ in sel.get(m, ())}
+    others = np.array(sorted(_SEL_NETS - own), dtype=np.int64)
+    f1 = fx0.copy()
+    if len(others):
+        f1[others] = 2
+    sn = np.array(sorted(_SEL_NETS), dtype=np.int64)
+    f2 = np.full(len(fx0), 2, dtype=np.int8)
+    f2[sn] = fx0[sn]
+    if ck.check(bit, pol, fixes=[f1, f2]) != "T":
+        return MASKED[5]
+    h, u = set(ck.hits), set(ck.undecided)
+    if h == {0}:
+        return MASKED[1]
+    if h == {1}:
+        return MASKED[2]
+    if h:
+        return MASKED[3]
+    return MASKED[5] if u else MASKED[4]
 
 
 def _grade(c):
@@ -316,18 +350,23 @@ def gaps(spec, work: Path, run: Path, jobs: int = 2, limit: int | None = None) -
         b = int(nl.net_bit[nets[r["id"]]])
         near = sorted(bit_of[mm] for mm in pk.nearest_muxes(nl, mux_of, b) if mm in bit_of)
         items.append((r["id"], b, int(r["polarity"]), near))
+    global _LATCHES, _SEL_NETS
     _G = (ck, cfix, sel, cfg_tuple, cfg_obs, neutral)
+    _LATCHES, _SEL_NETS = frozenset(int(b) for b in latch), frozenset(int(b) for b in sel_nets)
     with mp.get_context("fork").Pool(jobs) as pool:
         res = dict(pool.imap_unordered(_one, items, chunksize=16))
     _G = None
     part = {r["id"]: pipeline.part_of(spec, r["path"]) for r in und}
     cls = Counter(v["class"] for v in res.values())
+    msk = Counter(v["masked"] for v in res.values() if "masked" in v)
     by_part = defaultdict(Counter)
     for fid, v in res.items():
         by_part[part[fid]][v["class"]] += 1
     out = {}
     for fid, v in res.items():
         e = {"class": v["class"], "part": part[fid]}
+        if "masked" in v:
+            e["masked"] = v["masked"]
         if "mux" in v:
             e["codes"] = []
             for m, ts in v["mux"]:
@@ -341,7 +380,7 @@ def gaps(spec, work: Path, run: Path, jobs: int = 2, limit: int | None = None) -
         out[fid] = e
     meta = {"configs": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
             "netlist": synth.netlist_key(work), "faults_sampled": len(rows), "undetected": len(und),
-            "kept": kept, "classes": dict(cls), "by_part": {k: dict(v) for k, v in by_part.items()},
+            "kept": kept, "classes": dict(cls), "masked": dict(msk), "by_part": {k: dict(v) for k, v in by_part.items()},
             "maps": dict(n_map), "seconds": round(time.time() - t0)}
     from fabtest.util import atomic_write_text
     atomic_write_text(run / "gaps.json", json.dumps({**meta, "faults": out}, indent=0))
@@ -351,6 +390,8 @@ def gaps(spec, work: Path, run: Path, jobs: int = 2, limit: int | None = None) -
         if cls[k]:
             L.append(f"  {k:20s} {cls[k]:6d}  " + ", ".join(f"{p} {n[k]}" for p, n in sorted(by_part.items(),
                                                                                          key=lambda x: -x[1][k]) if n[k]))
+    if msk:
+        L.append("  masked in the tile by: " + ", ".join(f"{k} {msk[k]}" for k in MASKED if msk[k]))
     no_local = sum(1 for v in res.values() if v["class"] == "outside mux trees" and not v.get("local"))
     L.append(f"  outside mux trees with no config that can show it in its tile: {no_local} of {cls['outside mux trees']}")
     return "\n".join(L) + "\n"

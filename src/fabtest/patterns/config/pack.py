@@ -437,8 +437,8 @@ def pack(arr: fabric.Array, prior: list, nl, faults: list, K: int, time_limit: f
     idx0 = len(prior) if bias0 is None else bias0
     _JOB = (g, open_work, targets, tuple(kinds))
     cand = {}
-    with mp.get_context("fork").Pool(min(jobs, K)) as pool:
-        for bias, out in pool.imap_unordered(_candidates, range(idx0, idx0 + K)):
+    with mp.get_context("fork").Pool(min(jobs, K)) as pool:   # imap: cand in bias order, so the
+        for bias, out in pool.imap(_candidates, range(idx0, idx0 + K)):   # greedy's ties do not follow worker timing
             cand.update({(key, bias - idx0): r for key, r in out.items()})
     _JOB = None
     if g.ci_nodes:   # a route that reads a LUT's I0 excludes that LUT's carry mode (code 0 vs 1)
