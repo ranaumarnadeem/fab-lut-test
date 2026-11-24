@@ -17,7 +17,8 @@
   opaque = []             # BEL or macro modules modelled as X sources (not tested)
   [vectors]
   random = 54             # random vectors per config, after the 2 x log2(pads) counting ones
-                          # (vectors cost ~1 clock each, a config load thousands)
+                          # (vectors cost ~1 clock each, a config load thousands);
+                          # the environment's FABTEST_VECTORS_RANDOM=<n> overrides it
 
 The route caps default to the demo's values, scaled up by tile count (a fabric with
 more tiles than the demo's 158 gets proportionally larger caps; smaller ones keep the
@@ -36,6 +37,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import sys
 import tomllib
 from pathlib import Path
@@ -84,7 +86,14 @@ def load(work: Path, n_tiles: int | None = None) -> dict:
             d["route"][k] = int(round(d["route"][k] * n_tiles / DEMO_TILES))
     f = Path(work) / "project" / NAME
     _check_source(Path(work))
-    return _merge(d, _read(f), str(f)) if f.exists() else d
+    d = _merge(d, _read(f), str(f)) if f.exists() else d
+    env = os.environ.get("FABTEST_VECTORS_RANDOM", "")
+    if env:   # experiments: [vectors] random without a work-dir copy (sample.json keeps it)
+        try:
+            d["vectors"]["random"] = int(env)
+        except ValueError:
+            raise SystemExit(f"fabtest: FABTEST_VECTORS_RANDOM={env!r} is not an integer")
+    return d
 
 
 _WARNED: set = set()
