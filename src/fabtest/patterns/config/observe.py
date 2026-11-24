@@ -20,6 +20,7 @@
                  (reobserve; n-detect for the gate-level mux faults).
   rlog=1         route log per config (observed muxes, covers tried / failed) in configs.json.
   jitter=N       Cfg.route cost of a free mux + N / 10 x a per-config hash (set_jitter).
+  jitback=1      with jitter: the same costs on drive_input's backward paths (Python only).
   loopedges=1    loop-only edges for the combinational BEL ops of the other tile types and an
                  uncapped loop check (loop_edges; REVIEW 1.5; native router.cpp set_loop).
 """

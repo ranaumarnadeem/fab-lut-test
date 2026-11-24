@@ -773,6 +773,7 @@ def drive_input(cfg, net: str, avoid=frozenset()) -> bool:
     const = _const_nets(cfg)
     lutcut = cfg.__dict__.get("_lutcut", ())
     fpc = _fixed_pred_cost(g)
+    jb = cfg.__dict__.get("_jit") if opt("jitback") else None
     dist, prev, pq, pops = {net: 0.0}, {}, [(0.0, net)], 0
     end = None
     while pq:
@@ -806,6 +807,8 @@ def drive_input(cfg, net: str, avoid=frozenset()) -> bool:
                     s0 = g.src(i, k)
                     if s0 is not None:
                         c = 1.0 if not ow else 0.4 if ow.get((*i, k)) else 4.0 if i in om else 1.0
+                        if jb:   # observe.py jitback: the route jitter on backward paths too
+                            c += jb[g.pos[i]]
                         cand.append((s0, c, (i, k)))
         for a, c, step in cand:
             nd = d + c
