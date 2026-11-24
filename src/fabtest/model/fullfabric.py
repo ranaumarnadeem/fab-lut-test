@@ -279,6 +279,8 @@ class FullFabric(fabric.Array):
         seeds = [self.canon(t, n) for t in self.other_tiles for n in self.gen[self.types[t]].bel_out
                  if n not in self.bel_ops(t)]
         seeds += [self.canon(t, q) for t in self.io_tiles for q in wm.Q_SOURCES]
+        # the seeds ops() models as ("c", 0): X in the three-valued model (seq_expected), never a 0
+        self.x_seeds = set(seeds)
         if any(v is None for v in self.in_drv.values()):
             seeds.append("XU")
         # rings of fixed wires (no mux, no BEL: e.g. the 4-wires of a fabric only two rows
@@ -295,6 +297,7 @@ class FullFabric(fabric.Array):
                  for t in self.tiles for m in self.MT(t).values()
                  if m.model != "direct" and m.inputs and all(s.kind != "const" for s in m.inputs)]
         out, stack = set(seeds), list(seeds)
+        self.x_muxes = set()   # mux outputs unknown whatever the code (every input unknown)
         while stack:
             while stack:
                 n = stack.pop()
@@ -304,6 +307,7 @@ class FullFabric(fabric.Array):
                         stack.append(m)
             stack = [n for n, ins in muxes if n not in out and all(s in out for s in ins)]
             out.update(stack)
+            self.x_muxes.update(stack)
         return out
 
     def _is_bus(self, t, p) -> bool:
