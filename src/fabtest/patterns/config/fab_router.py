@@ -341,6 +341,7 @@ class Cfg:
         cap = self.g.max_pop
         pops = 0
         cut = self.cut if opt("cutfix") else ()   # cutfix: no fixed edge into a cut net (as succ)
+        jit = self.__dict__.get("_jit")
         while pq:
             d, n = heapq.heappop(pq)
             if d > dist.get(n, 1e18):
@@ -374,6 +375,8 @@ class Cfg:
                         c = 4.0
                     else:
                         c = 1.0
+                    if jit:   # observe.py jitter: a per-config cost on every free mux
+                        c += jit[self.g.pos[i]]
                     cand.append((self.g.net_of[i], c, (i, k)))
             for t, c, step in cand:
                 nd = d + c
@@ -556,6 +559,9 @@ def sels_of(g: Graph, sel: dict) -> dict:
 def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) -> dict:
     cfg = make_cfg(g)
     cfg.bias, cfg._open_work = bias, open_work
+    if opt("jitter"):   # observe.py: route costs varied per config
+        from fabtest.patterns.config import observe
+        observe.set_jitter(g, cfg, bias)
     g.last_seed = seed(cfg, bias) if seed is not None else None
 
     def work(i):

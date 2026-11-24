@@ -19,6 +19,7 @@
                  items or failed covers), least observed mux and code first, N codes at most
                  (reobserve; n-detect for the gate-level mux faults).
   rlog=1         route log per config (observed muxes, covers tried / failed) in configs.json.
+  jitter=N       Cfg.route cost of a free mux + N / 10 x a per-config hash (set_jitter).
   loopedges=1    loop-only edges for the combinational BEL ops of the other tile types and an
                  uncapped loop check (loop_edges; REVIEW 1.5; native router.cpp set_loop).
 """
@@ -284,6 +285,19 @@ def difficulty(g, i, open_work: dict) -> int:
     srcs = [g.src(i, k) for k in ks]
     c = min((cc.get(s, 50.0) for s in srcs if s is not None), default=0.0)
     return int(round(10 * (o + c + 10 * miss)))
+
+
+def set_jitter(g, cfg, bias: int) -> list:
+    """opt jitter=N: every free mux costs N / 10 x a per-config hash in [0, 1) more in
+    Cfg.route (native: Router.set_jitter), so ties and near ties between paths break
+    differently in every config and the covers take other muxes and codes."""
+    eps = int(_fr().opt("jitter")) / 10.0
+    vals = [eps * (((p * 2654435761) ^ (bias * 40503 + 12345)) % 1009) / 1009.0 for p in range(len(g.ids))]
+    cfg.__dict__["_jit"] = vals
+    r = cfg.__dict__.get("_r")
+    if r is not None:
+        r.set_jitter(vals)
+    return vals
 
 
 def loop_edges(g) -> dict:
