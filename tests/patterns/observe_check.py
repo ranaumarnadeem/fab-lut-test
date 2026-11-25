@@ -24,7 +24,13 @@ ARMS = {
     "chain_jit": ["chainvar=15", "jitter=5"],
     "fill_cover": ["ofill=2", "reobs=1", "order=1", "rlog=1"],
     "loop": ["loopedges=1", "chainvar=7"],
+    # chain_block_x: hash knobs, pad rotation, cuts, snake / columns, tile permutation
+    "chain_xh": ["chainvar=2015", "jitter=5"],
+    # schedule knobs, row permutation
+    "chain_xs": ["chainvar=2095", "jitter=5"],
 }
+# chainvar 4096 forces chain_block_x with the T5 knobs: its configs must equal chain_jit's
+SAME = ("chain_jit", ["chainvar=4111", "jitter=5"])
 
 
 def route(work: Path, base: Path, name: str, n: int, native: bool, opts: list) -> bytes:
@@ -62,6 +68,11 @@ def main() -> None:
         ok &= same and changed > 0
         print(f"  {name} ({' '.join(opts)}): native {'==' if same else '!='} Python; "
               f"{changed} of {len(off)} configs differ from the default route")
+        if name == SAME[0]:
+            x = json.loads(route(work, base, "chain_x4096", n, True, SAME[1]))["configs"]
+            eq = x == json.loads(a)["configs"]
+            ok &= eq
+            print(f"  {' '.join(SAME[1])}: configs {'==' if eq else '!='} {name}'s (chain_block_x refactor)")
     print(f"observe_check: {'pass' if ok else 'FAIL'}")
     sys.exit(0 if ok else 1)
 
