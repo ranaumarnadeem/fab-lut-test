@@ -35,6 +35,9 @@
               LUT's Co is tested for stuck-at-0 too (a 1 is a LUT with its inputs from a 0).
               carrylate=1: the stoppers, carry LUTs and cuts after the RegFile / BlockRAM
               routes (after_pins) instead of before them; a stopper is not put on a helper LUT.
+              carrylate=2 (auto): early as carrylate=0; a carry config whose RegFile / BlockRAM
+              section then has failed routes is built again late and the build with fewer
+              such fails is kept (ties: early). F1 (no pin fails) stays carrylate=0, F4 late.
 
   m8=P        every P-th config: MUX8LUT wide modes ("__m8" = c0 + 2 c1 per LUT4AB tile, 1..3
               rotated by config and tile), chosen in fill after routing: a tile whose mode
@@ -109,10 +112,12 @@ def after_chains(cfg, bias: int) -> dict:
     return rep
 
 
-def after_pins(cfg, bias: int) -> None:
+def after_pins(cfg, bias: int, fails: int = 0) -> None:
     """Backbone hook after the RegFile / BlockRAM pins (before the chains): the X stopper's
-    routes pinned, the EN helper LUT; with carrylate=1 the carry setup first."""
-    if int(_opt("carrylate")):
+    routes pinned, the EN helper LUT; with carrylate the carry setup first. fails: the
+    RegFile / BlockRAM section's failed routes (carrylate=2)."""
+    cfg.t2_pinfails = fails
+    if _late():
         cfg.t2_pin = set()
         carry_setup(cfg, bias, late=True)
     cfg.pinned = set(getattr(cfg, "pinned", ())) | getattr(cfg, "t2_pin", set())
@@ -124,6 +129,42 @@ def after_pins(cfg, bias: int) -> None:
 def carry_config(bias: int) -> bool:
     p = int(_opt("carry"))
     return p > 0 and bias % p == p - 1
+
+
+_AUTO_LATE = [False]   # carrylate=2: set while carry_auto builds a config again late
+
+
+def _late() -> bool:
+    """Carry setup after the RegFile / BlockRAM routes (carrylate=1, or carrylate=2 in the
+    second build of carry_auto)."""
+    c = int(_opt("carrylate"))
+    return c == 1 or (c == 2 and _AUTO_LATE[0])
+
+
+def carry_auto(cfg, rep, seed, bias: int):
+    """build_config hook after the seed (backbone): carrylate=2 in a carry config on the T2
+    carry graph whose RegFile / BlockRAM section failed some routes: the config is seeded
+    again with the carry setup late, and the seed with fewer such fails is kept (ties:
+    the early one). Returns (cfg, rep)."""
+    if int(_opt("carrylate")) != 2 or not getattr(cfg.g, "t2_carry", False) \
+            or not getattr(cfg, "t2_pinfails", 0) or not isinstance(rep, dict):
+        return cfg, rep
+    from fabtest.patterns.config import fab_router as fr
+    new = fr.make_cfg(cfg.g)
+    new.bias, new._open_work = cfg.bias, cfg._open_work
+    _AUTO_LATE[0] = True
+    try:
+        rep2 = seed(new, bias)
+    finally:
+        _AUTO_LATE[0] = False
+    if new.t2_pinfails < cfg.t2_pinfails:
+        rep2 = {**rep2, "carry_late": 1, "pinfails_early": cfg.t2_pinfails}
+        return new, rep2
+    # early kept: seeded once more, since a NativeCfg shares its graph's C++ router state
+    old = fr.make_cfg(cfg.g)
+    old.bias, old._open_work = cfg.bias, cfg._open_work
+    rep = seed(old, bias)
+    return old, {**rep, "pinfails_late": new.t2_pinfails}
 
 
 def graph_for(g, bias: int):
@@ -166,7 +207,7 @@ def carry_setup(cfg, bias: int, late: bool = False) -> None:
     in every carry config, its read data X in the chains)."""
     from fabtest.patterns.config import fab_router as fr
     g = cfg.g
-    if bool(int(_opt("carrylate"))) != late:
+    if _late() != late:
         return
     if not getattr(g, "t2_carry", False) or any(cfg.lut_ci.values()):
         return

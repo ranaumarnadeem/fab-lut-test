@@ -24,6 +24,7 @@ CASES = [   # (opts, marker that must appear in some config, or None)
     ({"carry": 1}, "__ci"),
     ({"carry": 1, "carrysv": 1}, "__ci"),
     ({"carry": 1, "carrylate": 1, "en": 1, "enfix": 1}, "__ci"),
+    ({"carry": 1, "carrylate": 2}, "__ci"),   # F1: no pin fails, so the same configs as carry1
     ({"m8": 1}, "__m8"),
     ({"srmix": 1, "en": 1}, None),
 ]
@@ -50,7 +51,7 @@ def main(argv) -> int:
     spec = specmod.load(w)
     ff = pipeline.model(spec)
     nl = fastsim.Netlist("fabtest", w / "synth" / "netlist.json")
-    fails, plain = 0, None
+    fails, plain, got = 0, None, {}
     for opts, marker in CASES:
         name = "plain" if not opts else "_".join(f"{k}{v}" for k, v in opts.items())
         run = TEST_RUNS / "lutmodes" / name
@@ -58,6 +59,7 @@ def main(argv) -> int:
         data = json.loads((run / "configs.json").read_text())
         if plain is None:
             plain = data["configs"]
+        got[name] = data["configs"]
         stims = stimuli.build_stims(ff, run / "configs.json", quiet=True)
         res = fastsim.fault_free(nl, stims, 1)
         bad = [s for s, e in res.items() if e is not None]
@@ -66,10 +68,12 @@ def main(argv) -> int:
         if "comb" in opts:
             strip = [{t: {k: v for k, v in s.items() if k != "__comb"} for t, s in c.items()} for c in data["configs"]]
             same = strip == plain
+        if opts.get("carrylate") == 2:
+            same = data["configs"] == got.get("carry1")
         ok = not bad and seen and same
         fails += not ok
         print(f"  {name:14s} {'ok' if ok else 'FAIL'}  fault-free failures {bad}  marker {marker}: {seen}"
-              + ("" if "comb" not in opts else f"  same routes as plain: {same}"))
+              + ("" if "comb" not in opts and opts.get("carrylate") != 2 else f"  same routes: {same}"))
     print(f"test_lutmodes: {'pass' if not fails else f'{fails} failures'}")
     return 1 if fails else 0
 

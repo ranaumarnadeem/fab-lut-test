@@ -554,6 +554,9 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
     cfg = make_cfg(g)
     cfg.bias, cfg._open_work = bias, open_work
     g0.last_seed = g.last_seed = seed(cfg, bias) if seed is not None else None
+    if OPTS and seed is not None:   # --opt carrylate=2: carry setup late if early cost pin routes
+        cfg, rep = lutmodes.carry_auto(cfg, g.last_seed, seed, bias)
+        g0.last_seed = g.last_seed = rep
 
     def work(i):
         return sum(len(open_work.get((*i, k), ())) for k in range(MM(i).fan_in))
@@ -1208,7 +1211,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         cfg.g.max_pop = cap
     cfg.pinned = set(cfg.sel) - sel0 if (rf or br) else set()   # RegFile / BRAM routes: never moved
     if OPTS:   # --opt carry / en: the X stoppers pinned, the EN helper LUT (leaves the chains)
-        lutmodes.after_pins(cfg, bias)
+        lutmodes.after_pins(cfg, bias, fails)
     for y in sorted({t[1] for t in arr.lut_tiles}):
         row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: -t[0])
         order = [(t, sc.LUTS[(k + bias) % 8]) for t in row for k in range(8)
