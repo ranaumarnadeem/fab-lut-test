@@ -19,6 +19,7 @@ Configs are added until nothing open is left or configs stop adding items.
 from __future__ import annotations
 
 import heapq
+import itertools
 import os
 import time
 from collections import defaultdict
@@ -76,8 +77,8 @@ MEM_INIT_N = 8
 #             (init roles parity(j & m), m = 1 .. 7, the BlockRAM roles kept, the two bits on
 #             different roles): all four words are written before the pulse, so no read after it
 #             returns a word never written (X kept in a flop loop otherwise); with 8 init vectors
-#             each BlockRAM gets its own three independent masks (bram_masks), so RegFile pads on
-#             two BlockRAMs' pads rarely share a role
+#             the BlockRAM init pads get three independent masks each, chosen so that no RegFile
+#             has both pads on one role where possible (bram_triples)
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -1055,26 +1056,66 @@ def lin_role(m: int, n: int) -> list[int]:
     return [bin(j & m).count("1") & 1 for j in range(n)]
 
 
-def bram_masks(k: int) -> tuple[int, int, int]:
-    """rfinit=1: the role masks of BlockRAM k (write address bit 0, even, odd data bits): three
-    linearly independent masks, so the eight init vectors still take every (word, half / byte)
-    combination; BlockRAM 0 keeps (1, 2, 4), the others start at other masks, so that two pads
-    of different BlockRAMs rarely share a role (a RegFile on two such pads writes 2 words only)."""
-    a, b = LIN_MASKS[k % 7], LIN_MASKS[(k + 1) % 7]
-    c = next(LIN_MASKS[(k + j) % 7] for j in range(2, 9) if LIN_MASKS[(k + j) % 7] not in (a, b, a ^ b))
-    return a, b, c
+TRIPLES = [t for t in itertools.permutations(LIN_MASKS, 3) if t[2] != t[0] ^ t[1]]   # (1, 2, 4) first
 
 
-def rf_init_roles(cfg: Cfg, wsrc: list) -> int:
+def bram_triples(wsrc: list, bram: list, fixed: dict, cap: int = 20000) -> list:
+    """rfinit=1: a role mask triple per BlockRAM (bram: per BlockRAM [pad of write address bit
+    0, of the even, of the odd data bits], None for a missing one). Any three linearly
+    independent masks parity(j & m) give every (word, half / byte) combination in the eight
+    init vectors, as (1, 2, 4) does; the triples are chosen (depth-first, at most cap nodes,
+    BlockRAM 0 first, (1, 2, 4) first) so that the fewest RegFiles have both write address pads
+    on the same role (they would write 2 words only). fixed: pads with another role (bits)."""
+    pairs = [(p, q) for p, q in wsrc if p is not None and q is not None and p != q]
+    owner = {q: (i, j) for i, b in enumerate(bram) for j, q in enumerate(b) if q is not None}
+
+    def val(q, pick):   # the pad's role as far as known: a mask, fixed bits, None (free)
+        if q in owner:
+            i, j = owner[q]
+            return ("m", pick[i][j]) if i < len(pick) else None
+        return ("f", tuple(fixed[q])) if q in fixed else None
+
+    def cost(pick):
+        return sum(1 for p, q in pairs if (a := val(p, pick)) is not None and a == val(q, pick))
+    best = [TRIPLES[0]] * len(bram)
+    best_c, nodes = cost(best), 0
+
+    def dfs(pick):
+        nonlocal best, best_c, nodes
+        nodes += 1
+        c = cost(pick)
+        if c >= best_c or nodes > cap:
+            return
+        if len(pick) == len(bram):
+            best, best_c = list(pick), c
+            return
+        for t in TRIPLES:
+            dfs(pick + [t])
+            if best_c == 0 or nodes > cap:
+                return
+    if best_c:
+        dfs([])
+    return best
+
+
+def rf_init_roles(cfg: Cfg, wsrc: list, bram: list = ()) -> int:
     """rfinit=1: init roles for the pads on the RegFiles' write address bits 0 / 1 (wsrc: per
     RegFile [pad of bit 0, pad of bit 1], None for a constant), so that every word a RegFile
-    uses is written in the init vectors, before the SR pulse. A pad without a role gets a
-    role parity(j & m) (LIN_MASKS: m = 1 / 2 / 4 are the default BlockRAM roles), the first
-    that, with the roles the RegFile's other pad has, gives every address combination;
-    a pad that already has a role (a BlockRAM's, another RegFile's) keeps it. With meminit=2
-    the pulse moves to the end of the RegFile writes. Returns the RegFiles still missing a word."""
+    uses is written in the init vectors, before the SR pulse. bram: per BlockRAM its init pads
+    [write address bit 0, even, odd data bits] (8 init vectors only): their roles become the
+    mask triples of bram_triples. A pad without a role then gets a role parity(j & m)
+    (LIN_MASKS), the first that, with the roles the RegFile's other pad has, gives every
+    address combination; a pad that already has a role keeps it. With meminit=2 the pulse
+    moves to the end of the RegFile writes. Returns the RegFiles still missing a word."""
     n = MEM_INIT_N
     roles = [lin_role(m, n) for m in LIN_MASKS]
+    if bram:
+        owned = {q for b in bram for q in b}
+        fixed = {q: b for q, b in cfg.mem_init.items() if q not in owned}
+        for b, t in zip(bram, bram_triples([list(w) for w in wsrc], bram, fixed)):
+            for q, m in zip(b, t):
+                if q is not None:
+                    cfg.mem_init[q] = lin_role(m, n)
 
     def span(pads):   # vectors until every combination of the pads' init values was seen
         bits = [cfg.mem_init[q] for q in pads]
@@ -1151,6 +1192,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         cap_rf, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
     fails_rf = fails
     rf_wsrc = []   # rfinit=1: per RegFile, the pads on its write address bits 0 / 1 (None: a constant)
+    bram_init = []  # rfinit=1: per BlockRAM with 8 init vectors, its init pads (address, even, odd)
     for ri, (r, p) in enumerate(rf.items()):
         if not arr.lut_tiles:
             break
@@ -1268,9 +1310,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             cfail += sum(want[j_] and not cval[j_] for j_ in range(6))
         init = {}   # MEM_INIT: pad -> its values in the first n_init vectors
         init[pa] = [j_ & 1 for j_ in range(n_init)]
-        masks = bram_masks(k) if opt("rfinit") and n_init == MEM_INIT_N else None   # rfinit=1: per BlockRAM
-        if masks:
-            init[pa] = lin_role(masks[0], n_init)
+        ipads = [pa, None, None]   # rfinit=1: the init pads (rf_init_roles may give them other masks)
         # data: even bits from one pad, odd bits from another (the half / byte selects
         # wr_data[17:16] and [25:24] then take all four values)
         used = {pa}
@@ -1283,8 +1323,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                     links += sum(got)
                     fails += len(got) - sum(got)
                     used.add(src)
-                    init[src] = lin_role(masks[1 + par], n_init) if masks else \
-                        [(j_ >> (1 + par)) & 1 for j_ in range(n_init)]
+                    init[src] = [(j_ >> (1 + par)) & 1 for j_ in range(n_init)]
+                    ipads[1 + par] = src
                     dmiss += len(got) - sum(got)
                     break
                 _undo(cfg, before)
@@ -1301,10 +1341,13 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 dmiss += 1
         if MEM_INIT and cfg.sr_pad is not None:
             cfg.mem_init.update(init)
+            if n_init == MEM_INIT_N:
+                bram_init.append(ipads)
             if mi2:   # the pulse after the last init write; with C5 one vector later
                 cfg.mem_rst_at = max(getattr(cfg, "mem_rst_at", 0), n_init - 1 + cval[5])
         cfg.g.max_pop = cap
-    rf_miss = rf_init_roles(cfg, rf_wsrc) if opt("rfinit") and MEM_INIT and cfg.sr_pad is not None else None
+    rf_miss = rf_init_roles(cfg, rf_wsrc, bram_init) if opt("rfinit") and MEM_INIT and cfg.sr_pad is not None \
+        else None
     cfg.pinned = set(cfg.sel) - sel0 if (rf or br) else set()   # RegFile / BRAM routes: never moved
     for y in sorted({t[1] for t in arr.lut_tiles}):
         row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: -t[0])

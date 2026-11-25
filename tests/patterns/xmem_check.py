@@ -48,6 +48,18 @@ def rfinit_check() -> list[str]:
     bad = [f"rfinit: {q} role {cfg.mem_init.get(q)} (want {r})" for q, r in want.items() if cfg.mem_init.get(q) != r]
     if miss != 1:
         bad.append(f"rfinit: {miss} RegFiles missing a word (want 1: the write-enable pad)")
+    # two BlockRAMs, the default roles (1, 2, 4) on both, two RegFiles on their address pads and
+    # on their even pads: bram_triples gives the second BlockRAM other masks, still independent
+    n = fr.MEM_INIT_N
+    dflt = {0: [j & 1 for j in range(n)], 1: [(j >> 1) & 1 for j in range(n)], 2: [(j >> 2) & 1 for j in range(n)]}
+    cfg = SimpleNamespace(mem_init={f"{x}{k}": dflt[i] for k in range(2) for i, x in enumerate("aeo")})
+    miss = fr.rf_init_roles(cfg, [["a0", "a1"], ["e0", "e1"]], [["a0", "e0", "o0"], ["a1", "e1", "o1"]])
+    for k in range(2):
+        combos = {tuple(cfg.mem_init[f"{x}{k}"][j] for x in "aeo") for j in range(n)}
+        if len(combos) != 8:
+            bad.append(f"rfinit: BlockRAM {k} roles give {len(combos)} of 8 combinations")
+    if cfg.mem_init["a0"] != dflt[0] or miss:
+        bad.append(f"rfinit: BlockRAM 0 roles changed or {miss} RegFiles missing a word (want 0)")
     return bad
 
 
