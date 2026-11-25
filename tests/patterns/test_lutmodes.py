@@ -22,6 +22,7 @@ CASES = [   # (opts, marker that must appear in some config, or None)
     ({"comb": 2}, "__comb"),
     ({"en": 1}, None),
     ({"carry": 1}, "__ci"),
+    ({"carry": 1, "carrysv": 1}, "__ci"),
     ({"m8": 1}, "__m8"),
     ({"srmix": 1, "en": 1}, None),
 ]

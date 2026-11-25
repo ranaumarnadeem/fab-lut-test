@@ -8,7 +8,8 @@
   combpad=1   with combcfg: those configs take no reset pad (sr_pad None, no SR tree): the pad
               is a stimulus pad again; the BlockRAM init values are kept (mem-init without a
               reset pad) and the BlockRAM output register is on (C5 = 1). Re-routes.
-  srmix=P     every P-th config: half the chain LUTs of every reset tile back to SR = GND (sr_mix).
+  srmix=P     every P-th config: the last srk LUTs of every chain back to SR = GND (sr_mix).
+              srmixoff=K: those configs K earlier in each period (as enoff).
   en=P        every P-th config: an EN tree. A combinational helper LUT ORs the reset pad and
               enk (default 2) other pads (its unused inputs from a constant 0); its output is
               routed (wires only) to J_EN_END0 of every LUT4AB tile it reaches and the tile's
@@ -27,6 +28,9 @@
               previous LUT's I1 / I2 of a carry LUT are not driven from pads (default: driven,
               fab_router.drive_input, after the chains). Routes on the carry graph never enter
               a cut net (as --opt cutfix=1, which then need not be given for the others).
+              carrysv=1: the stopper constant alternates over the carry configs (0 in the
+              1st, 3rd, ..; 1 in the 2nd, 4th, ..: Co = maj(X, 1, 1) = 1), so the bottom
+              LUT's Co is tested for stuck-at-0 too (a 1 is a LUT with its inputs from a 0).
 
   m8=P        every P-th config: MUX8LUT wide modes ("__m8" = c0 + 2 c1 per LUT4AB tile, 1..3
               rotated by config and tile), chosen in fill after routing: a tile whose mode
@@ -92,7 +96,7 @@ def after_chains(cfg, bias: int) -> dict:
     if getattr(cfg, "en_src", None) is not None:
         rep["en_tiles"], rep["en_fails"] = en_tree(cfg)
     p = int(_opt("srmix"))
-    if p > 0 and bias % p == p - 1 and getattr(cfg, "sr_tiles", None):
+    if p > 0 and bias % p == (p - 1 - int(_opt("srmixoff"))) % p and getattr(cfg, "sr_tiles", None):
         rep["sr_gnd"] = sr_mix(cfg, bias)
     if getattr(cfg, "t2_carry", None) is not None:
         rep.update(cfg.t2_carry)
@@ -161,9 +165,10 @@ def carry_setup(cfg, bias: int) -> None:
     want = {k for k, d in depth.items() if 0 < d < 99 and (d + rot) % kk == 0}
     before = set(cfg.sel)
     stopped, failed = set(), set()
+    sv = rot % 2 if int(_opt("carrysv")) else 0   # carrysv=1: stopper value 0 / 1 alternating
     for r in sorted({root[k] for k in want}):
         t, x = r
-        if fr.route_const(cfg, 0, [arr.canon(t, f"L{x}_I{j}") for j in (1, 2)], t, bias):
+        if fr.route_const(cfg, sv, [arr.canon(t, f"L{x}_I{j}") for j in (1, 2)], t, bias):
             stopped.add(r)
         else:
             failed.add(r)
