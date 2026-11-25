@@ -23,6 +23,9 @@
   jitback=1      with jitter: the same costs on drive_input's backward paths (Python only).
   loopedges=1    loop-only edges for the combinational BEL ops of the other tile types and an
                  uncapped loop check (loop_edges; REVIEW 1.5; native router.cpp set_loop).
+                 loopcap=1 with it: the edges only, reaches keeps the max_reach cap.
+  uncap=1        the uncapped loop check alone (no loop edges); loopcap / uncap split the
+                 two parts of loopedges.
 """
 from __future__ import annotations
 

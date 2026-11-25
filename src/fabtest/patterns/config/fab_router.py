@@ -59,13 +59,18 @@ MEM_INIT_N = 8
 #   idx0=N    bias offset of the new configs (pipeline.route; neutral replicates: multiples of 1152)
 #   cutfix=1  Cfg.route / native Router::route do not enter cut nets (constant LUT outputs, cut
 #             carry nodes), as succ / reaches / path_muxes already do (REVIEW item 1.6)
-#   chainvar, chaincyc, ofill, reobs, fillonly, order, retry, rlog, loopedges: observe.py
+#   chainvar, chaincyc, ofill, reobs, fillonly, order, retry, rlog, loopedges, loopcap, uncap: observe.py
 OPTS: dict = {}
 
 
 def opt(key: str, default=0):
     """Route option key (OPTS, --opt), default when not given."""
     return OPTS.get(key, default)
+
+
+def _uncapped() -> bool:
+    """observe.py: reaches without the max_reach cap (loopedges unless loopcap, or uncap)."""
+    return bool((opt("loopedges") and not opt("loopcap")) or opt("uncap"))
 
 BACK_MAX_POP = 4000   # backward search cap (nets popped)
 BIDIR_STATS = defaultdict(int)   # drive_input: already driven / routed / failed
@@ -291,7 +296,7 @@ class Cfg:
         (fabric.route_max_reach): past it no loop is assumed; build_config's exact
         check (cycles + break_loops) catches the rest."""
         seen, stack = {a}, [a]
-        cap = None if opt("loopedges") else self.g.max_reach   # loopedges: an exact check
+        cap = None if _uncapped() else self.g.max_reach   # loopedges / uncap: an exact check
         while stack:
             n = stack.pop()
             if n == b:
@@ -523,7 +528,7 @@ class NativeCfg(Cfg):
         self._r.mark(self._id(n))
 
     def reaches(self, a, b) -> bool:
-        return self._r.reaches(self._id(a), self._id(b), 0 if opt("loopedges") else self.g.max_reach or 0)
+        return self._r.reaches(self._id(a), self._id(b), 0 if _uncapped() else self.g.max_reach or 0)
 
     def path_muxes(self, a, b) -> list:
         return [self.g.ids[m] for m in self._r.path_muxes(self._id(a), self._id(b))]
