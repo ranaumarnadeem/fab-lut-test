@@ -79,6 +79,10 @@ MEM_INIT_N = 8
 #             returns a word never written (X kept in a flop loop otherwise); with 8 init vectors
 #             the BlockRAM init pads get three independent masks each, chosen so that no RegFile
 #             has both pads on one role where possible (bram_triples)
+#   rfinit=2  as rfinit=1, and the BlockRAM C bits and address constants are routed with
+#             BRAM_MAX_POP (on F4 the route cap made C4 = 1 fail, so the write enable came from a
+#             pad with role all 1, mostly a RegFile write address pad: 2 words only), a write
+#             enable pad is not a RegFile write address pad where another pad routes
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -1125,6 +1129,14 @@ def rf_init_roles(cfg: Cfg, wsrc: list, bram: list = ()) -> int:
             if len(seen) == 1 << len(pads):
                 return j + 1
         return None
+    if opt("rfinit") >= 2:   # the free pads together: a pad on several RegFiles avoids every partner's role
+        pairs = [(p, q) for p, q in wsrc if p is not None and q is not None and p != q]
+        free = sorted({q for pq in pairs for q in pq if q not in cfg.mem_init})
+        for _round in range(4):
+            for q in free:
+                cfg.mem_init.pop(q, None)
+                part = [b if a == q else a for a, b in pairs if q in (a, b)]
+                cfg.mem_init[q] = min(roles, key=lambda r: sum(cfg.mem_init.get(o) == r for o in part))
     miss, need = 0, 0
     for w in wsrc:
         pads = list(dict.fromkeys(q for q in w if q is not None))   # one pad on both bits: 2 words
@@ -1266,9 +1278,13 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         near = (xr, y1)
         wrc, rdc, c5 = bias % 3, (bias // 3) % 3, (bias // 9) % 2
         want = [wrc >> 1, wrc & 1, rdc >> 1, rdc & 1, 1, c5]
+        cap_c = cfg.g.max_pop
+        if opt("rfinit") >= 2:   # C bits and address constants with the far cap (F4: C4 failed, a WE pad)
+            cfg.g.max_pop = BRAM_MAX_POP
         cval = [int(bool(want[j_]) and route_const(cfg, 1, [bp["C"][j_]], near, bias + k)) for j_ in range(6)]
         if not all(gnd(n) for j_, n in enumerate(bp["C"]) if not cval[j_]):
             fails += 1
+            cfg.g.max_pop = cap_c
             continue
         links += 6
         we_pad = not cval[4]
@@ -1282,7 +1298,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 fails += 1
         pads = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | set(cfg.mem_init)), bias + k)
         helpers_t = _rot(lut_rank(arr, near, -1, 3), bias + k)
-        cap, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
+        cap, cfg.g.max_pop = cap_c, BRAM_MAX_POP
         pa = None
         for src in pads:
             for t, x in _free_luts(cfg, helpers_t, bias + k):
@@ -1332,7 +1348,11 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 fails += len(bits)
                 dmiss += len(bits)
         if we_pad:
-            src = next((s_ for s_ in pads if s_ not in used and route_to(cfg, s_, {bp["wr_data"][20]}, True)), None)
+            we_c = pads
+            if opt("rfinit") >= 2:   # a RegFile write address pad last: its role all 1 writes 2 words only
+                rfw = {q for w in rf_wsrc for q in w}
+                we_c = [s_ for s_ in pads if s_ not in rfw] + [s_ for s_ in pads if s_ in rfw]
+            src = next((s_ for s_ in we_c if s_ not in used and route_to(cfg, s_, {bp["wr_data"][20]}, True)), None)
             if src is not None:
                 links += 1
                 init[src] = [1] * n_init   # write enable on through the init vectors

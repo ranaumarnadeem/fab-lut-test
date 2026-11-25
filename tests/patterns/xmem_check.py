@@ -60,6 +60,17 @@ def rfinit_check() -> list[str]:
             bad.append(f"rfinit: BlockRAM {k} roles give {len(combos)} of 8 combinations")
     if cfg.mem_init["a0"] != dflt[0] or miss:
         bad.append(f"rfinit: BlockRAM 0 roles changed or {miss} RegFiles missing a word (want 0)")
+    # a free pad f on two RegFiles, [f, g] (g free) and [f, h] (h has role j & 1): rfinit=1 gives
+    # f the first role (a miss on [f, h]), rfinit=2 chooses the free pads together (no miss)
+    for v, want_miss in ((1, 1), (2, 0)):
+        fr.OPTS = {"rfinit": v}
+        try:
+            cfg = SimpleNamespace(mem_init={"h": [j & 1 for j in range(n)]})
+            miss = fr.rf_init_roles(cfg, [["f", "g"], ["f", "h"]])
+        finally:
+            fr.OPTS = {}
+        if miss != want_miss:
+            bad.append(f"rfinit={v}: {miss} RegFiles missing a word (want {want_miss})")
     return bad
 
 
