@@ -33,6 +33,8 @@
               carrysv=1: the stopper constant alternates over the carry configs (0 in the
               1st, 3rd, ..; 1 in the 2nd, 4th, ..: Co = maj(X, 1, 1) = 1), so the bottom
               LUT's Co is tested for stuck-at-0 too (a 1 is a LUT with its inputs from a 0).
+              carrylate=1: the stoppers, carry LUTs and cuts after the RegFile / BlockRAM
+              routes (after_pins) instead of before them; a stopper is not put on a helper LUT.
 
   m8=P        every P-th config: MUX8LUT wide modes ("__m8" = c0 + 2 c1 per LUT4AB tile, 1..3
               rotated by config and tile), chosen in fill after routing: a tile whose mode
@@ -109,7 +111,10 @@ def after_chains(cfg, bias: int) -> dict:
 
 def after_pins(cfg, bias: int) -> None:
     """Backbone hook after the RegFile / BlockRAM pins (before the chains): the X stopper's
-    routes pinned, the EN helper LUT."""
+    routes pinned, the EN helper LUT; with carrylate=1 the carry setup first."""
+    if int(_opt("carrylate")):
+        cfg.t2_pin = set()
+        carry_setup(cfg, bias, late=True)
     cfg.pinned = set(getattr(cfg, "pinned", ())) | getattr(cfg, "t2_pin", set())
     en_helper(cfg, bias)
 
@@ -152,12 +157,17 @@ def _depths(g) -> tuple[dict, dict]:
     return depth, root
 
 
-def carry_setup(cfg, bias: int) -> None:
+def carry_setup(cfg, bias: int, late: bool = False) -> None:
     """Backbone hook after the EN / SR defaults: in a carry config on the T2 carry graph (no
     carry LUTs given), the X stoppers, then the carry-mode LUTs and the graph cuts as the
-    backbone sets them for ci (I0a cut for a carry LUT, I0b for every other)."""
+    backbone sets them for ci (I0a cut for a carry LUT, I0b for every other). carrylate=1:
+    called from after_pins instead (late=True), after the RegFile / BlockRAM routes, so the
+    stoppers' constants and the cuts do not take their wires (F4: a BlockRAM data bit missed
+    in every carry config, its read data X in the chains)."""
     from fabtest.patterns.config import fab_router as fr
     g = cfg.g
+    if bool(int(_opt("carrylate"))) != late:
+        return
     if not getattr(g, "t2_carry", False) or any(cfg.lut_ci.values()):
         return
     arr = g.arr
@@ -170,7 +180,9 @@ def carry_setup(cfg, bias: int) -> None:
     sv = rot % 2 if int(_opt("carrysv")) else 0   # carrysv=1: stopper value 0 / 1 alternating
     for r in sorted({root[k] for k in want}):
         t, x = r
-        if fr.route_const(cfg, sv, [arr.canon(t, f"L{x}_I{j}") for j in (1, 2)], t, bias):
+        if late and x in cfg.lut_const.get(t, {}):   # a RegFile / BlockRAM helper LUT: no stopper
+            failed.add(r)
+        elif fr.route_const(cfg, sv, [arr.canon(t, f"L{x}_I{j}") for j in (1, 2)], t, bias):
             stopped.add(r)
         else:
             failed.add(r)
