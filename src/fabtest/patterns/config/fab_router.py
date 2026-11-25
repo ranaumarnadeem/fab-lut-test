@@ -60,6 +60,7 @@ MEM_INIT_N = 8
 #   cutfix=1  Cfg.route / native Router::route do not enter cut nets (constant LUT outputs, cut
 #             carry nodes), as succ / reaches / path_muxes already do (REVIEW item 1.6)
 #   chainvar, chaincyc, ofill, reobs, fillonly, order, retry, rlog, loopedges, loopcap, uncap: observe.py
+#   jitter, jitback: observe.py set_jitter; packjit=1 (with jitter): pack candidates get the jitter
 OPTS: dict = {}
 
 
