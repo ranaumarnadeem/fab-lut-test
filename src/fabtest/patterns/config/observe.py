@@ -311,7 +311,7 @@ def set_jitter(g, cfg, bias: int) -> list:
     differently in every config and the covers take other muxes and codes."""
     eps = int(_fr().opt("jitter")) / 10.0
     bias = bias + 110597 * CAND   # bestof: candidate j hashes another seed
-    vals =[eps * (((p * 2654435761) ^ (bias * 40503 + 12345)) % 1009) / 1009.0 for p in range(len(g.ids))]
+    vals = [eps * (((p * 2654435761) ^ (bias * 40503 + 12345)) % 1009) / 1009.0 for p in range(len(g.ids))]
     cfg.__dict__["_jit"] = vals
     r = cfg.__dict__.get("_r")
     if r is not None:

@@ -574,7 +574,7 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
     if opt("novel"):   # observe.py: novelty costs from the configs kept so far
         from fabtest.patterns.config import observe
         observe.set_novel(g, cfg)
-    g.last_seed =seed(cfg, bias) if seed is not None else None
+    g.last_seed = seed(cfg, bias) if seed is not None else None
 
     def work(i):
         return sum(len(open_work.get((*i, k), ())) for k in range(MM(i).fan_in))
