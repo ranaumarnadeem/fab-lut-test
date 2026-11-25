@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The observation levers of patterns/config/observe.py (route --opt chainvar / jitter / ofill /
-reobs / loopedges / order): the native router and the pure-Python one (FABTEST_NATIVE=0) give
+reobs / loopedges / order / novel / fillnovel / bestof): the native router and the pure-Python one (FABTEST_NATIVE=0) give
 the same configs.json, on the F1 validation fabric, and every option changes the route.
 
   python3 tests/patterns/observe_check.py [--configs 4] [--work build/fabtest/F1-<hash>]
@@ -28,6 +28,11 @@ ARMS = {
     "chain_xh": ["chainvar=2015", "jitter=5"],
     # schedule knobs, row permutation
     "chain_xs": ["chainvar=2095", "jitter=5"],
+    "novel": ["chainvar=15", "jitter=5", "novel=5"],
+    "novel_mux": ["chainvar=15", "novel=10", "novelf=1", "novelk=1", "fillnovel=1"],
+    "bestof": ["chainvar=15", "jitter=5", "bestof=2", "novel=5", "novelf=2"],
+    # both arms together: hash chain shapes with novelty and best-of candidates
+    "x_novel_bestof": ["chainvar=31", "jitter=5", "novel=40", "novelf=1", "bestof=2"],
 }
 # chainvar 4096 forces chain_block_x with the T5 knobs: its configs must equal chain_jit's
 SAME = ("chain_jit", ["chainvar=4111", "jitter=5"])
