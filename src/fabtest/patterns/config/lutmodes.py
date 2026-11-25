@@ -16,6 +16,8 @@
               eight L*_EN muxes select it (code 1): EN = 1 at the reset pulse, 0 in about
               1 / 2^enk of the later vectors (the flops hold). No pad consumed.
               enoff=K: the EN configs K earlier in each period (off the carry configs).
+              enfix=1: the EN tree routes with the BlockRAM far-route cap (BRAM_MAX_POP)
+              instead of the route cap (on F4 the route cap leaves 4-6 of 15 tiles unreached).
 
   carry=P     every P-th config is routed on the carry graph (fab_router.Graph(carry=True); the
               other configs keep the plain graph, so they do not churn) with carry-mode LUTs
@@ -267,6 +269,9 @@ def en_tree(cfg) -> tuple[int, int]:
     t0 = cfg.en_lut[0]
     before0 = set(cfg.sel)
     got = miss = 0
+    cap = g.max_pop
+    if int(_opt("enfix")):   # the far-route cap of the BlockRAM pins (as T4's srfix for the SR tree)
+        g.max_pop = fr.BRAM_MAX_POP
     cfg.en_tiles = set()
     for t in sorted(arr.lut_tiles, key=lambda t: (abs(t[0] - t0[0]) + abs(t[1] - t0[1]), t[1], t[0])):
         ens = [(t, f"L{x}_EN") for x in sc.LUTS]
@@ -290,6 +295,7 @@ def en_tree(cfg) -> tuple[int, int]:
             cfg.assign(i, 0)
         fr._undo(cfg, before)
         miss += 1
+    g.max_pop = cap
     cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
     return got, miss
 
