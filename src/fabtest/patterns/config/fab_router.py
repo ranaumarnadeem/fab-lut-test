@@ -59,7 +59,8 @@ MEM_INIT_N = 8
 #   idx0=N    bias offset of the new configs (pipeline.route; neutral replicates: multiples of 1152)
 #   cutfix=1  Cfg.route / native Router::route do not enter cut nets (constant LUT outputs, cut
 #             carry nodes), as succ / reaches / path_muxes already do (REVIEW item 1.6)
-#   chainvar, chaincyc, ofill, reobs, fillonly, order, retry, rlog, loopedges, loopcap, uncap: observe.py
+#   chainvar, chaincyc, ofill, reobs, fillonly, order, retry, rlog, loopedges, loopcap, uncap,
+#             jitter, jitback, novel, novelf, novelk, fillnovel, bestof: observe.py
 OPTS: dict = {}
 
 
@@ -347,6 +348,7 @@ class Cfg:
         pops = 0
         cut = self.cut if opt("cutfix") else ()   # cutfix: no fixed edge into a cut net (as succ)
         jit = self.__dict__.get("_jit")
+        ccost = self.__dict__.get("_cc")   # observe.py novel: per (mux, code) cost
         while pq:
             d, n = heapq.heappop(pq)
             if d > dist.get(n, 1e18):
@@ -382,6 +384,8 @@ class Cfg:
                         c = 1.0
                     if jit:   # observe.py jitter: a per-config cost on every free mux
                         c += jit[self.g.pos[i]]
+                    if ccost:
+                        c += ccost[self.g.pos[i]][k]
                     cand.append((self.g.net_of[i], c, (i, k)))
             for t, c, step in cand:
                 nd = d + c
@@ -567,7 +571,10 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
     if opt("jitter"):   # observe.py: route costs varied per config
         from fabtest.patterns.config import observe
         observe.set_jitter(g, cfg, bias)
-    g.last_seed = seed(cfg, bias) if seed is not None else None
+    if opt("novel"):   # observe.py: novelty costs from the configs kept so far
+        from fabtest.patterns.config import observe
+        observe.set_novel(g, cfg)
+    g.last_seed =seed(cfg, bias) if seed is not None else None
 
     def work(i):
         return sum(len(open_work.get((*i, k), ())) for k in range(MM(i).fan_in))
@@ -613,6 +620,9 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
             g.last_rlog = {**observe.route_log(g, cfg, tried, failed), "free": nfree, "free_obs": nfree_obs}
         if opt("order") or opt("reobs"):
             observe.learn(g, cfg)
+    if opt("novel") or opt("fillnovel"):   # observe.py: route_all counts them if it keeps the config
+        from fabtest.patterns.config import observe
+        g.last_used = observe.used_codes(g, cfg)
     return sels
 
 
@@ -632,12 +642,17 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         from fabtest.patterns.config import observe
         observe.fill_loop(g, cfg, open_work, bias, todo, used)
         todo = []
+    if opt("fillnovel"):   # observe.py: least often observed code first
+        from fabtest.patterns.config import observe
+        nov = lambda i, k: observe.code_count(g, i, k)  # noqa: E731
+    else:
+        nov = lambda i, k: 0  # noqa: E731
     while todo:
         i = todo.pop(0)
         fan = MM(i).fan_in
         u = used[i[0]]
         ks = sorted((k for k in range(fan) if not g.forbidden(i, k)),
-                    key=lambda k: (not open_work.get((*i, k)), g.src(i, k) in u, (k + bias) % fan))
+                    key=lambda k: (not open_work.get((*i, k)), nov(i, k), g.src(i, k) in u, (k + bias) % fan))
         if not ks:   # every input unknown (its output is tainted): X whatever the code, left at 0
             continue
         ok = next((k for k in ks if cfg.assign(i, k)), None)
@@ -1337,8 +1352,14 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
     configs, log, stall = [], [], 0
     while len(configs) < max_configs and any(open_work.values()):
         t0 = time.time()
-        sels = build_config(g, open_work, hist, idx0 + len(configs), seed)
-        shown = grade_as_driven(arr, sels)   # the reset pulse, the BlockRAM init values
+        scores = None
+        if int(opt("bestof")) > 1:   # observe.py: the best of K candidates
+            from fabtest.patterns.config import observe
+            sels, shown, scores = observe.best_of(g, arr, open_work, hist, idx0 + len(configs), seed,
+                                                  int(opt("bestof")))
+        else:
+            sels = build_config(g, open_work, hist, idx0 + len(configs), seed)
+            shown = grade_as_driven(arr, sels)   # the reset pulse, the BlockRAM init values
         for t, o in g.ids:
             k = sels[t].get(o, 0) if arr.MT(t)[o].model != "direct" else 0
             key = (t, o, k)
@@ -1360,9 +1381,13 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
                 break
             continue
         stall = 0
+        if opt("novel") or opt("fillnovel"):   # observe.py: the kept config's observed codes
+            from fabtest.patterns.config import observe
+            observe.novel_commit(g, g.last_used)
         configs.append({arr.tn(t): s for t, s in sels.items()})
         log.append({"gain": gained, "open": left, **({"backbone": g.last_seed} if getattr(g, "last_seed", None) else {}),
-                    **({"rlog": g.last_rlog} if opt("rlog") else {})})
+                    **({"rlog": g.last_rlog} if opt("rlog") else {}),
+                    **({"bestof": scores} if scores is not None else {})})
         if checkpoint is not None:
             checkpoint(configs, log, total, left)
     return configs, open_work, total, log, hist

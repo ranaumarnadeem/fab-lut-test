@@ -93,6 +93,16 @@ public:
         if (!j.empty() && (int32_t)j.size() != m_) throw py::value_error("Router.set_jitter: m entries");
         jit_ = j;
     }
+    // Cfg._cc (route --opt novel=N): a per-config cost per (mux, code) of a free mux in route,
+    // added after the jitter; an empty list: none (the default)
+    void set_codecost(const std::vector<std::vector<double>>& c) {
+        if (!c.empty()) {
+            if ((int32_t)c.size() != m_) throw py::value_error("Router.set_codecost: m entries");
+            for (int32_t i = 0; i < m_; ++i)
+                if (c[i].size() != src_[i].size()) throw py::value_error("Router.set_codecost: fan-in entries");
+        }
+        cc_ = c;
+    }
 
     // ---------------------------------------------------------------- searches
     // Cfg._mark: every predecessor of v (fixed, or the selected source of v's mux) observed
@@ -226,6 +236,7 @@ public:
                     if (use_open && open_code_[i][k]) c = 0.4;
                     else if (use_open && open_mux_[i]) c = 4.0;
                     if (!jit_.empty()) c += jit_[i];
+                    if (!cc_.empty()) c += cc_[i][k];
                     relax(net_of_[i], c, i, k);
                 }
             }
@@ -244,6 +255,7 @@ private:
     std::vector<std::vector<int32_t>> src_;
     std::vector<std::vector<int32_t>> loop_;
     std::vector<double> jit_;
+    std::vector<std::vector<double>> cc_;
     std::vector<int32_t> sel_;
     std::vector<char> obs_, cut_, open_mux_;
     std::vector<std::vector<char>> open_code_;
@@ -276,6 +288,7 @@ void init_router(py::module_& m) {
         .def("last_end", &Router::last_end)
         .def("set_loop", &Router::set_loop)
         .def("set_jitter", &Router::set_jitter)
+        .def("set_codecost", &Router::set_codecost)
         .def("mark", &Router::mark)
         .def("reaches", &Router::reaches)
         .def("path_muxes", &Router::path_muxes)

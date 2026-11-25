@@ -26,10 +26,20 @@
                  loopcap=1 with it: the edges only, reaches keeps the max_reach cap.
   uncap=1        the uncapped loop check alone (no loop edges); loopcap / uncap split the
                  two parts of loopedges.
+  novel=N        novelty cost (set_novel): in Cfg.route a free (mux, code) costs N / 10 x f(count)
+                 more, count = earlier configs of the run in which that code was selected with
+                 the mux output observed (novelk=1: the mux output observed with any code);
+                 f by novelf: 0 min(count, 4) / 4, 1 log1p(count), 2 count / configs so far.
+                 Native: Router.set_codecost. Only configs route_all keeps are counted.
+  fillnovel=1    fill: among the codes of a free mux, the least often observed (count as novel) first.
+  bestof=K       K candidates per config (best_of), candidate j with the chain shape of bias + 3j
+                 (chain_block) and the jitter hash of bias + 110597 j; the one showing the most
+                 open items is kept (the others leave no trace in hist / open_work / counts).
 """
 from __future__ import annotations
 
 import heapq
+import math
 from collections import defaultdict, deque
 
 
@@ -38,12 +48,16 @@ def _fr():
     return fab_router
 
 
+CAND = 0   # bestof: the candidate being built (0: the config as without bestof)
+
+
 # ---------------------------------------------------------------- chain variety (chainvar)
 
 def chain_block(cfg, bias: int) -> tuple[int, int]:
     """The backbone's chains with variety per config (opt chainvar, see the module doc).
     Returns (links, fails) as the default chain block counts them."""
     fr = _fr()
+    bias = bias + 3 * CAND   # bestof: candidate j takes the chain shape of bias + 3j
     sc = fr.sc
     arr = cfg.g.arr
     mask = int(fr.opt("chainvar"))
@@ -296,7 +310,8 @@ def set_jitter(g, cfg, bias: int) -> list:
     Cfg.route (native: Router.set_jitter), so ties and near ties between paths break
     differently in every config and the covers take other muxes and codes."""
     eps = int(_fr().opt("jitter")) / 10.0
-    vals = [eps * (((p * 2654435761) ^ (bias * 40503 + 12345)) % 1009) / 1009.0 for p in range(len(g.ids))]
+    bias = bias + 110597 * CAND   # bestof: candidate j hashes another seed
+    vals =[eps * (((p * 2654435761) ^ (bias * 40503 + 12345)) % 1009) / 1009.0 for p in range(len(g.ids))]
     cfg.__dict__["_jit"] = vals
     r = cfg.__dict__.get("_r")
     if r is not None:
@@ -320,6 +335,94 @@ def loop_edges(g) -> dict:
                     loop[p].append(b)
     g.loop = dict(loop)
     return g.loop
+
+
+# ---------------------------------------------------------------- novelty (novel, fillnovel, bestof)
+
+def novelty_on() -> bool:
+    fr = _fr()
+    return bool(fr.opt("novel") or fr.opt("fillnovel"))
+
+
+def _nov(g) -> dict:
+    """Run state of the novelty counts: configs kept, per mux / per (mux, code) the kept configs
+    in which the code was selected with the mux output observed."""
+    return g.__dict__.setdefault("_nov", {"n": 0, "mux": defaultdict(int), "code": defaultdict(int)})
+
+
+def used_codes(g, cfg) -> list:
+    """(mux, code) of every selected real mux whose output is observed (after the fill)."""
+    return [(i, cfg.sel[i]) for i in g.real if i in cfg.sel and cfg.obs_has(g.net_of[i])]
+
+
+def novel_commit(g, used) -> None:
+    """route_all, for a config it keeps: its observed codes join the counts."""
+    st = _nov(g)
+    st["n"] += 1
+    for i, k in used:
+        st["mux"][i] += 1
+        st["code"][(i, k)] += 1
+
+
+def code_count(g, i, k) -> int:
+    return _nov(g)["code"].get((i, k), 0)
+
+
+def set_novel(g, cfg) -> list:
+    """opt novel=N: per (mux, code) the extra Cfg.route cost N / 10 x f(count) of a free mux
+    (see the module doc); cfg._cc, indexed [g.pos[i]][k] (native: Router.set_codecost)."""
+    fr = _fr()
+    eps = int(fr.opt("novel")) / 10.0
+    mode, per_mux = int(fr.opt("novelf")), int(fr.opt("novelk")) == 1
+    st = _nov(g)
+    n = st["n"]
+
+    def f(c: int) -> float:
+        if mode == 1:
+            return math.log1p(c)
+        if mode == 2:
+            return c / n if n else 0.0
+        return min(c, 4) / 4.0
+    cc = []
+    for i in g.ids:
+        fan = fr.MM(i).fan_in
+        if per_mux:
+            cc.append([eps * f(st["mux"].get(i, 0))] * fan)
+        else:
+            cc.append([eps * f(st["code"].get((i, k), 0)) for k in range(fan)])
+    cfg.__dict__["_cc"] = cc
+    r = cfg.__dict__.get("_r")
+    if r is not None:
+        r.set_codecost(cc)
+    return cc
+
+
+def best_of(g, arr, open_work: dict, hist: dict, bias: int, seed, k: int):
+    """opt bestof=K: K candidates of the config (CAND 0..K-1), each graded as route_all grades
+    a config; the one with the most newly shown open items is kept (the first on a tie).
+    Nothing of the others reaches hist / open_work / the novelty counts (route_all commits the
+    returned one). Returns (sels, shown, scores); g.last_seed / last_rlog / last_used are the
+    kept candidate's."""
+    global CAND
+    fr = _fr()
+    best = None
+    scores = []
+    try:
+        for j in range(k):
+            CAND = j
+            sels = fr.build_config(g, open_work, hist, bias, seed)
+            shown = fr.grade_as_driven(arr, sels)
+            sc = sum(len(open_work[key] & items) for key, items in shown.items() if key in open_work)
+            scores.append(sc)
+            if best is None or sc > best[0]:
+                best = (sc, sels, shown, getattr(g, "last_seed", None), getattr(g, "last_rlog", None),
+                        getattr(g, "last_used", None))
+    finally:
+        CAND = 0
+    _sc, sels, shown, g.last_seed, lr, g.last_used = best
+    if lr is not None:
+        g.last_rlog = lr
+    return sels, shown, scores
 
 
 def route_log(g, cfg, tried: int, failed: int) -> dict:
