@@ -26,6 +26,7 @@ from collections import defaultdict
 
 from fabtest.model import fabric  # noqa: E402
 from fabtest.model import sm_configs as sc  # noqa: E402
+from fabtest.patterns.config import lutmodes  # noqa: E402
 
 M = fabric.M
 # BEL edges of the LUT4AB tile (LUT I -> O / Co, MUX8LUT)
@@ -362,7 +363,8 @@ class Cfg:
         dist, prev, pq = {start: 0.0}, {}, [(0.0, start)]
         cap = self.g.max_pop
         pops = 0
-        cut = self.cut if opt("cutfix") else ()   # cutfix: no fixed edge into a cut net (as succ)
+        # cutfix (and always on the T2 carry graph, lutmodes): no fixed edge into a cut net (as succ)
+        cut = self.cut if opt("cutfix") or getattr(self.g, "t2_carry", False) else ()
         while pq:
             d, n = heapq.heappop(pq)
             if d > dist.get(n, 1e18):
@@ -550,7 +552,8 @@ class NativeCfg(Cfg):
                              [pos[i] for i in self._open_muxes(open_work)])
         pos = self.g.pos
         res = self._r.route(self._id(start), [(pos[i], k) for i, k in banned], self.g.max_pop or 0,
-                            bool(getattr(self, "wires_only", False)), bool(open_work), bool(opt("cutfix")))
+                            bool(getattr(self, "wires_only", False)), bool(open_work),
+                            bool(opt("cutfix") or getattr(self.g, "t2_carry", False)))
         if res is None:
             return None
         self.last_end = self._names[self._r.last_end()]
@@ -571,9 +574,15 @@ def sels_of(g: Graph, sel: dict) -> dict:
 
 
 def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) -> dict:
+    g0 = g
+    if OPTS:   # --opt carry: the carry graph in the carry configs (lutmodes)
+        g = lutmodes.graph_for(g, bias)
     cfg = make_cfg(g)
     cfg.bias, cfg._open_work = bias, open_work
-    g.last_seed = seed(cfg, bias) if seed is not None else None
+    g0.last_seed = g.last_seed = seed(cfg, bias) if seed is not None else None
+    if OPTS and seed is not None:   # --opt carrylate=2: carry setup late if early cost pin routes
+        cfg, rep = lutmodes.carry_auto(cfg, g.last_seed, seed, bias)
+        g0.last_seed = g.last_seed = rep
 
     def work(i):
         return sum(len(open_work.get((*i, k), ())) for k in range(MM(i).fan_in))
@@ -639,6 +648,11 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
     for t, xs in getattr(cfg, "lut_ci", {}).items():     # carry-mode LUTs (fabtest pack)
         if xs:
             sels[t]["__ci"] = sorted(xs)
+    for t, xs in getattr(cfg, "lut_comb", {}).items():   # combinational chain LUTs (lutmodes)
+        if xs:
+            sels[t]["__comb"] = sorted(xs)
+    if OPTS:   # --opt m8: MUX8LUT modes after routing, loop-free (lutmodes)
+        lutmodes.m8_modes(g, sels, bias)
     if getattr(cfg, "sr_tiles", None):   # SR pulse (SR_PULSE): the tiles, the reset pad
         from fabtest.model import wio_model as wm
         for t in cfg.sr_tiles:
@@ -1009,6 +1023,8 @@ def sr_pad(arr, bias: int):
     """The reset pad of config `bias` (SR_PULSE, a fabric), rotated over the border inputs;
     None without the SR pulse."""
     pads = list(getattr(arr, "border_in", ()))
+    if OPTS and lutmodes.free_pad(bias):   # --opt combpad: a fully combinational config needs no reset
+        return None
     return pads[bias % len(pads)] if SR_PULSE and getattr(arr, "fabric", False) and pads else None
 
 
@@ -1194,6 +1210,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         for x in sc.LUTS:
             cfg.assign((t, f"L{x}_SR"), 0)
             cfg.assign((t, f"L{x}_EN"), 0)
+    if OPTS:   # --opt carry: X stoppers and carry-mode LUTs (lutmodes, T2 carry graph only)
+        lutmodes.carry_setup(cfg, bias)
     sel0 = set(cfg.sel)
     # RegFile: W_en = 1, address bit 0 / 1 = pad on W, NOT pad on A and B (a NAND helper LUT:
     # 4 words per config, a read never returns a word before it is written once), bits 2..4
@@ -1277,6 +1295,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         (xr, y1) = bp["tiles"][0]
         near = (xr, y1)
         wrc, rdc, c5 = bias % 3, (bias // 3) % 3, (bias // 9) % 2
+        if OPTS and lutmodes.free_pad(bias):   # combpad: output register on (no comb rd_data path)
+            c5 = 1
         want = [wrc >> 1, wrc & 1, rdc >> 1, rdc & 1, 1, c5]
         cap_c = cfg.g.max_pop
         if opt("rfinit") >= 2:   # C bits and address constants with the far cap (F4: C4 failed, a WE pad)
@@ -1359,8 +1379,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             else:
                 fails += 1
                 dmiss += 1
-        if MEM_INIT and cfg.sr_pad is not None:
-            cfg.mem_init.update(init)
+        if MEM_INIT and (cfg.sr_pad is not None or (OPTS and lutmodes.free_pad(bias))):
+            cfg.mem_init.update(init)   # combpad: the init values without a reset pad
             if n_init == MEM_INIT_N:
                 bram_init.append(ipads)
             if mi2:   # the pulse after the last init write; with C5 one vector later
@@ -1369,6 +1389,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     rf_miss = rf_init_roles(cfg, rf_wsrc, bram_init) if opt("rfinit") and MEM_INIT and cfg.sr_pad is not None \
         else None
     cfg.pinned = set(cfg.sel) - sel0 if (rf or br) else set()   # RegFile / BRAM routes: never moved
+    if OPTS:   # --opt carry / en: the X stoppers pinned, the EN helper LUT (leaves the chains)
+        lutmodes.after_pins(cfg, bias, fails + cfail)   # T4's cfail: C bits at GND against the plan
     for y in sorted({t[1] for t in arr.lut_tiles}):
         row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: -t[0])
         order = [(t, sc.LUTS[(k + bias) % 8]) for t in row for k in range(8)
@@ -1402,6 +1424,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         rep["rf_init_miss"] = rf_miss
     if cfg.sr_pad is not None:   # after the chains: the reset tree takes what they leave
         rep["sr_tiles"], rep["sr_fails"] = sr_tree(cfg)
+    if OPTS:   # --opt comb / combcfg / en: LUT modes, the EN tree (lutmodes)
+        rep.update(lutmodes.after_chains(cfg, bias))
     return rep
 
 

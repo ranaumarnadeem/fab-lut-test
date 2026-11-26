@@ -150,6 +150,10 @@ class Array:
                     st[cn(out)] = ("s", [cn(p) for p in ins])
                 self._static[t] = st
             raw.update(st)
+            m8 = sel.get("__m8", 0)   # MUX8LUT mode c0 + 2 c1 (route --opt m8): its own muxes
+            if m8:
+                for out, ins in sc.mux8_deps(m8 & 1, m8 >> 1).items():
+                    raw[cn(out)] = ("s", [cn(p) for p in ins])
             for x, val in sel.get("__lut", {}).items():   # constant / fixed-table LUTs (RegFile, BRAM)
                 if isinstance(val, dict):
                     raw[cn(f"L{x}_O")] = ("l", ([cn(f"L{x}_I{j}") for j in range(4)], val["tt"]))
