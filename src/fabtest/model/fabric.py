@@ -418,7 +418,7 @@ def _lut3(tt: int, ins: list[tuple[int, int]]) -> tuple[int, int]:
 
 
 def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
-                 luts: dict | None = None, partial: bool = False) -> tuple[list[int], list[str]]:
+                 luts: dict | None = None, partial: bool = False, trace=None) -> tuple[list[int], list[str]]:
     """Clocked array: per vector inputs, UserCLK rising edge, sample.
     luts: tile -> LUT -> (truth table, I0 from Ci, FF, reset value); default
     (from plan, the clocked SR / EN configs): XOR, I0 = I[0], registered,
@@ -427,7 +427,8 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     select, EN, SR or LUT input gives X). Returns (sample flag per vector,
     expected strings): a vector is sampled once every flop of a registered
     LUT is defined. partial: every vector with a defined border output is
-    sampled, X outputs as "x" (not compared)."""
+    sampled, X outputs as "x" (not compared). trace (partial only, diagnostics: sim/xdiag.py):
+    called per vector k as trace(k, values before the edge, values sampled after it)."""
     if luts is None:
         luts = {t: {x: (sc.cell.XOR_TT, 0, 1, plan[t][x][2]) for x in sc.LUTS} for t in arr.lut_tiles}
     ops = arr.ops(sels, luts)
@@ -435,7 +436,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     flop_of = {arr.canon(t, f"L{x}_O"): (t, x) for t in arr.lut_tiles for x in sc.LUTS}
     regs = [(t, x) for t in arr.lut_tiles for x in sc.LUTS if luts[t][x][2]]
 
-    unknown = set(getattr(arr, "rings", ())) | {"XU"}   # undriven nets: X in the gates
+    # undriven nets (X in the gates) and the unknown seeds ops() writes as ("c", 0): unmodelled
+    # BEL outputs, the W_IO registered pad inputs (fullfabric._taint)
+    unknown = set(getattr(arr, "rings", ())) | {"XU"} | set(getattr(arr, "x_seeds", ()))
 
     def comb(inp: int):
         v = {}
@@ -512,6 +515,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     XW = [(1, 1)] * 32
     bst = {k: {"mem": {}, "a1": [(1, 1)] * 8, "col": (1, 1), "sel": [(1, 1)] * 2,
                "oreg": list(XW), "q": list(XW)} for k in br}
+    for k in br:   # what-if (bels/std.py "bypass"): the SRAM bypassed, read data = last write data
+        if br[k].get("bypass"):
+            bst[k].update(bypass=1, byp=list(XW))
 
     def defd(x):
         return not (x[0] and x[1])
@@ -524,7 +530,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
 
     def rd_muxed(st, rdc):
         """BlockRAM_1KB rd_dout_muxed from the current state."""
-        if st["col"] != (0, 1) or not all(defd(b) for b in st["a1"]):
+        if st.get("bypass"):
+            dout = list(st["byp"])
+        elif st["col"] != (0, 1) or not all(defd(b) for b in st["a1"]):
             dout = list(XW)
         else:
             dout = list(st["mem"].get(num(st["a1"]), XW))
@@ -551,6 +559,8 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             c = [v[n] for n in p["C"]]
             if not all(defd(x) for x in c):
                 st.update(mem={}, a1=[(1, 1)] * 8, col=(1, 1), oreg=list(XW), q=list(XW))
+                if st.get("bypass"):
+                    st["byp"] = list(XW)
                 continue
             c = [x[0] for x in c]
             wrc, rdc, c4, c5 = 2 * c[0] + c[1], 2 * c[2] + c[3], c[4], c[5]
@@ -584,6 +594,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                     old = st["mem"].get(a, XW)
                     st["mem"][a] = [place[i] if (sure and i in place) else
                                     (merge(old[i], place[i]) if i in place else old[i]) for i in range(32)]
+                if st.get("bypass"):   # bypass_q <= muxed_data_in (0 outside the written part)
+                    new = [place.get(i, (0, 1)) for i in range(32)]
+                    st["byp"] = new if el == 0 else [merge(o, n) for o, n in zip(st["byp"], new)]
             # read-during-write of the same address (undefined for the macro): X
             if not eh:
                 col = (0, 1)
@@ -612,7 +625,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             nq[(t, x)] = (1, 1) if eh and el else (load if eh else old)
         q = nq
         if partial:
-            v = comb(inp)
+            pre, v = v, comb(inp)
+            if trace is not None:
+                trace(len(flags), pre, v)
             e = "".join("x" if v[n][0] and v[n][1] else str(v[n][0]) for n in arr.border_out)
             flags.append(int(e.count("x") < len(e)))
             if flags[-1]:

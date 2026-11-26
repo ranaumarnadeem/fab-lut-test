@@ -54,7 +54,8 @@ def reset_pad(ff, sels: dict) -> int | None:
 def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
     """The vectors of config c: the fabric's own; the BlockRAM pads' init values ("__ini" on
     their W_IO tiles: route --mem-init) in the first vectors; with a reset pad, that pad 1 in
-    vector "__rst_at" (default the first) and 0 in every other (the SR pulse)."""
+    vector "__rst_at" (default the first; a list: 1 in each of those vectors, route --opt rst2)
+    and 0 in every other (the SR pulse)."""
     vecs = list(ff.vecs)
     at = 0
     for t in getattr(ff, "io_tiles", ()):
@@ -66,7 +67,8 @@ def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
                 vecs[k] = vecs[k] | (1 << j) if b else vecs[k] & ~(1 << j)
     j = reset_pad(ff, sels)
     if j is not None:
-        vecs = [v | (1 << j) if k == at else v & ~(1 << j) for k, v in enumerate(vecs)]
+        ats = set(at) if isinstance(at, list) else {at}
+        vecs = [v | (1 << j) if k in ats else v & ~(1 << j) for k, v in enumerate(vecs)]
     return vecs
 
 

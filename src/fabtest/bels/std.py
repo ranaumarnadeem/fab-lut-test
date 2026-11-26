@@ -109,6 +109,12 @@ class BlockRam1kb(MacroPlugin):
         except KeyError:
             return None
         out["tiles"] = sorted({fab.tile_of(n) for p in out for n in out[p]})
+        # what-if only (T4 bypass arm, a change outside the fabric): a wrapper whose RTL carries
+        # the "fabtest-bypass" marker reads the last write data instead of the SRAM
+        from pathlib import Path
+        rtl = Path(getattr(fab.spec, "work", "")) / "project" / "Fabric" / f"{macro['module']}.v"
+        if getattr(fab.spec, "work", None) is not None and rtl.is_file() and "fabtest-bypass" in rtl.read_text(errors="ignore"):
+            out["bypass"] = 1
         return out
 
     def ops(self, fab, t, data) -> dict:

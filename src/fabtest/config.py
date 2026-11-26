@@ -18,6 +18,9 @@
   [vectors]
   random = 54             # random vectors per config, after the 2 x log2(pads) counting ones
                           # (vectors cost ~1 clock each, a config load thousands)
+  [report]
+  exclude = []            # modules out of the test scope, e.g. ["BlockRAM_1KB", "RegFile_32x4"]:
+                          # fabtest report adds a "fabric w/o memories" line (fabtest.memscope)
 
 The route caps default to the demo's values, scaled up by tile count (a fabric with
 more tiles than the demo's 158 gets proportionally larger caps; smaller ones keep the
@@ -47,6 +50,7 @@ DEFAULTS = {
     "faultsim": {"sample": 2000, "seed": 1, "chunk": 2000, "jobs": 4},
     "bels": {"opaque": []},
     "vectors": {"random": 54},
+    "report": {"exclude": []},
 }
 SCALED = ("max_pop", "max_reach", "loop_max_moves", "bram_max_pop")
 SUITES = Path(__file__).resolve().parent / "suites"
