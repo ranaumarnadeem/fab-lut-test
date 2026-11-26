@@ -599,6 +599,9 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
     g0 = g
     if OPTS:   # --opt carry: the carry graph in the carry configs (lutmodes)
         g = lutmodes.graph_for(g, bias)
+    if g is not g0 and (opt("novel") or opt("fillnovel") or opt("order") or opt("reobs")):
+        from fabtest.patterns.config import observe   # carry graph: observe.py's run state of g0
+        observe.share_state(g0, g)
     cfg = make_cfg(g)
     cfg.bias, cfg._open_work = bias, open_work
     if opt("jitter"):   # observe.py: route costs varied per config
@@ -653,12 +656,13 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
     if opt("order") or opt("rlog") or opt("reobs"):   # observe.py: after the fill, whose codes observe more
         from fabtest.patterns.config import observe
         if opt("rlog"):
-            g.last_rlog = {**observe.route_log(g, cfg, tried, failed), "free": nfree, "free_obs": nfree_obs}
+            g0.last_rlog = g.last_rlog = {**observe.route_log(g, cfg, tried, failed), "free": nfree,
+                                          "free_obs": nfree_obs}   # g0: route_all logs it
         if opt("order") or opt("reobs"):
             observe.learn(g, cfg)
     if opt("novel") or opt("fillnovel"):   # observe.py: route_all counts them if it keeps the config
         from fabtest.patterns.config import observe
-        g.last_used = observe.used_codes(g, cfg)
+        g0.last_used = g.last_used = observe.used_codes(g, cfg)   # g0: route_all / best_of commit it
     return sels
 
 

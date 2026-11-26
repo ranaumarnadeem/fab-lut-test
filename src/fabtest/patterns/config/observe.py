@@ -513,6 +513,15 @@ def _nov(g) -> dict:
     return g.__dict__.setdefault("_nov", {"n": 0, "mux": defaultdict(int), "code": defaultdict(int)})
 
 
+def share_state(g0, g) -> None:
+    """build_config, a config routed on another graph than route_all's g0 (T2's carry graph,
+    lutmodes.graph_for; same ids and positions): the run state of g0 is used and updated there
+    too, the novelty counts (_nov) and the learned observation shares (_learn, order / reobs)."""
+    g.__dict__["_nov"] = _nov(g0)
+    g.__dict__["_learn"] = g0.__dict__.setdefault("_learn", {"n": 0, "obs": defaultdict(int),
+                                                             "code": defaultdict(int)})
+
+
 def used_codes(g, cfg) -> list:
     """(mux, code) of every selected real mux whose output is observed (after the fill)."""
     return [(i, cfg.sel[i]) for i in g.real if i in cfg.sel and cfg.obs_has(g.net_of[i])]

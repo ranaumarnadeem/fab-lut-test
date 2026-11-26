@@ -141,6 +141,21 @@ def _late() -> bool:
     return c == 1 or (c == 2 and _AUTO_LATE[0])
 
 
+def keep_state(src, dst) -> None:
+    """carry_auto: a config seeded again gets the per-config route costs build_config set on
+    src before the seed (observe.py: --opt jitter _jit, --opt novel _cc). A NativeCfg's C++
+    router (shared by the graph) keeps them anyway; they are set on it again. Without those
+    options nothing is set."""
+    for key, setter in (("_jit", "set_jitter"), ("_cc", "set_codecost")):
+        v = src.__dict__.get(key)
+        if v is None:
+            continue
+        dst.__dict__[key] = v
+        r = dst.__dict__.get("_r")
+        if r is not None:
+            getattr(r, setter)(v)
+
+
 def carry_auto(cfg, rep, seed, bias: int):
     """build_config hook after the seed (backbone): carrylate=2 in a carry config on the T2
     carry graph whose RegFile / BlockRAM section failed some routes: the config is seeded
@@ -152,6 +167,7 @@ def carry_auto(cfg, rep, seed, bias: int):
     from fabtest.patterns.config import fab_router as fr
     new = fr.make_cfg(cfg.g)
     new.bias, new._open_work = cfg.bias, cfg._open_work
+    keep_state(cfg, new)
     _AUTO_LATE[0] = True
     try:
         rep2 = seed(new, bias)
@@ -163,6 +179,7 @@ def carry_auto(cfg, rep, seed, bias: int):
     # early kept: seeded once more, since a NativeCfg shares its graph's C++ router state
     old = fr.make_cfg(cfg.g)
     old.bias, old._open_work = cfg.bias, cfg._open_work
+    keep_state(cfg, old)
     rep = seed(old, bias)
     return old, {**rep, "pinfails_late": new.t2_pinfails}
 
