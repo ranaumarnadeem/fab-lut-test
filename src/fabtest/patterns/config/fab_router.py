@@ -84,6 +84,8 @@ MEM_INIT_N = 8
 #             BRAM_MAX_POP (on F4 the route cap made C4 = 1 fail, so the write enable came from a
 #             pad with role all 1, mostly a RegFile write address pad: 2 words only), a write
 #             enable pad is not a RegFile write address pad where another pad routes
+#   chainvar, chaincyc, ofill, reobs, fillonly, order, retry, rlog, loopedges, loopcap, uncap: observe.py
+#   jitter, jitback: observe.py set_jitter; packjit=1 (with jitter): pack candidates get the jitter
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -92,6 +94,11 @@ MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width cod
 def opt(key: str, default=0):
     """Route option key (OPTS, --opt), default when not given."""
     return OPTS.get(key, default)
+
+
+def _uncapped() -> bool:
+    """observe.py: reaches without the max_reach cap (loopedges unless loopcap, or uncap)."""
+    return bool((opt("loopedges") and not opt("loopcap")) or opt("uncap"))
 
 BACK_MAX_POP = 4000   # backward search cap (nets popped)
 BIDIR_STATS = defaultdict(int)   # drive_input: already driven / routed / failed
@@ -290,6 +297,9 @@ class Cfg:
         for i, k in self.g.readers.get(n, ()):
             if self.sel.get(i) == k:
                 yield self.g.net_of[i]
+        loop = self.g.__dict__.get("loop")
+        if loop:   # loopedges: combinational BEL ops of other tiles (loop check only)
+            yield from loop.get(n, ())
 
     def preds(self, n):
         out = [] if n in self.cut else list(self.g.fixed_pred.get(n, ()))
@@ -314,7 +324,7 @@ class Cfg:
         (fabric.route_max_reach): past it no loop is assumed; build_config's exact
         check (cycles + break_loops) catches the rest."""
         seen, stack = {a}, [a]
-        cap = self.g.max_reach
+        cap = None if _uncapped() else self.g.max_reach   # loopedges / uncap: an exact check
         while stack:
             n = stack.pop()
             if n == b:
@@ -365,6 +375,7 @@ class Cfg:
         pops = 0
         # cutfix (and always on the T2 carry graph, lutmodes): no fixed edge into a cut net (as succ)
         cut = self.cut if opt("cutfix") or getattr(self.g, "t2_carry", False) else ()
+        jit = self.__dict__.get("_jit")
         while pq:
             d, n = heapq.heappop(pq)
             if d > dist.get(n, 1e18):
@@ -398,6 +409,8 @@ class Cfg:
                         c = 4.0
                     else:
                         c = 1.0
+                    if jit:   # observe.py jitter: a per-config cost on every free mux
+                        c += jit[self.g.pos[i]]
                     cand.append((self.g.net_of[i], c, (i, k)))
             for t, c, step in cand:
                 nd = d + c
@@ -479,6 +492,9 @@ def _native_router(g: Graph):
         return None
     nets = set(g.fixed) | {b for lst in g.fixed.values() for b, _c in lst} | set(g.fixed_pred)
     nets |= set(g.readers) | set(g.net_of.values()) | set(g.out_nets)
+    loop = g.__dict__.get("loop")
+    if loop:   # loopedges (observe.loop_edges)
+        nets |= set(loop) | {b for lst in loop.values() for b in lst}
     src = []
     for i in g.ids:
         row = [g.src(i, k) for k in range(MM(i).fan_in)]
@@ -497,6 +513,8 @@ def _native_router(g: Graph):
         [nid[g.net_of[i]] for i in g.ids], mux_of,
         [[-1 if s is None else nid[s] for s in row] for row in src])
     g._nnames, g._nid = names, nid
+    if loop:
+        g._native.set_loop([[nid[b] for b in loop.get(n, ())] for n in names])
     return g._native
 
 
@@ -539,7 +557,7 @@ class NativeCfg(Cfg):
         self._r.mark(self._id(n))
 
     def reaches(self, a, b) -> bool:
-        return self._r.reaches(self._id(a), self._id(b), self.g.max_reach or 0)
+        return self._r.reaches(self._id(a), self._id(b), 0 if _uncapped() else self.g.max_reach or 0)
 
     def path_muxes(self, a, b) -> list:
         return [self.g.ids[m] for m in self._r.path_muxes(self._id(a), self._id(b))]
@@ -579,6 +597,9 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
         g = lutmodes.graph_for(g, bias)
     cfg = make_cfg(g)
     cfg.bias, cfg._open_work = bias, open_work
+    if opt("jitter"):   # observe.py: route costs varied per config
+        from fabtest.patterns.config import observe
+        observe.set_jitter(g, cfg, bias)
     g0.last_seed = g.last_seed = seed(cfg, bias) if seed is not None else None
     if OPTS and seed is not None:   # --opt carrylate=2: carry setup late if early cost pin routes
         cfg, rep = lutmodes.carry_auto(cfg, g.last_seed, seed, bias)
@@ -586,17 +607,49 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
 
     def work(i):
         return sum(len(open_work.get((*i, k), ())) for k in range(MM(i).fan_in))
-    order = sorted((i for i in g.ids if work(i)),
-                   key=lambda i: (-hist.get(i, 0), -work(i), (g.pos[i] + bias * 7) % len(g.ids)))
+    if opt("order"):   # observe.py: hard-first (static + learned difficulty) after history
+        from fabtest.patterns.config import observe
+        key = lambda i: (-hist.get(i, 0), -observe.difficulty(g, i, open_work), -work(i),  # noqa: E731
+                         (g.pos[i] + bias * 7) % len(g.ids))
+    else:
+        key = lambda i: (-hist.get(i, 0), -work(i), (g.pos[i] + bias * 7) % len(g.ids))  # noqa: E731
+    order = sorted((i for i in g.ids if work(i)), key=key)
+    if opt("fillonly") and bias - int(opt("idx0")) >= int(opt("fillonly")):
+        order = []   # observe.py fillonly: backbone and fill only
+    global BACK_MAX_POP
+    retry, cap0, back0, tried, failed = int(opt("retry")), g.max_pop, BACK_MAX_POP, 0, 0
     for i in order:
         if i in cfg.sel:
             continue
         ks = sorted((k for k in range(MM(i).fan_in) if open_work.get((*i, k))),
                     key=lambda k: (-len(open_work[(*i, k)]), (k + bias) % MM(i).fan_in))
-        for k in ks:
-            if cfg.try_cover(i, k, open_work):
-                break
-    return fill(g, cfg, open_work, bias)
+        if retry and hist.get(i, 0) >= 2:   # observe.py retry: a larger search for a target that failed twice
+            g.max_pop = cap0 * retry if cap0 else cap0
+            BACK_MAX_POP = back0 * retry
+        try:
+            for k in ks:
+                tried += 1
+                if cfg.try_cover(i, k, open_work):
+                    break
+            else:
+                failed += bool(ks)
+        finally:
+            g.max_pop, BACK_MAX_POP = cap0, back0
+    if opt("reobs"):   # observe.py: covers for the free unobserved muxes (n-detect)
+        from fabtest.patterns.config import observe
+        t2, g2 = observe.reobserve(g, cfg, open_work, bias)
+        tried, failed = tried + t2, failed + t2 - g2
+    if opt("rlog"):   # observe.py route log: the free muxes the fill gets, observed ones among them
+        free = [i for i in g.real if i not in cfg.sel]
+        nfree, nfree_obs = len(free), sum(1 for i in free if cfg.obs_has(g.net_of[i]))
+    sels = fill(g, cfg, open_work, bias)
+    if opt("order") or opt("rlog") or opt("reobs"):   # observe.py: after the fill, whose codes observe more
+        from fabtest.patterns.config import observe
+        if opt("rlog"):
+            g.last_rlog = {**observe.route_log(g, cfg, tried, failed), "free": nfree, "free_obs": nfree_obs}
+        if opt("order") or opt("reobs"):
+            observe.learn(g, cfg)
+    return sels
 
 
 def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
@@ -611,6 +664,10 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
     for i, k in cfg.sel.items():
         used[i[0]].add(g.src(i, k))
     tries = 0
+    if opt("ofill"):   # observe.py: from the observed frontier backwards
+        from fabtest.patterns.config import observe
+        observe.fill_loop(g, cfg, open_work, bias, todo, used)
+        todo = []
     while todo:
         i = todo.pop(0)
         fan = MM(i).fan_in
@@ -764,6 +821,7 @@ def drive_input(cfg, net: str, avoid=frozenset()) -> bool:
     const = _const_nets(cfg)
     lutcut = cfg.__dict__.get("_lutcut", ())
     fpc = _fixed_pred_cost(g)
+    jb = cfg.__dict__.get("_jit") if opt("jitback") else None
     dist, prev, pq, pops = {net: 0.0}, {}, [(0.0, net)], 0
     end = None
     while pq:
@@ -797,6 +855,8 @@ def drive_input(cfg, net: str, avoid=frozenset()) -> bool:
                     s0 = g.src(i, k)
                     if s0 is not None:
                         c = 1.0 if not ow else 0.4 if ow.get((*i, k)) else 4.0 if i in om else 1.0
+                        if jb:   # observe.py jitback: the route jitter on backward paths too
+                            c += jb[g.pos[i]]
                         cand.append((s0, c, (i, k)))
         for a, c, step in cand:
             nd = d + c
@@ -1176,6 +1236,12 @@ def rf_init_roles(cfg: Cfg, wsrc: list, bram: list = ()) -> int:
     return miss
 
 
+def link_pins(cfg: Cfg, t, x) -> list:
+    """The input pins (0..3) of LUT x of tile t that a chain link may enter, in order (a hook
+    for restrictions such as a carry stopper's): all four, I0 not in carry mode (it reads Ci)."""
+    return [j for j in range(4) if j or x not in cfg.lut_ci.get(t, ())]
+
+
 def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     """Observation backbone: per row, the LUTs of the row linked into one chain
     (each LUT output routed into an input of the next LUT, from the east tile to
@@ -1391,7 +1457,11 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     cfg.pinned = set(cfg.sel) - sel0 if (rf or br) else set()   # RegFile / BRAM routes: never moved
     if OPTS:   # --opt carry / en: the X stoppers pinned, the EN helper LUT (leaves the chains)
         lutmodes.after_pins(cfg, bias, fails + cfail)   # T4's cfail: C bits at GND against the plan
-    for y in sorted({t[1] for t in arr.lut_tiles}):
+    if opt("chainvar"):   # observe.py: chain variety per config
+        from fabtest.patterns.config import observe
+        l2, f2 = observe.chain_block(cfg, bias)
+        links, fails = links + l2, fails + f2
+    for y in () if opt("chainvar") else sorted({t[1] for t in arr.lut_tiles}):
         row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: -t[0])
         order = [(t, sc.LUTS[(k + bias) % 8]) for t in row for k in range(8)
                  if sc.LUTS[(k + bias) % 8] not in cfg.lut_const.get(t, {})]
@@ -1404,8 +1474,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             if not seg:   # a row with fewer free LUTs than CHAINS: no chain here
                 continue
             for (ta, xa), (tb, xb) in zip(seg, seg[1:]):
-                pins = {arr.canon(tb, f"L{xb}_I{j}") for j in range(4)
-                        if j or xb not in cfg.lut_ci.get(tb, ())}   # carry mode: I0 not read
+                pins = {arr.canon(tb, f"L{xb}_I{j}") for j in link_pins(cfg, tb, xb)}
                 if route_to(cfg, arr.canon(ta, f"L{xa}_O"), pins):
                     links += 1
                 else:
@@ -1459,6 +1528,9 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
     are removed first and the new configs only add to them (--extend). idx0: index
     of the first new config (fill decorrelation, frame order)."""
     g = Graph(arr)
+    if opt("loopedges"):   # observe.py: loop-only edges of the BEL ops (REVIEW 1.5)
+        from fabtest.patterns.config import observe
+        observe.loop_edges(g)
     reach = g.reachable()
     open_work = {(t, o, k): fabric.work_items_m(MM((t, o)), k) for t, o in g.ids if (t, o) in reach
                  for k in range(MM((t, o)).fan_in) if not g.forbidden((t, o), k)}
@@ -1499,7 +1571,8 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
             continue
         stall = 0
         configs.append({arr.tn(t): s for t, s in sels.items()})
-        log.append({"gain": gained, "open": left, **({"backbone": g.last_seed} if getattr(g, "last_seed", None) else {})})
+        log.append({"gain": gained, "open": left, **({"backbone": g.last_seed} if getattr(g, "last_seed", None) else {}),
+                    **({"rlog": g.last_rlog} if opt("rlog") else {})})
         if checkpoint is not None:
             checkpoint(configs, log, total, left)
     return configs, open_work, total, log, hist

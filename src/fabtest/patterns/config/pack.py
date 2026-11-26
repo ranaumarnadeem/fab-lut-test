@@ -177,6 +177,10 @@ def _candidates(bias: int):
     g, open_work, targets, kinds = _JOB
     base = fr.Cfg(g)
     base.bias, base._open_work = bias, open_work
+    if fr.opt("jitter") and fr.opt("packjit"):   # observe.py: build_config's route costs (opt-in:
+        # measured a loss, unplaced candidates fall back to the greedy cover, which does better)
+        from fabtest.patterns.config import observe
+        observe.set_jitter(g, base, bias)
     fr.backbone(base, bias)
     fr._ctrl(base)
     cn = g.arr.canon
