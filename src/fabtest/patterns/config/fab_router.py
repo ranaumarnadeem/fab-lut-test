@@ -89,6 +89,8 @@ MEM_INIT_N = 8
 #   packjit=1 (with jitter): pack candidates get the jitter
 #   vseed=1   per-config random vectors: "__vec" {"seed": bias} (stimuli.base_vectors)
 #   vtail=K   structured tail in the last vectors, K zero / flush ("__vec" "tail"); vtail_len=N its length
+#   reopen=N  n-detect items (route_all, _take): an item stays open until N configs have shown
+#             it (each config drives the other inputs of the mux from other routes and pads)
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -1546,6 +1548,24 @@ def grade_as_driven(arr, sels: dict, **kw) -> dict:
         arr.invec.update(keep)
 
 
+def _take(open_work: dict, key, items, seen: dict) -> int:
+    """Items of open_work[key] a config shows: closed (removed), the count returned. With
+    --opt reopen=N (N > 1) an item is closed by the N-th config that shows it, and every
+    showing of a still-open item counts (seen: shows so far per (key, item))."""
+    n = int(opt("reopen"))
+    if n <= 1:
+        b = len(open_work[key])
+        open_work[key] -= items
+        return b - len(open_work[key])
+    got = 0
+    for it in items & open_work[key]:
+        seen[(key, it)] += 1
+        got += 1
+        if seen[(key, it)] >= n:
+            open_work[key].discard(it)
+    return got
+
+
 def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
               hist0: dict | None = None, prior: list | None = None, seed=None, idx0: int = 0,
               checkpoint=None):
@@ -1561,11 +1581,12 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
                  for k in range(MM((t, o)).fan_in) if not g.forbidden((t, o), k)}
     total = sum(len(v) for v in open_work.values())
     hist: dict = defaultdict(int, hist0 or {})
+    seen: dict = defaultdict(int)   # --opt reopen: configs that showed each open item so far
     for cfg in prior or ():
         sels = {t: dict(cfg[arr.tn(t)]) for t in arr.tiles}
         for key, items in grade_as_driven(arr, sels).items():
             if key in open_work:
-                open_work[key] -= items
+                _take(open_work, key, items, seen)
     if prior and verbose:
         print(f"  {len(prior)} prior configs: {sum(len(v) for v in open_work.values())} of {total} items open",
               flush=True)
@@ -1588,9 +1609,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
         gained = 0
         for key, items in shown.items():
             if key in open_work:
-                b = len(open_work[key])
-                open_work[key] -= items
-                gained += b - len(open_work[key])
+                gained += _take(open_work, key, items, seen)
         left = sum(len(v) for v in open_work.values())
         if verbose:
             print(f"  config {len(configs):2d}: +{gained} items, {left} of {total} open "

@@ -173,10 +173,26 @@ def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool 
     return out
 
 
-def _stims(spec, cfg_path: Path, only: list[int] | None = None):
+def _stims(spec, cfg_path: Path, only: list[int] | None = None, ff=None):
+    """The stimuli of a config set (ff: a model of spec to reuse, else one is built)."""
     from fabtest.sim import stimuli as rf
-    ff = model(spec)
+    ff = ff or model(spec)
     return rf.build_stims(ff, cfg_path, only=only, quiet=True)
+
+
+def cfg_shas(data: dict) -> list[str]:
+    """Per config of a config set, the sha1 of its JSON (sorted keys): a drop-mode fault
+    simulation (sample.json "cfg_shas") whose list is a prefix of the run's is appended to
+    (only the new configs simulated), not retired. A stimulus depends on its config and its
+    index only (stimuli.build_stim), so equal prefixes give equal columns."""
+    return [hashlib.sha1(json.dumps(c, sort_keys=True).encode()).hexdigest() for c in data["configs"]]
+
+
+def _appends(old: dict, new: dict) -> bool:
+    """Both in drop mode, and old's configs a strict prefix of new's (cfg_shas)."""
+    o, n = old.get("cfg_shas"), new.get("cfg_shas")
+    return bool(old.get("drop") and new.get("drop") and isinstance(o, list) and isinstance(n, list)
+                and len(o) < len(n) and n[:len(o)] == o)
 
 
 def _inputs_meta(work: Path, run: Path, vectors: int) -> dict:
@@ -201,11 +217,18 @@ def _stale(old: dict, new: dict, work: Path) -> tuple[str, str] | None:
     """Why the chunks of a stored sample.json (old) do not belong to new: ("inputs", why)
     when what they were simulated from changed (they are wrong now), ("sample", why) when
     another sample is asked for (they are right for theirs), None when they belong. A key
-    an older fabtest did not write is not compared."""
+    an older fabtest did not write is not compared. ("append", why): drop mode, the same
+    sample and inputs, and the stored configs a strict prefix of the new ones (cfg_shas):
+    the stored columns stay, only the new configs are simulated (_faultsim_drop)."""
     from fabtest import synth
     if "netlist" in old and not synth.netlist_ok(work, old["netlist"]):
         return "inputs", "another netlist"
+    app = _appends(old, new)
+    if not app and "cfg_shas" in old and "cfg_shas" in new and old["cfg_shas"] != new["cfg_shas"]:
+        return "inputs", "other configs"
     for k, why in _INPUT_KEYS.items():
+        if app and k == "configs":
+            continue
         if k in old and k in new and old[k] != new[k]:
             return "inputs", why
     if "vectors" in new and old.get("vectors", 54) != new["vectors"]:   # older runs: 54 random vectors
@@ -215,6 +238,8 @@ def _stale(old: dict, new: dict, work: Path) -> tuple[str, str] | None:
                           f"chunks of {old.get('chunk')})")
     if "seed" in new and bool(old.get("drop")) != bool(new.get("drop")):   # a sample asked for: its mode too
         return "sample", "another mode (" + ("drop mode" if old.get("drop") else "every config simulated") + ")"
+    if app:
+        return "append", f"{len(old['cfg_shas'])} configs simulated, {len(new['cfg_shas'])} in the run"
     return None
 
 
@@ -243,11 +268,13 @@ def _retire(fdir: Path, why: str) -> Path | None:
 
 
 def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chunk: int = 2000, jobs: int = 4,
-             force: bool = False, drop: bool = False) -> Path:
+             force: bool = False, drop: bool = False, ff=None, nl=None) -> Path:
     """Sampled fault simulation of every config that passes the fault-free check. A chunk
     that exists is not run again. Chunks of other configs, another netlist or kernel are
     moved to faultsim/stale/; a run that holds another sample is refused (force: moved
-    aside as well). drop: fault dropping (_faultsim_drop), sample.json "drop": true."""
+    aside as well). drop: fault dropping (_faultsim_drop), sample.json "drop": true and
+    "cfg_shas"; a drop-mode simulation of a prefix of the run's configs is appended to.
+    ff / nl (drop mode): a model of spec and the fastsim.Netlist to reuse (fabtest tail)."""
     from fabtest.sim.fastsim import fastsim
     fdir = run / "faultsim"
     fdir.mkdir(parents=True, exist_ok=True)
@@ -259,6 +286,8 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
     n = min(sample, len(faults)) if sample else len(faults)
     meta = {"seed": seed, "n": n, "of": len(faults), "chunk": chunk,
             **_inputs_meta(work, run, spec.cfg["vectors"]["random"]), **({"drop": True} if drop else {})}
+    if drop:
+        meta["cfg_shas"] = cfg_shas(json.loads((run / "configs.json").read_text()))
     old = fdir / "sample.json"
     if old.exists():
         why = _stale(json.loads(old.read_text()), meta, work)
@@ -266,12 +295,14 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
                                                          or any(fdir.glob("drop/col_*.json"))):
             raise SystemExit(f"fabtest faultsim: {run} holds the fault simulation of {why[1]}; "
                              "use another --run for this one, or --force to move the old one aside")
-        if why:
+        if why and why[0] == "append":
+            print(f"fabtest faultsim: drop mode, append: {why[1]}", flush=True)
+        elif why:
             _retire(fdir, why[1])
     atomic_write_json(old, meta)
     if drop:
         smp = sorted(random.Random(seed).sample(range(len(faults)), n)) if n < len(faults) else list(range(n))
-        return _faultsim_drop(spec, work, run, meta, faults, smp, jobs)
+        return _faultsim_drop(spec, work, run, meta, faults, smp, jobs, ff=ff, nl=nl)
     stims = _stims(spec, run / "configs.json")
     nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
     ff_res = fastsim.fault_free(nl, stims, jobs)
@@ -308,33 +339,78 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
 BATCH = 64 * 8 - 1   # faults per kernel batch (fastsim.run_faults, W = 8)
 
 
-def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: list, jobs: int) -> Path:
+def _prior_cols(fdir: Path, meta: dict, faults: list, smp: list) -> list[dict]:
+    """Append (drop mode): the columns the run's chunks already hold, when faultsim/
+    configs.json names them by cfg_shas and those are a prefix of meta's; [] otherwise.
+    Read per chunk by column name (a chunk rewritten by an append that was killed has more
+    columns: the prior ones are the same)."""
+    try:
+        kc = json.loads((fdir / "configs.json").read_text())
+    except (OSError, ValueError):
+        return []
+    ps, want = kc.get("cfg_shas"), meta.get("cfg_shas") or []
+    chunks = sorted(fdir.glob("chunk_*.csv"))
+    if not ps or not chunks or len(ps) > len(want) or want[:len(ps)] != ps:
+        return []
+    left = set(kc.get("left_out") or ())
+    names = [f"FF{c:02d}" for c in range(len(ps))]
+    st = {nm: [] for nm in names if nm not in left}
+    ids = []
+    for p in chunks:
+        with p.open() as fh:
+            r = csv.DictReader(fh)
+            if any(nm not in r.fieldnames for nm in st):
+                return []
+            for row in r:
+                ids.append(row["id"])
+                for nm, col in st.items():
+                    col.append(row[nm])
+    if ids != [faults[j]["id"] for j in smp]:
+        return []
+    return [{"name": nm, "left_out": "left out by the fault-free check (an earlier faultsim)" if nm in left else None,
+             "status": None if nm in left else "".join(st[nm])} for nm in names]
+
+
+def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: list, jobs: int,
+                   ff=None, nl=None) -> Path:
     """Fault simulation with fault dropping, config-major: per config (in order) its stimulus
     and the fault-free check as in full mode, then only the sampled faults that no earlier
     config detects (D), all of them in one fastsim.run_faults call. Configs are taken one at
     a time while those faults fill 2 x jobs kernel batches, else in groups that do; a fault a
     config of the group detects is "-" (not simulated) in the later ones, so the result does
     not depend on the grouping or jobs. Each config's column is kept in faultsim/drop/
-    col_<i>.json (keyed by sample.json) until the chunks are written: a killed run resumes
-    after its last complete column. The chunks have the full-mode layout with "-" where a
-    fault was not simulated; curve.json the coverage after each config (first detections)."""
+    col_<i>.json (keyed by the sample and inputs, and by the configs up to it: cfg_shas)
+    until the chunks are written: a killed run resumes after its last complete column.
+    Append: the columns of the configs the chunks already hold (_prior_cols) are kept, only
+    the configs after them are simulated, on the faults those leave undetected; the result
+    is the one a run from scratch gives. The chunks have the full-mode layout with "-" where
+    a fault was not simulated; curve.json the coverage after each config (first detections).
+    The fault-free check of a group is the one run_faults makes on every config's fault-free
+    lane (_drop_group); fastsim.fault_free only when that fails, to name the configs."""
     from fabtest.sim import stimuli as rf
     from fabtest.sim.fastsim import fastsim
     fdir = run / "faultsim"
     ddir = fdir / "drop"
-    key = hashlib.sha1(json.dumps(meta, sort_keys=True).encode()).hexdigest()
     data = json.loads((run / "configs.json").read_text())
+    shas = meta.get("cfg_shas") or cfg_shas(data)
+    key = hashlib.sha1(json.dumps({k: v for k, v in meta.items() if k not in ("configs", "cfg_shas")},
+                                  sort_keys=True).encode()).hexdigest()
+
+    def upto(c):   # the configs up to c: a column depends on them (dropping) and on nothing later
+        return hashlib.sha1("".join(shas[:c + 1]).encode()).hexdigest()
     n_cfg, n = len(data["configs"]), len(smp)
-    cols: list[dict] = []   # per config done: name, left_out (error or None), status (one char per fault)
-    for c in range(n_cfg):   # resume: the complete columns of this sample, in order
+    cols: list[dict] = _prior_cols(fdir, meta, faults, smp)   # name, left_out (error or None), status
+    n_prior = len(cols)
+    for c in range(n_prior, n_cfg):   # resume: the complete columns of this sample, in order
         try:
             m = json.loads((ddir / f"col_{c:04d}.json").read_text())
         except (OSError, ValueError):
             break
-        if m.get("key") != key or m.get("index") != c or (m["left_out"] is None and len(m["status"]) != n):
+        if m.get("key") != key or m.get("index") != c or m.get("upto") != upto(c) or \
+                (m["left_out"] is None and len(m["status"]) != n):
             break
         cols.append(m)
-    if not cols and ddir.exists():
+    if len(cols) == n_prior and ddir.exists():
         shutil.rmtree(ddir)   # columns of another sample or other inputs (sample.json was replaced)
     ddir.mkdir(parents=True, exist_ok=True)
     det = bytearray(n)
@@ -342,10 +418,13 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: l
         for j, v in enumerate(m["status"] or ()):
             if v == "D":
                 det[j] = 1
-    if cols:
+    if n_prior:
+        print(f"fabtest faultsim: drop mode, append: {n_prior} configs in the chunks ({sum(det)} of {n} "
+              f"faults detected), {n_cfg - n_prior} new", flush=True)
+    if len(cols) > n_prior:
         print(f"fabtest faultsim: drop mode, {len(cols)} of {n_cfg} configs done before, resumed", flush=True)
-    nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
-    ff = model(spec)
+    nl = nl or fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    ff = ff or model(spec)
     t_all = time.time()
     c = len(cols)
     while c < n_cfg:
@@ -355,16 +434,12 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: l
         group = list(range(c, c + g))
         t0 = time.time()
         stims = [rf.build_stim(ff, data, k) for k in group]
-        ffr = fastsim.fault_free(nl, stims, jobs)
-        keep = [st for st in stims if ffr[st.name] is None]
-        stat = []
-        if keep and todo:
-            _, stat = fastsim.run_faults("fabtest", keep, [faults[smp[j]] for j in todo], jobs,
-                                         limit_factor=LIMIT_FACTOR, nl=nl, quiet=True)
+        ffr, stat = _drop_group(nl, stims, [faults[smp[j]] for j in todo], jobs)
         for st in stims:
             if ffr[st.name] is not None:
                 print(f"  left out {st.name}: {ffr[st.name]}", flush=True)
-                m = {"key": key, "index": c, "name": st.name, "left_out": ffr[st.name], "status": None}
+                m = {"key": key, "index": c, "upto": upto(c), "name": st.name, "left_out": ffr[st.name],
+                     "status": None}
             else:
                 s = ["-"] * n
                 for t, j in enumerate(todo):
@@ -375,7 +450,8 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: l
                     if v == "D":
                         det[j] = 1
                         new += 1
-                m = {"key": key, "index": c, "name": st.name, "left_out": None, "status": "".join(s)}
+                m = {"key": key, "index": c, "upto": upto(c), "name": st.name, "left_out": None,
+                     "status": "".join(s)}
                 print(f"  {st.name}: {sum(v != '-' for v in s)} faults simulated, {new} first detected, "
                       f"{100 * sum(det) / max(n, 1):.2f}% ({time.time() - t0:.0f} s)", flush=True)
             atomic_write_json(ddir / f"col_{c:04d}.json", m)
@@ -403,9 +479,31 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: l
     atomic_write_json(fdir / "curve.json", {"faults": n, "curve": curve,
                                             "left_out": [m["name"] for m in cols if m["left_out"] is not None]})
     atomic_write_json(fdir / "configs.json", {"kept": [m["name"] for m in kept],
-                                              "left_out": [m["name"] for m in cols if m["left_out"] is not None]})
+                                              "left_out": [m["name"] for m in cols if m["left_out"] is not None],
+                                              "cfg_shas": shas[:len(cols)]})
     shutil.rmtree(ddir)   # the chunks hold every column now
     return fdir
+
+
+def _drop_group(nl, stims: list, fl: list, jobs: int) -> tuple[dict, list]:
+    """Fault-free check and fault simulation of a group of configs (drop mode): (name -> None
+    or the error, as fastsim.fault_free; per fault {name: status} of the configs that pass).
+    run_faults checks every config's fault-free lane against the model (the check
+    fault_free makes); only when that raises are the configs checked one by one and those
+    that pass simulated again."""
+    from fabtest.sim.fastsim import fastsim
+    if fl:
+        try:
+            _, stat = fastsim.run_faults("fabtest", stims, fl, jobs, limit_factor=LIMIT_FACTOR, nl=nl, quiet=True)
+            return {st.name: None for st in stims}, stat
+        except RuntimeError:
+            pass
+    ffr = fastsim.fault_free(nl, stims, jobs)
+    keep = [st for st in stims if ffr[st.name] is None]
+    stat = []
+    if keep and fl:
+        _, stat = fastsim.run_faults("fabtest", keep, fl, jobs, limit_factor=LIMIT_FACTOR, nl=nl, quiet=True)
+    return ffr, stat
 
 
 def is_drop(fdir: Path) -> bool:
@@ -440,8 +538,12 @@ def faultsim_done(work: Path, run: Path, sample: int, seed: int, chunk: int, dro
     from fabtest import config
     want = {"seed": seed, "chunk": chunk, "n": min(sample, m["of"]) if sample else m["of"],
             **_inputs_meta(work, run, config.load(work)["vectors"]["random"]), **({"drop": True} if drop else {})}
+    if drop:
+        want["cfg_shas"] = cfg_shas(json.loads((run / "configs.json").read_text()))
     if _stale(m, want, work):
         return False
+    if "cfg_shas" in m and json.loads((fdir / "configs.json").read_text()).get("cfg_shas") != m["cfg_shas"]:
+        return False   # drop mode: the chunks hold the columns of fewer configs (an append not finished)
     return all((fdir / f"chunk_{i:04d}.csv").exists() for i in range((m["n"] + chunk - 1) // chunk))
 
 
@@ -736,14 +838,18 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
 
 def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = None, time_limit: float = 300,
          types: list[str] | None = None, jobs: int = 4, solver: str = "cpsat", kinds=("mux",),
-         opts: dict | None = None) -> Path:
+         opts: dict | None = None, weights: str | None = None, order: str = "weight") -> Path:
     """n_configs more configs for the faults the run's fault simulation leaves undetected
     (fault-targeted bin packing, patterns.config.pack; types: only faults of these tile types).
     The new configs take the options of the run's last pass (pass_opts: chains, SR pulse,
     mem-init, --opt), opts on top of them; the new pass entry records them.
     The new run <run>_p<k> holds the run's configs and the new ones; its fault simulation is
     the run's, with columns of the new configs added (only they are simulated). The new run is
-    never the run itself or another run (only an earlier packing of this run is replaced)."""
+    never the run itself or another run (only an earlier packing of this run is replaced).
+    A drop-mode fault simulation (faultsim --drop, with cfg_shas) is appended to instead:
+    the new configs only on the sampled faults the run leaves undetected. weights: a
+    fabtest gaps JSON (the fault dictionary: pack.fault_weights codes=); order / solver
+    "hint": pack._solve."""
     from fabtest import config
     from fabtest.patterns.config import fab_router as fr
     from fabtest.patterns.config import pack as pk
@@ -787,7 +893,9 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
     print(f"fabtest pack: {len(data['configs'])} configs, {len(und)} of {len(rows)} sampled faults undetected"
           + (f" in {', '.join(types)}" if types else ""), flush=True)
-    new, log, info = pk.pack(ff, data["configs"], nl, und, n_configs, time_limit, jobs, solver=solver, kinds=kinds)
+    codes = pk.load_codes(ff, weights) if weights else None
+    new, log, info = pk.pack(ff, data["configs"], nl, und, n_configs, time_limit, jobs, solver=solver, kinds=kinds,
+                             codes=codes, order=order)
     if out.exists():
         shutil.rmtree(out)   # an earlier packing of this run: made again from the run
     (out / "faultsim").mkdir(parents=True)
@@ -800,6 +908,22 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
                              **({"sr_pulse": 1} if fr.SR_PULSE else {}), **({"mem_init": 1} if fr.MEM_INIT else {}),
                              **({"opts": dict(fr.OPTS)} if fr.OPTS else {})}],
         "packed_from": str(run)}, indent=0))
+    if meta.get("drop") and "cfg_shas" in meta:   # drop mode: appended, the new configs on the undetected faults
+        for p in [*chunks, fdir / "sample.json", fdir / "configs.json"]:
+            shutil.copy(p, out / "faultsim" / p.name)
+        faultsim(spec, work, out, meta["n"], meta["seed"], meta["chunk"], jobs, drop=True, ff=ff, nl=nl)
+        rows2 = _rows(out / "faultsim")
+        names = [c for c in rows2[0] if c not in ("id", "path", "polarity") and c not in cols]
+        got = sum(1 for r in rows2 if any(r[c] == "D" for c in names))
+        cov0 = sum(any(r[c] == "D" for c in cols) for r in rows)
+        info.update({"from": str(run), "configs": len(new), "detected_before": cov0, "newly_detected": got,
+                     "sampled": len(rows), "seconds": round(time.time() - t0), "drop_append": True,
+                     **({"weights": str(weights)} if weights else {}), **({"order": order} if order != "weight" else {})})
+        atomic_write_text(out / "pack.json", json.dumps(info, indent=0))
+        print(f"fabtest pack: {len(new)} configs packed, {got} of {len(und)} undetected faults now detected; "
+              f"sample {100 * cov0 / len(rows):.2f}% -> {100 * (cov0 + got) / len(rows):.2f}% "
+              f"({time.time() - t0:.0f} s) -> {out}", flush=True)
+        return out
     # fault simulation of the new configs only, on the run's sample
     idx = list(range(len(data["configs"]), len(data["configs"]) + len(new)))
     stims = _stims(spec, out / "configs.json", only=idx)

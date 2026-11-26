@@ -46,6 +46,8 @@ EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), abo
     # cutfix: route --opt cutfix=1 native = Python on F1 (local work dir, else SKIP)
     "r2_python": ["--env", "FABTEST_NATIVE=0", T / "patterns" / "regress_demo.py", "--level", "R2"],
     "cutfix": [T / "patterns" / "cutfix_check.py"],
+    # drop: faultsim --drop against full mode, and drop-mode append (F1 work dir; unit part always)
+    "drop": [T / "cli" / "test_drop.py"],
 }
 
 

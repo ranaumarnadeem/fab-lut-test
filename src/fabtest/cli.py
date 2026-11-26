@@ -17,6 +17,9 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport).
   python3 -m fabtest compact <work dir> [--run NAME] [--target 99 | --configs N] [--to NAME] [--by items]
   python3 -m fabtest pack <work dir> [--run NAME] [--configs 8] [--types LUT4AB,DSP_top] [--to NAME] [--solver cpsat|greedy]
       [--kinds mux,carry,ensr] [--opt KEY[=VAL] ...]
+  python3 -m fabtest gaps <work dir> [--run NAME] [--jobs 2] [--limit N]
+  python3 -m fabtest tail <work dir> [--run NAME] --to N [--round 8] [--mode router|pack|auto] [--pick 1|3]
+      [--kinds mux,carry,ensr] [--solver greedy|cpsat|hint] [--weights GAPS_JSON] [--opt KEY[=VAL] ...]
   python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test]
   python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs 4]
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
@@ -203,6 +206,10 @@ def cmd_compact(a) -> None:
     from fabtest import pipeline, spec
     w = _work(a.work)
     s = spec.load(w)
+    if a.by == "reverse":   # fabtest tail's reverse-order compaction
+        from fabtest.patterns.config import tail
+        tail.reverse_compact(s, w, _run(a, w), a.to, _jobs(a, s))
+        return
     pipeline.compact(s, w, _run(a, w), a.target, a.configs, a.to, a.by, _jobs(a, s))
 
 
@@ -223,7 +230,24 @@ def cmd_pack(a) -> None:
     w = _work(a.work)
     s = spec.load(w)
     pipeline.pack(s, w, _run(a, w), a.configs, a.to, a.time, a.types.split(",") if a.types else None, _jobs(a, s),
-                  a.solver, tuple(k for k in a.kinds.split(",") if k), opts=opts)
+                  a.solver, tuple(k for k in a.kinds.split(",") if k), opts=opts, weights=a.weights, order=a.order)
+
+
+def cmd_tail(a) -> None:
+    from fabtest import spec
+    from fabtest.patterns.config import tail
+    w = _work(a.work)
+    s = spec.load(w)
+    tail.tail(s, w, _run(a, w), a.to, a.round, a.mode, tuple(k for k in a.kinds.split(",") if k), a.pick,
+              _jobs(a, s), a.name, a.solver, a.time, a.weights, a.order, _opts(a.opt), a.max_targets)
+
+
+def cmd_gaps(a) -> None:
+    from fabtest import spec
+    from fabtest.sim import gaps
+    w = _work(a.work)
+    s = spec.load(w)
+    print(gaps.gaps(s, w, _run(a, w), _jobs(a, s), a.limit), end="")
 
 
 def cmd_export(a) -> None:
@@ -339,8 +363,9 @@ def main(argv=None) -> None:
     p.add_argument("--target", type=float, help="percent of what all configs detect (default 100)")
     p.add_argument("--configs", type=int, help="keep the N best configs instead")
     p.add_argument("--to", help="name of the new run (default: <run>_c<N>)")
-    p.add_argument("--by", choices=("faults", "items"), default="faults",
-                   help="cover the run's fault simulation, or the router items of every config")
+    p.add_argument("--by", choices=("faults", "items", "reverse"), default="faults",
+                   help="cover the run's fault simulation, or the router items of every config; reverse: "
+                        "simulate the configs last to first with dropping, keep those with a first detection")
     p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
     p = sub.add_parser("pack", help="more configs for the undetected faults: fault-targeted bin packing")
     p.add_argument("work")
@@ -348,8 +373,13 @@ def main(argv=None) -> None:
     p.add_argument("--configs", type=int, default=8, help="configs to add")
     p.add_argument("--to", help="name of the new run (default: <run>_p<N>)")
     p.add_argument("--types", help="only faults of these tile types, e.g. LUT4AB,DSP_top,DSP_bot")
-    p.add_argument("--solver", choices=("cpsat", "greedy"), default="cpsat",
-                   help="bin packing: CP-SAT (OR-Tools; greedy when not installed), or greedy first fit")
+    p.add_argument("--solver", choices=("cpsat", "greedy", "hint"), default="cpsat",
+                   help="bin packing: CP-SAT (OR-Tools; greedy when not installed), greedy first fit, or "
+                        "hint: greedy, then CP-SAT started from it (the better kept, min(jobs, 2) workers)")
+    p.add_argument("--order", choices=("weight", "rarity"), default="weight",
+                   help="greedy order: by weight, or rarity first (targets with fewer candidate backbones)")
+    p.add_argument("--weights", help="a fabtest gaps JSON (run/gaps.json): fault weights over the codes that "
+                                     "show each fault instead of all codes of its mux")
     p.add_argument("--time", type=float, default=300, help="CP-SAT time limit, seconds")
     p.add_argument("--kinds", default="mux",
                    help="target kinds: mux (switch-matrix codes), carry (LUTs with I0 from Ci), "
@@ -357,6 +387,28 @@ def main(argv=None) -> None:
     p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
                    help="experiment option (repeatable; fab_router.OPTS), as fabtest route --opt")
     p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
+    p = sub.add_parser("tail", help="more configs in rounds, each simulated with dropping before the next")
+    p.add_argument("work")
+    p.add_argument("--run", help="run name (default: the latest run); its fault simulation in drop mode")
+    p.add_argument("--to", type=int, required=True, help="configs in all")
+    p.add_argument("--round", type=int, default=8, help="configs per round")
+    p.add_argument("--mode", choices=("router", "pack", "auto"), default="router")
+    p.add_argument("--kinds", default="mux,carry,ensr", help="pack target kinds")
+    p.add_argument("--pick", type=int, default=1, help="candidate rounds per round (bias offsets 1152 apart); "
+                                                       "the one detecting most sampled faults is kept")
+    p.add_argument("--name", help="the new run (default: <run>_<mode><to>)")
+    p.add_argument("--solver", choices=("cpsat", "greedy", "hint"), default="greedy")
+    p.add_argument("--time", type=float, default=120, help="CP-SAT time limit per round, seconds")
+    p.add_argument("--order", choices=("weight", "rarity"), default="weight")
+    p.add_argument("--weights", help="a fabtest gaps JSON for pack's fault weights")
+    p.add_argument("--max-targets", type=int, default=1000, help="pack target codes per round")
+    p.add_argument("--opt", action="append", metavar="KEY[=VAL]", help="as fabtest route --opt (e.g. reopen=2)")
+    p.add_argument("--jobs", type=int, help="threads / processes (default: fabtest.toml)")
+    p = sub.add_parser("gaps", help="why the undetected faults are missed: fault dictionary and classes")
+    p.add_argument("work")
+    p.add_argument("--run", help="run name (default: the latest run)")
+    p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
+    p.add_argument("--limit", type=int, help="only the first N undetected faults (a smoke)")
     p = sub.add_parser("export", help="bitstreams, vectors, Icarus testbench, plan, manifest")
     p.add_argument("work")
     p.add_argument("--configs-from", help="a stored config set: copied into the run")
@@ -401,5 +453,7 @@ def main(argv=None) -> None:
         "cfgtest": cmd_cfgtest,
         "bitgen-check": cmd_bitgen_check,
         "xreport": cmd_xreport,
+        "gaps": cmd_gaps,
+        "tail": cmd_tail,
     }
     cmds[a.cmd](a)

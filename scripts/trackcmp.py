@@ -4,7 +4,10 @@ tracks.
 
   python3 scripts/trackcmp.py --work W --base RUN_A --run RUN_B [--base2 RUN_C --run2 RUN_D]
                               [--json out.json] [--no-gates] [--no-x] [--per-config]
+                              [--exclude-sample RUN_S]
 
+--exclude-sample RUN_S: leave out the faults of RUN_S's sample (e.g. the seed-1 sample that
+pack, --pick or compaction chose on), so a --sample 0 pair is graded out of sample.
 RUN_*: a run name in results/<fabric>/ or a run directory. Per pair (the second pair, e.g.
 the same arms on another seed, is optional) it prints:
   - coverage of all sampled faults, with the 95% interval;
@@ -324,6 +327,10 @@ def compare(spec, work: Path, ra: Path, rb: Path, cl_cache: dict, gates: bool, d
             L: list) -> dict:
     A, ca, dropa = load_rows(ra)
     B, cb, dropb = load_rows(rb)
+    if EXCLUDE:   # --exclude-sample: the faults another run's sample holds (out-of-sample grading)
+        A = {k: v for k, v in A.items() if k not in EXCLUDE[1]}
+        B = {k: v for k, v in B.items() if k not in EXCLUDE[1]}
+        L.append(f"trackcmp: the {len(EXCLUDE[1])} faults of {EXCLUDE[0]}'s sample left out")
     if set(A) != set(B):
         raise SystemExit(f"trackcmp: {ra.name} and {rb.name} are not on the same fault sample "
                          f"({len(A)} / {len(B)} faults, {len(set(A) ^ set(B))} ids differ)")
@@ -426,9 +433,13 @@ def compare(spec, work: Path, ra: Path, rb: Path, cl_cache: dict, gates: bool, d
     return res
 
 
+EXCLUDE: tuple = ()   # --exclude-sample RUN: (RUN, the fault ids of its sample)
+
+
 def main() -> int:
+    global EXCLUDE
     args = sys.argv[1:]
-    val = ("--work", "--base", "--run", "--base2", "--run2", "--json")
+    val = ("--work", "--base", "--run", "--base2", "--run2", "--json", "--exclude-sample")
     opt = {}
     i = 0
     while i < len(args):
@@ -447,6 +458,9 @@ def main() -> int:
     work = Path(opt["--work"])
     spec = specmod.load(work)
     results = RESULTS / work.name
+    if "--exclude-sample" in opt:
+        ex = run_path(results, opt["--exclude-sample"])
+        EXCLUDE = (ex.name, set(load_rows(ex)[0]))
     t0 = time.time()
     pairs = [(opt["--base"], opt["--run"])] + ([(opt["--base2"], opt["--run2"])] if "--base2" in opt else [])
     L: list[str] = []
