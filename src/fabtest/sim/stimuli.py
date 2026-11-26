@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import pickle
+import random
 from pathlib import Path
 
 from fabtest.model import fabric
@@ -54,12 +55,58 @@ def reset_pad(ff, sels: dict) -> int | None:
     return None
 
 
+VEC_BASE, VEC_STEP = 9100, 7919   # the shared random sequence is Random(9100): seed 0 keeps it
+
+
+def vec_marker(ff, sels: dict) -> dict | None:
+    """The config's "__vec" marker (on a W_IO tile: route --opt vseed / vtail, or
+    scripts/vecmark.py), None when it has none."""
+    for t in getattr(ff, "io_tiles", ()):
+        m = sels.get(t, {}).get("__vec")
+        if m is not None:
+            return m
+    return None
+
+
+def tail_vectors(nb: int, kind: str, n: int) -> list[int]:
+    """n structured tail vectors over nb pads: "zero" all 0 (a low-activity flush), "flush"
+    all 0, all 1, walking one, walking zero, repeated."""
+    full = (1 << nb) - 1
+    if kind == "zero":
+        pat = [0]
+    elif kind == "flush":
+        pat = [0, full] + [1 << j for j in range(nb)] + [full ^ (1 << j) for j in range(nb)]
+    else:
+        raise SystemExit(f"fabtest: unknown vector tail {kind!r} (zero, flush)")
+    return [pat[k % len(pat)] for k in range(n)]
+
+
+def base_vectors(ff, sels: dict) -> list[int]:
+    """The vectors of a config before init values and the reset pulse: the fabric's own
+    (2 x W counting, then n random from Random(9100)); with a "__vec" marker the random part
+    from Random(9100 + 7919 * seed) ("seed") and its last "len" vectors a structured tail
+    ("tail", tail_vectors). The count stays ff.NS."""
+    m = vec_marker(ff, sels)
+    if m is None:
+        return list(ff.vecs)
+    nb, nc = len(ff.border_in), 2 * ff.W
+    vecs = list(ff.vecs)
+    if m.get("seed"):
+        rnd = random.Random(VEC_BASE + VEC_STEP * int(m["seed"]))
+        vecs[nc:] = [rnd.getrandbits(nb) for _ in range(len(vecs) - nc)]
+    if m.get("tail"):
+        n = min(int(m.get("len") or 2 * nb + 2), len(vecs) - nc)
+        vecs[len(vecs) - n:] = tail_vectors(nb, m["tail"], n)
+    return vecs
+
+
 def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
-    """The vectors of config c: the fabric's own; the BlockRAM pads' init values ("__ini" on
+    """The vectors of config c: the fabric's own (base_vectors: a "__vec" marker gives the
+    config its own random part or a structured tail); the BlockRAM pads' init values ("__ini" on
     their W_IO tiles: route --mem-init) in the first vectors; with a reset pad, that pad 1 in
     vector "__rst_at" (default the first; a list: 1 in each of those vectors, route --opt rst2)
     and 0 in every other (the SR pulse)."""
-    vecs = list(ff.vecs)
+    vecs = base_vectors(ff, sels)
     at = 0
     for t in getattr(ff, "io_tiles", ()):
         s = sels.get(t, {})

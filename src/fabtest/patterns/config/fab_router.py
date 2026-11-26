@@ -87,6 +87,8 @@ MEM_INIT_N = 8
 #   chainvar, chaincyc, ofill, reobs, fillonly, order, retry, rlog, loopedges, loopcap, uncap,
 #             jitter, jitback, novel, novelf, novelk, fillnovel, bestof: observe.py
 #   packjit=1 (with jitter): pack candidates get the jitter
+#   vseed=1   per-config random vectors: "__vec" {"seed": bias} (stimuli.base_vectors)
+#   vtail=K   structured tail in the last vectors, K zero / flush ("__vec" "tail"); vtail_len=N its length
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -743,6 +745,10 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
     for net, bits in getattr(cfg, "mem_init", {}).items():   # MEM_INIT: the pads' init values
         t, p = pad_port(g.arr, net)
         sels[t].setdefault("__ini", {})[p] = list(bits)
+    if (opt("vseed") or opt("vtail")) and getattr(g.arr, "io_tiles", None):   # the config's own vectors
+        sels[g.arr.io_tiles[0]]["__vec"] = {**({"seed": bias} if opt("vseed") else {}),
+                                            **({"tail": opt("vtail")} if opt("vtail") else {}),
+                                            **({"len": opt("vtail_len")} if opt("vtail_len") else {})}
     if g.arr.cycles(sels):
         moves = g.arr.break_loops(sels, max_moves=getattr(g.arr, "loop_max_moves", 2000),
                                   pinned=getattr(cfg, "pinned", frozenset()))
@@ -1519,11 +1525,11 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
 
 def grade_as_driven(arr, sels: dict, **kw) -> dict:
     """fabric.grade of a config (selects per tile) with the border inputs as its own vectors
-    drive them (stimuli.config_vectors: the reset pulse, the "__ini" init values) instead of
+    drive them (stimuli.config_vectors: the reset pulse, the "__ini" init values, "__vec") instead of
     the fabric's shared vectors; arr.invec is restored after. A config with neither marker
     is graded as it is."""
     io = getattr(arr, "io_tiles", ())
-    if not any("__rst" in sels.get(t, {}) or "__ini" in sels.get(t, {}) for t in io):
+    if not any("__rst" in sels.get(t, {}) or "__ini" in sels.get(t, {}) or "__vec" in sels.get(t, {}) for t in io):
         return fabric.grade(arr, sels, **kw)
     from fabtest.sim import stimuli
     vecs = stimuli.config_vectors(arr, None, None, sels)

@@ -71,13 +71,14 @@ def main() -> None:
         vec = [(l[1], l[2]) for l in lines if l and l[0] == "V"]
         if hdr.get("INPUTS") != ins or hdr.get("OUTPUTS") != outs or vec != table:
             fails.append(f"{name}: .vec")
-        if len(vec) != len(ff.vecs) or sum(1 for _, o in vec if set(o) != {"x"}) != len(st.expected):
+        cv = rf.config_vectors(ff, data, c, sels)   # the config's own vectors (__ini, __rst, __vec)
+        if len(vec) != len(cv) or sum(1 for _, o in vec if set(o) != {"x"}) != len(st.expected):
             fails.append(f"{name}: vector / sample count")
-        # pad inputs of vector k = the model's vector k on the border inputs
+        # pad inputs of vector k = the config's vector k on the border inputs
         pm = ex.pins(s)
         for k, (iv, _) in enumerate(vec):
             bits = {p: iv[j] for j, p in enumerate(ins)}
-            want = {pm[ff.port(n)]: str((ff.vecs[k] >> j) & 1) for j, n in enumerate(ff.border_in)}
+            want = {pm[ff.port(n)]: str((cv[k] >> j) & 1) for j, n in enumerate(ff.border_in)}
             if any(bits[p] != v for p, v in want.items()):
                 fails.append(f"{name}: vector {k} inputs")
                 break

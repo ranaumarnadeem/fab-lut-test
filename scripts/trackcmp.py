@@ -268,6 +268,28 @@ class Classifier:
         return "LUT4AB other"
 
 
+_MODELS: dict = {}
+
+
+def run_model(spec, run: Path):
+    """The model with the run's random vector count (sample.json "vectors", e.g. simulated
+    under FABTEST_VECTORS_RANDOM), so two runs of other counts are each profiled with their
+    own vectors (54 for a sample.json without the key, the work dir's count without one)."""
+    from fabtest import pipeline
+    v = n0 = spec.cfg["vectors"]["random"]
+    try:
+        v = int(json.loads((run / "faultsim" / "sample.json").read_text()).get("vectors", 54))   # older: 54
+    except (OSError, ValueError, TypeError):
+        pass
+    if v not in _MODELS:
+        if v == n0:
+            _MODELS[v] = pipeline.model(spec)
+        else:
+            from fabtest.model.generic import GenericFabric
+            _MODELS[v] = GenericFabric(spec, n_rand=v)
+    return _MODELS[v]
+
+
 def x_profile(spec, work: Path, run: Path, gates: bool, nl=None) -> list[dict]:
     """Per config of the run: vectors applied, sampled vectors, X share of the W_IO pad
     outputs (A_I_top / B_I_top) in the model's expected outputs and (gates) in the gate-level
@@ -275,7 +297,7 @@ def x_profile(spec, work: Path, run: Path, gates: bool, nl=None) -> list[dict]:
     from fabtest import pipeline
     from fabtest.sim import stimuli
     from fabtest.sim.fastsim import fastsim
-    ff = pipeline.model(spec)
+    ff = run_model(spec, run)
     data = json.loads((run / "configs.json").read_text())
     out = []
     for c in range(len(data["configs"])):
