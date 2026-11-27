@@ -23,6 +23,7 @@ Demo fabric (16 x 10 tiles, 1,169,398 faults; sampled fault simulation):
 | 96 configs, 64 vectors each (the `demo` suite, 50k sample) | 89.02% +- 0.27 (router before the bidirectional cover; with it +1.2 points on a 2,000-fault comparison) |
 | 96 configs, 256 vectors each | 89.96% |
 | 256 configs | 92.78% +- 0.72 (switch matrices 94.4%) |
+| 96 configs, recommended options (below), fabric without memories, 10k sample | **96.41% +- 0.37** (all faults 95.92%) |
 | configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 73.3% of 9,758 faults |
 | clock network (`fabtest clockcheck`) | 198 of 278 faults |
 | proven untestable (`fabtest untestable`, SAT per tile) | 16 of the 5,488 undetected (sample; 6 not decided) |
@@ -623,6 +624,111 @@ On the demo every part gains (LUT4AB 73.1 -> 81.0, DSP 61.4 -> 66.5, RAM_IO 77.2
 BlockRAM 54.4 -> 84.2); routing covers 423,530 items in 24 configs (v3: 389,647).
 With 96 configs RegFile goes from 73.6% to 79.3% and the BlockRAM wrapper from 52.6% to
 81.6%; 39 configs reach 95% of the union, 70 reach 99%, as before.
+
+### Configuration-only coverage: recommended options
+
+`fabtest route`, `pack` and `tail` take options (`--opt KEY=VAL`, repeatable). Every
+option is off by default, and without them the configs are byte-identical to the ones
+above. Graded on F1, F4 and the demo, this set is recommended:
+
+| options | what they add |
+|---|---|
+| `--mem-init` | the SR pulse from a pad; BlockRAM words written in the first 8 vectors |
+| `chainvar=31 jitter=5` | observation chains that change shape per config (direction, pads, link pins, letters) |
+| `novel=40 novelf=1` | route costs that prefer mux codes earlier configs have not shown |
+| `meminit=3 srfix=1 rffix=1 rfinit=2` | no X after the pulse: reset tree, RegFile pins and memory init routed with the far-route cap (`rfinit=2` only matters with a RegFile) |
+| `en=4 enoff=2 enfix=1` | every 4th config an EN tree: the LUT flops hold in some vectors |
+| `carry=4 carrylate=2` | every 4th config on the carry graph, with carry-mode LUTs (I0 from Ci) |
+
+Past 24 configs the tail is a pack tail to 48 (switch-matrix and carry targets), then the
+router extension with the same options:
+
+```bash
+W=build/fabtest/<fabric>
+S="--mem-init --opt chainvar=31 --opt jitter=5 --opt novel=40 --opt novelf=1 --opt meminit=3 --opt srfix=1"
+S="$S --opt rffix=1 --opt rfinit=2 --opt en=4 --opt enoff=2 --opt carry=4 --opt enfix=1 --opt carrylate=2"
+scripts/fabtest route $W --run s --configs 24 $S
+scripts/fabtest faultsim $W --run s --drop --sample 10000
+scripts/fabtest tail $W --run s --to 48 --mode pack --round 8 --kinds mux,carry --solver greedy --name h
+scripts/fabtest route $W --run h --extend --configs 48 $S     # 48 more: 96 configs
+scripts/fabtest faultsim $W --run h --drop --sample 10000     # only the new configs are simulated
+```
+
+`faultsim --drop` simulates the configs in order, each on the faults no earlier config
+detects, and writes the coverage after every config to `faultsim/curve.json`. For more
+configs, `route --extend --configs 200 $S` stops by itself when the router stalls (3
+configs without a new item), then the same with `--opt reopen=2` (an item stays open until
+2 configs show it). `fabtest compact --by reverse` keeps the configs with a first detection
+in a reverse pass; simulate the compacted run again. Not recommended with these options:
+the pack kind `ensr` (its configs miss the reset pulse, the X comes back) and
+`tail --mode router` (it does not count novelty).
+
+**Scope: the fabric without memories.** The BlockRAM wrappers and the RegFile BELs are
+left to memory BIST; the switch matrices and pass-throughs of the RAM_IO and RegFile tiles
+stay in. With
+
+```toml
+[report]
+exclude = ["BlockRAM_1KB", "RegFile_32x4"]
+```
+
+in `fabtest.toml`, `fabtest report` adds a "fabric w/o memories" line. On the demo this
+takes 312 of the 10,000 sampled faults out (BlockRAM 93, RegFile BEL 219).
+
+Demo, 96 configs per arm, sampled: a seed-2 10k sample without the 100 faults it shares
+with the seed-1 sample the pack step chose on (9,900 faults, 9,585 without memories; 95%
+interval +- 0.4 to 0.8 per value). Defaults: `route --mem-init` without options. Coverage
+without memories / all faults:
+
+| configs | defaults | recommended |
+|---|---|---|
+| 1 | 3.72 / 3.61% | 25.32 / 24.52% |
+| 2 | 22.34 / 21.80% | 39.38 / 38.33% |
+| 4 | 43.28 / 42.36% | 55.17 / 53.80% |
+| 8 | 62.73 / 61.59% | 72.35 / 70.93% |
+| 16 | 75.41 / 74.46% | 84.27 / 83.13% |
+| 24 | 80.52 / 79.84% | 88.61 / 87.70% |
+| 32 | 83.29 / 82.83% | 91.78 / 91.19% |
+| 48 | 86.27 / 85.99% | 95.23 / 94.78% |
+| 64 | 88.56 / 88.38% | 96.11 / 95.63% |
+| **96** | **90.91 / 90.76%** | **96.41 / 95.92%** |
+| 144 (router stall) | | 96.56 / 96.06% |
+| 256 (then reopen=2) | | 96.74 / 96.24% |
+
+At 96 configs: +5.50 points +- 0.48 without memories (paired, net +527 faults), and no
+part loses. A second route pair (another bias offset), graded on the seed-1 sample only,
+gives +5.46 +- 0.48. Every config passes the fault-free check; the X share at the pad
+outputs is 8.1% instead of 48.3% (mean over configs; no config above 12.1%). Tester
+time 5,883 us for both (96 configs, 64 vectors each). 256 vectors per config add 3 of
+5,000 sampled faults (+0.06 points) for 5x the simulation time, so 64 stay. The novelty
+cost leaves about a quarter to a half of the demo's chain links unrouted per config, and
+still wins: without `novel` / `novelf`, 24 configs reach 1.17 points less.
+
+F1, every fault (exact runs, 71,428 faults): recommended = mean of 4 route pairs (bias
+offsets 0, 1152, 2304, 3456), defaults = one run (`--mem-init`, 24 configs, then pack
+rounds). The pack configs were chosen on a 20k sample; graded on the other 51,428 faults
+alone the values are 0.03 to 0.07 points higher. Without memories / all faults:
+
+| configs | defaults | recommended |
+|---|---|---|
+| 24 | 87.59 / 87.38% | 93.69 / 93.32% |
+| 32 | 92.26 / 91.93% | 95.98 / 95.56% |
+| 48 | 94.20 / 93.83% | 96.90 / 96.46% |
+| 64 | 94.78 / 94.39% | 97.10 / 96.65% |
+| **96** | **95.37 / 94.97%** | **97.21 / 96.76%** |
+| 127 | 95.51 / 95.10% | 97.23 / 96.78% (router stall after reopen=2: 127-166) |
+| compacted | 118 of 184: 95.55 / 95.14% | 72-77 of 127-166: 97.21 / 96.76% |
+
+X share at the pad outputs at 96 configs (pair 0): 11.9% instead of 19.8% (worst config
+13.3% instead of 63.3%).
+
+Recommended config count:
+
+| fabric | configs | without memories | |
+|---|---|---|---|
+| demo | **96**, no compaction | 96.41% (sampled) | 144 (stall) +0.15 points for 1.5x tester time; compaction on a 10k sample (0.86% of the faults) is no better than the first configs of the same count |
+| F1 | **96**, or about **75** after `compact --by reverse` | 97.21% both (exact) | compaction on a 20k sample (28% of the faults); tester time 4,651 us instead of 5,875 us |
+| F4 | 24 (the only count measured) | 83.99% (sampled, mean of 4 pairs) | defaults 79.6% (one run); the tail is not measured on F4 |
 
 ### Findings about FABulous
 
