@@ -668,6 +668,11 @@ in a reverse pass; simulate the compacted run again. Not recommended with these 
 the pack kind `ensr` (its configs miss the reset pulse, the X comes back) and
 `tail --mode router` (it does not count novelty).
 
+Experimental, no proven gain: the route options `m8` (MUX8LUT wide modes, not better in
+every F1 pair) and `comb`, `combcfg`, `srmix` (not graded), and the pack kind `ensr`
+(above). They are off by default and leave the default output unchanged; `__comb` and
+`__m8` configs export and replay correctly.
+
 **Scope: the fabric without memories.** The BlockRAM wrappers and the RegFile BELs are
 left to memory BIST; the switch matrices and pass-throughs of the RAM_IO and RegFile tiles
 stay in. With
