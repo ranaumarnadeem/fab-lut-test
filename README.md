@@ -324,9 +324,10 @@ threads):
 | eFPGA_Config | 656 | 60.8% | 93.4% |
 | all | 9758 | 63.1% | **73.3%** |
 
-The split by part depends on the FABulous version that generated the project and on the
-Yosys build: the golden (`tests/golden/demo_cfgtest.json`) is for the demo generated with
-fabulous-fpga 2.2.0 and yowasp-yosys 0.71.0.0.post1285.
+The golden (`tests/golden/demo_cfgtest.json`) is for the demo generated with fabulous-fpga
+2.2.0 and synthesised with yowasp-yosys 0.71.0.0.post1285. An earlier golden, recorded in
+another environment, had a different split by part and 6 more detected faults; it could not
+be reproduced, so the cause of that difference is not known. No fabtest commit changed a status.
 
 `fabtest export --port-test` (and `fabtest run --cfgtest`) writes the port test as tester
 vectors (`export/ports/ports.vec`: per clock the config inputs and the expected status
