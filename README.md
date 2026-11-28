@@ -316,13 +316,17 @@ threads):
 
 | part | demo faults | strict | + power-up |
 |---|---|---|---|
-| config_UART | 5010 | 55.5% | 55.7% |
-| bitbang | 1422 | 91.9% | 92.7% |
+| config_UART | 4892 | 54.4% | 54.5% |
+| bitbang | 1544 | 92.2% | 93.2% |
 | Frame_Data_Reg | 996 | 94.5% | 94.5% |
 | Frame_Select | 838 | 49.0% | 95.7% |
-| ConfigFSM | 732 | 38.0% | 81.4% |
-| eFPGA_Config | 684 | 59.6% | 92.5% |
-| all | 9758 | 63.2% | **73.3%** |
+| ConfigFSM | 756 | 37.8% | 81.2% |
+| eFPGA_Config | 656 | 60.8% | 93.4% |
+| all | 9758 | 63.1% | **73.3%** |
+
+The split by part depends on the FABulous version that generated the project and on the
+Yosys build: the golden (`tests/golden/demo_cfgtest.json`) is for the demo generated with
+fabulous-fpga 2.2.0 and yowasp-yosys 0.71.0.0.post1285.
 
 `fabtest export --port-test` (and `fabtest run --cfgtest`) writes the port test as tester
 vectors (`export/ports/ports.vec`: per clock the config inputs and the expected status
