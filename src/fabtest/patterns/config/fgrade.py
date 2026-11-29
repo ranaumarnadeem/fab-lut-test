@@ -16,7 +16,13 @@ written earlier in the vector sequence:
     the last write to the read address at that sample or before;
   - the write side is the fault-free block's in every block (class Mem): an item is judged
     at the lane where the flip shows, a write shows at later lanes, so a flipped mux is
-    credited through a read address (its own lane) but never through a write;
+    credited through a read address (its own lane) but never through a write. Where a flip
+    also reaches the write side of the memory it reads (data, write address, enable, C bits;
+    with the BlockRAM output register also the read address and selects), the fault-free
+    write side is wrong for that block: there every read of that memory (RegFile: that bit)
+    is unknown from the first lane where such a pin differs or turns unknown;
+  - the unknown seeds of ops() written as constants (XU, the undriven rings, x_seeds) are
+    unknown in every lane, as in seq_expected;
   - three-valued where the two-valued grade allows: every net carries a mask of the lanes
     where it is unknown. A word never written reads unknown, as does a read with an unknown
     address and every read of a memory after a write with an unknown enable or address; a
@@ -195,6 +201,21 @@ class Mem:
     def read(self, op: str, a) -> tuple[int, int]:
         return self._rf(*a[1]) if op == "F" else self._bram(*a[1])
 
+    def _flipped(self, key, pins: list) -> int:
+        """Lanes of the flipped blocks (not block 0) at or after a lane where one of pins differs
+        from the fault-free block, or is unknown there while known in the fault-free block (a
+        lane unknown in the fault-free block is already unknown in the fault-free write side)."""
+        r = self.c.get(key)
+        if r is None:
+            L = self.L
+            t = 0
+            for n in pins:
+                val, x = self.val(n)
+                b, bx = self.base(n)
+                t |= ((val ^ self.bc(b)) | x) & ~self.bc(bx)
+            r = self.c[key] = L.after(t & L.ALL & ~L.FULL)
+        return r
+
     def _lookup(self, ra: list, rx: int, entry) -> tuple[int, int]:
         """Read at the per-block address bits ra (unknown in the lanes rx): entry(a) -> (lanes
         written with a known value, value) in every block, None for a word never written.
@@ -246,6 +267,8 @@ class Mem:
             rx |= x
         val, kn = self._lookup([b for b, _x in ra], rx, lambda a: self._rf_entry(t, k, a))
         kn &= ~self._rf_write(t)[1]
+        p = self.arr.rf_pins[t]
+        kn &= ~self._flipped(("rff", t, k), [p["D"][k], *p["W"], p["en"]])
         r = self.c[key] = (val & kn, self.L.ALL & ~kn)
         return r
 
@@ -354,6 +377,9 @@ class Mem:
                 for b in range(4):
                     val |= r2 & sel[b] & by[b][0]
                     x |= r2 & ((sel[b] & by[b][1]) | s0x | s1x)
+        p = self.arr.bram_pins[k]
+        x |= self._flipped(("bf", k), [*p["wr_data"], *p["wr_addr"], *p["C"],
+                                       *(p["rd_addr"] if st["c5"] else ())])
         x &= A
         val &= A & ~x
         c5 = st["c5"]
@@ -386,6 +412,7 @@ def evaluate(arr, ops: list, loop: set, L: Lanes, flip: dict) -> tuple[dict, dic
     xm: dict = {}
     mem = Mem(arr, L, v, xm)
     mc: dict = {}
+    unknown = set(getattr(arr, "rings", ())) | {"XU"} | set(getattr(arr, "x_seeds", ()))   # as seq_expected
     for n, op, a in ops:
         x = 0
         if op == "b":
@@ -407,6 +434,8 @@ def evaluate(arr, ops: list, loop: set, L: Lanes, flip: dict) -> tuple[dict, dic
                 x |= xm.get(q, 0)
         elif op == "c":
             r = ALL if a else 0
+            if n in unknown:
+                x = ALL
         elif op == "n":
             r = ~v[a] & ALL
             x = xm.get(a, 0)

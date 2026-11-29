@@ -114,9 +114,75 @@ def test_bram():
     assert fgrade.grade(bram(0), sels)[("mt", "O", 0)] == {"t0", "t1", 0}
 
 
+def shared_rf(d0, adr):
+    """The verifier's counterexample: one mux net (am, the pad A0 or GND) drives both the RegFile
+    write address bit 0 and read address bit 0, en = 1: each sample writes word a(s) and reads it."""
+    rf = {"D": ["D0", "D1", "D2", "D3"], "W": ["am"] + [f"W{k}" for k in range(1, 5)],
+          "A": ["am"] + [f"A{k}" for k in range(1, 5)], "B": [f"B{k}" for k in range(5)], "en": "en"}
+    invec = {"en": FULL, "D0": lanes(d0), "D1": 0, "D2": 0, "D3": 0, "A0": lanes(adr)}
+    invec.update({f"{p}{k}": 0 for p in "WA" for k in range(1, 5)})
+    invec.update({f"B{k}": 0 for k in range(5)})
+    raw = [("rd", "F", (["D0"] + rf["A"], ("r", "A", 0)))]
+    muxes = {"at": {"O": mux("am", "A0", "GND")}, "mt": {"O": mux("out", "rd", "GND")}}
+    return array(invec, raw, muxes, ["out"], rf={"r": rf})
+
+
+def exact_shared(d0, adr, stuck):
+    """Cycle simulation of shared_rf, am stuck at `stuck` (None: fault-free): the output per sample."""
+    mem = [X] * 32
+    out = []
+    for s in range(NS):
+        a = adr[s] if stuck is None else stuck
+        mem[a] = d0[s]        # en = 1: written at the edge
+        out.append(mem[a])    # sampled after it: the read of the same word
+    return out
+
+
+def test_write_side():
+    d0, adr = [1, 0, 0, 1, 1, 0, 0, 1], [0, 1, 0, 1, 1, 0, 1, 0]
+    sels = {"at": {}, "mt": {}}
+    arr = shared_rf(d0, adr)
+    assert fault_free(arr, sels, "rd") == d0
+    ff = exact_shared(d0, adr, None)
+    for sa in (0, 1):   # the exact machine shows neither stuck-at of am
+        assert exact_shared(d0, adr, sa) == ff
+    sh = fgrade.grade(arr, sels)
+    # the flip reaches the write address too: the fault-free write side is wrong, no credit
+    assert not sh.get(("at", "O", 0)), sh
+    assert sh[("mt", "O", 0)] == {"t0", "t1", 0}, sh   # the read itself still observed
+    # BlockRAM: a mux net on write data bit 0 and read address bit 0 (C5 = 0) is not credited
+    p = {"wr_data": ["dm"] + [f"wd{i}" for i in range(1, 32)], "wr_addr": [f"wa{i}" for i in range(8)],
+         "rd_addr": ["dm"] + [f"ra{i}" for i in range(1, 8)], "C": [f"C{j}" for j in range(6)], "rd_data": ["q0"]}
+    invec = {f"C{j}": 0 for j in range(6)}
+    invec.update({f"wd{i}": 0 for i in range(1, 32)})
+    invec["wd20"] = FULL
+    invec["D"] = lanes([1, 0, 1, 1, 0, 0, 1, 0])
+    invec.update({f"wa{i}": b for i, b in enumerate(bits([1, 0, 0, 1, 1, 0, 1, 0], 8))})
+    invec.update({f"ra{i}": 0 for i in range(1, 8)})
+    raw = [("q0", "Q", (["dm"], (0, 0)))]
+    muxes = {"dt": {"O": mux("dm", "D", "GND")}, "mt": {"O": mux("out", "q0", "GND")}}
+    sh = fgrade.grade(array(invec, raw, muxes, ["out"], br={0: p}), {"dt": {}, "mt": {}})
+    assert not sh.get(("dt", "O", 0)), sh
+
+
+def test_unknown_seed():
+    """A constant op of an unknown seed (x_seeds, rings, XU) is unknown, as in seq_expected."""
+    for attr in ("x_seeds", "rings"):
+        arr = array({"P": lanes([1, 0, 1, 0, 1, 0, 1, 0])}, [("xs", "c", 0)],
+                    {"mt": {"O": mux("out", "xs", "P")}}, ["out"])
+        setattr(arr, attr, {"xs"})
+        sels = {"mt": {}}
+        assert fault_free(arr, sels, "xs") == [X] * NS
+        assert not fgrade.grade(arr, sels).get(("mt", "O", 0)), attr
+        sels = {"mt": {"O": 1}}   # the known source: credited, the select item needs xs known
+        assert fgrade.grade(arr, sels)[("mt", "O", 1)] == {"t0", "t1"}
+
+
 def main() -> int:
     test_regfile()
     test_bram()
+    test_write_side()
+    test_unknown_seed()
     print("test_fgrade: pass")
     return 0
 
