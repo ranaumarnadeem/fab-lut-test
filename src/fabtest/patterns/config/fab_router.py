@@ -91,6 +91,9 @@ MEM_INIT_N = 8
 #   vtail=K   structured tail in the last vectors, K zero / flush ("__vec" "tail"); vtail_len=N its length
 #   reopen=N  n-detect items (route_all, _take): an item stays open until N configs have shown
 #             it (each config drives the other inputs of the mux from other routes and pads)
+#   fgrade=1  grade_as_driven grades with the RegFile / BlockRAM reads evaluated from the words
+#             written earlier in the config's vectors, unknown where never written (fgrade.py)
+#             instead of fabric.grade (reads before their write side: always 0)
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -1525,6 +1528,14 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     return rep
 
 
+def _grade(arr, sels: dict, **kw) -> dict:
+    """fabric.grade, or with --opt fgrade=1 the grade with the memory reads (fgrade.grade)."""
+    if opt("fgrade"):
+        from fabtest.patterns.config import fgrade
+        return fgrade.grade(arr, sels, **kw)
+    return fabric.grade(arr, sels, **kw)
+
+
 def grade_as_driven(arr, sels: dict, **kw) -> dict:
     """fabric.grade of a config (selects per tile) with the border inputs as its own vectors
     drive them (stimuli.config_vectors: the reset pulse, the "__ini" init values, "__vec") instead of
@@ -1532,7 +1543,7 @@ def grade_as_driven(arr, sels: dict, **kw) -> dict:
     is graded as it is."""
     io = getattr(arr, "io_tiles", ())
     if not any("__rst" in sels.get(t, {}) or "__ini" in sels.get(t, {}) or "__vec" in sels.get(t, {}) for t in io):
-        return fabric.grade(arr, sels, **kw)
+        return _grade(arr, sels, **kw)
     from fabtest.sim import stimuli
     vecs = stimuli.config_vectors(arr, None, None, sels)
     patch = {}
@@ -1543,7 +1554,7 @@ def grade_as_driven(arr, sels: dict, **kw) -> dict:
     keep = {n: arr.invec[n] for n in patch}
     arr.invec.update(patch)
     try:
-        return fabric.grade(arr, sels, **kw)
+        return _grade(arr, sels, **kw)
     finally:
         arr.invec.update(keep)
 
