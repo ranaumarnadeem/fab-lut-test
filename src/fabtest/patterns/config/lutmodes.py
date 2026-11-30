@@ -30,6 +30,8 @@
               previous LUT's I1 / I2 of a carry LUT are not driven from pads (default: driven,
               fab_router.drive_input, after the chains). Routes on the carry graph never enter
               a cut net (as --opt cutfix=1, which then need not be given for the others).
+              carrytop=1: no depth cap along a column (default: a LUT more than 98 stages
+              up never gets carry mode; on the demo that drops 13 of 112 LUTs per column).
               carrysv=1: the stopper constant alternates over the carry configs (0 in the
               1st, 3rd, ..; 1 in the 2nd, 4th, ..: Co = maj(X, 1, 1) = 1), so the bottom
               LUT's Co is tested for stuck-at-0 too (a 1 is a LUT with its inputs from a 0).
@@ -197,9 +199,17 @@ def graph_for(g, bias: int):
     return gc
 
 
+def _cap() -> int:
+    """Depth cap of _depths: 99 (a LUT more than 98 stages up never gets carry mode), or
+    none with carrytop=1 (the top LUTs of a long column, e.g. rows Y1 / Y2 of the demo's
+    112-LUT columns, get carry mode too)."""
+    return 10 ** 9 if int(_opt("carrytop")) else 99
+
+
 def _depths(g) -> tuple[dict, dict]:
     """Per LUT its stage along the carry column (0: the bottom LUT, Ci not from a Co) and
-    the column's bottom LUT."""
+    the column's bottom LUT (a loop: depth _cap())."""
+    cap = _cap()
     depth, root = {}, {}
     for k0 in list(g.ci_prev) + [k for k in g.ci_nodes if k not in g.ci_prev]:
         path, k = [], k0
@@ -207,10 +217,10 @@ def _depths(g) -> tuple[dict, dict]:
             path.append(k)
             k = g.ci_prev[k]
         if k not in depth:
-            depth[k], root[k] = (0, k) if k not in g.ci_prev else (99, k)
+            depth[k], root[k] = (0, k) if k not in g.ci_prev else (cap, k)
         d, r = depth[k], root[k]
         for p in reversed(path):
-            d = min(d + 1, 99)
+            d = min(d + 1, cap)
             depth[p], root[p] = d, r
     return depth, root
 
@@ -232,7 +242,7 @@ def carry_setup(cfg, bias: int, late: bool = False) -> None:
     depth, root = _depths(g)
     kk = max(1, int(_opt("carryk", 2)))
     rot = bias // max(1, int(_opt("carry")))
-    want = {k for k, d in depth.items() if 0 < d < 99 and (d + rot) % kk == 0}
+    want = {k for k, d in depth.items() if 0 < d < _cap() and (d + rot) % kk == 0}
     before = set(cfg.sel)
     stopped, failed = set(), set()
     sv = rot % 2 if int(_opt("carrysv")) else 0   # carrysv=1: stopper value 0 / 1 alternating
