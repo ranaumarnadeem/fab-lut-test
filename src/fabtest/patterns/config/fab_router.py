@@ -94,6 +94,12 @@ MEM_INIT_N = 8
 #   fgrade=1  grade_as_driven grades with the RegFile / BlockRAM reads evaluated from the words
 #             written earlier in the config's vectors, unknown where never written (fgrade.py)
 #             instead of fabric.grade (reads before their write side: always 0)
+#   rfproto=1 (with --mem-init and the SR pulse) the RegFile ordered address protocol: per RegFile
+#             two address bits (a pair rotating with the config) from pads on W, A and B alike,
+#             the other three constants, W_en from a pad, no NAND helper LUT; right after the SR
+#             pulse 7 vectors W(0), W(2^i), a W_en = 0 cycle with other data, W(0), R(2^i) with
+#             W_en = 0, data by address parity (3 of the 4 bits flip). Pads have one protocol
+#             role per config (rf_proto_roles), written as "__ini" values through the pulse
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -754,6 +760,8 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         sels[g.arr.io_tiles[0]]["__vec"] = {**({"seed": bias} if opt("vseed") else {}),
                                             **({"tail": opt("vtail")} if opt("vtail") else {}),
                                             **({"len": opt("vtail_len")} if opt("vtail_len") else {})}
+    if getattr(cfg, "rf_proto", None):   # rfproto=1: the protocol pads' values through the pulse
+        rf_proto_ini(g.arr, cfg, sels)   # after "__vec": base_vectors reads the marker
     if g.arr.cycles(sels):
         moves = g.arr.break_loops(sels, max_moves=getattr(g.arr, "loop_max_moves", 2000),
                                   pinned=getattr(cfg, "pinned", frozenset()))
@@ -1266,6 +1274,119 @@ def rf_init_roles(cfg: Cfg, wsrc: list, bram: list = ()) -> int:
     return miss
 
 
+RF_PROTO_BITS = 2   # rfproto=1: RegFile address bits on pads per config (the tile testbench's Dz)
+
+
+def rf_proto_roles(n: int = RF_PROTO_BITS) -> dict:
+    """rfproto=1: the pad values of the RegFile ordered address protocol on n address bits,
+    one list of 2n + 3 vectors per role: W(0), W(2^i) i < n, W_en = 0 at word 0 with other
+    data, W(0) again, R(2^i) with W_en = 0 and other data offered at 2^i (the read address is
+    the write address). a<i>: address bit i of the pair, "we": W_en, "f" / "n": a data bit
+    that is 0 / 1 in word 0 and the other value in the 2^i words, "h": a data bit held at 0."""
+    cyc = 2 * n + 3
+    roles = {f"a{i}": [int(v in (1 + i, n + 3 + i)) for v in range(cyc)] for i in range(n)}
+    roles["we"] = [1] * (n + 1) + [0, 1] + [0] * n
+    roles["f"] = [0] + [1] * (n + 1) + [0] * (n + 1)
+    roles["n"] = [1 - v for v in roles["f"]]
+    roles["h"] = [0] * cyc
+    return roles
+
+
+def rf_proto_pins(cfg: Cfg, r, p: dict, bias: int, ri: int, wsrc: list, rffix, stat: list) -> tuple[int, int]:
+    """rfproto=1: the pins of RegFile r (rf_pins entry p). Address bits d0, d1 (rotating with
+    the config) from one pad each on W, A and B (wires only), the other three a constant of
+    (7 * bias) mod 32 on all three ports; W_en from a pad; data bit k from a pad (bit bias mod 4
+    held, the others flip). A pad takes a pin only when it has no protocol role yet or the
+    same one (cfg.rf_proto); a data bit takes any pad after that, then (rffix) a constant.
+    wsrc gets the two address pads (rf_init_roles), stat counts address and W_en pads.
+    Returns (links, fails)."""
+    arr = cfg.g.arr
+    b = bias + ri
+    links = fails = 0
+    role = cfg.rf_proto
+    pads = _rot(pads_near(arr, r[1], ("A_O", "B_O"), sr_avoid(cfg)), b)
+
+    def fits(want):
+        return [q for q in pads if role.get(q, want) == want]
+    d0 = b % 5
+    drv = (d0, (d0 + 1 + (bias // 5) % 4) % 5)
+    wsrc.append([None, None])
+    for j, i in enumerate(drv):
+        nets = [p[port][i] for port in "WAB"]
+        got = None
+        for src in fits(f"a{j}")[:6]:
+            before = set(cfg.sel)
+            if all(route_to(cfg, src, {n}, True) for n in nets):
+                got = src
+                break
+            _undo(cfg, before)
+        if got is not None:
+            role[got] = f"a{j}"
+            wsrc[-1][j] = got
+            links += 3
+            stat[0] += 1
+        elif any(route_const(cfg, v, nets, r, b) for v in (0, 1)):
+            links += 3
+        else:
+            fails += 1
+    base = (7 * bias) % 32
+    for i in range(5):
+        if i in drv:
+            continue
+        want = (base >> i) & 1
+        if any(route_const(cfg, v, [p[port][i] for port in "WAB"], r, b) for v in (want, 1 - want)):
+            links += 3
+        else:
+            fails += 1
+    src = next((q for q in fits("we")[:6] if route_to(cfg, q, {p["en"]}, True)), None)
+    if src is not None:
+        role[src] = "we"
+        links += 1
+        stat[1] += 1
+    elif route_const(cfg, 1, [p["en"]], r, b):
+        links += 1
+    else:
+        fails += 1
+    for k in range(4):
+        want = "h" if k == bias % 4 else "fn"[k % 2]
+        cands = _rot(pads, k)
+        ok = [q for q in cands if role.get(q, want) == want]
+        src = next((q for q in ok if route_to(cfg, q, {p["D"][k]}, True)), None)
+        if src is not None:
+            role[src] = want
+            links += 1
+        elif any(route_to(cfg, q, {p["D"][k]}, True) for q in cands if q not in ok):
+            links += 1
+        elif rffix and any(route_const(cfg, v, [p["D"][k]], r, b) for v in (k & 1, 1 - (k & 1))):
+            links += 1
+        else:
+            fails += 1
+    return links, fails
+
+
+def rf_proto_ini(arr, cfg, sels: dict) -> None:
+    """rfproto=1: "__ini" values of the protocol pads (cfg.rf_proto) up to the end of the
+    protocol, which starts in the vector after the SR pulse: before it a pad keeps its
+    BlockRAM / RegFile init values (cfg.mem_init), W_en pads are 1 (the init writes), every
+    other vector the config's own (stimuli.base_vectors), then the role's protocol values."""
+    from fabtest.sim import stimuli
+    at = 0
+    for t in arr.io_tiles:
+        if "__rst" in sels.get(t, {}):
+            at = sels[t].get("__rst_at", 0)
+    start = (min(at) if isinstance(at, list) else at) + 1
+    roles = rf_proto_roles()
+    if start + len(roles["we"]) > arr.NS:
+        return
+    base = stimuli.base_vectors(arr, sels)
+    for q, rl in cfg.rf_proto.items():
+        t, pp = pad_port(arr, q)
+        j = arr.border_in.index(f"PAD/{arr.out_or_pad(t, pp)}")
+        init = cfg.mem_init.get(q, ())
+        bits = [init[v] if v < len(init) else 1 if rl == "we" else (base[v] >> j) & 1 for v in range(start)]
+        sels[t].setdefault("__ini", {})[pp] = bits + roles[rl]
+
+
 def link_pins(cfg: Cfg, t, x) -> list:
     """The input pins (0..3) of LUT x of tile t that a chain link may enter, in order (a hook
     for restrictions such as a carry stopper's): all four, I0 not in carry mode (it reads Ci)."""
@@ -1289,6 +1410,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     cfg.lut_ci = {}
     cfg.sr_pad, cfg.sr_tiles = sr_pad(arr, bias), set()   # SR_PULSE: chosen now (_ctrl), routed last
     cfg.mem_init = {}   # MEM_INIT: BlockRAM pad net -> its values in the first MEM_INIT_N vectors
+    cfg.rf_proto = {}   # rfproto=1: pad net -> its protocol role (rf_proto_roles)
     mi2 = opt("meminit") in (2, 3) and MEM_INIT and cfg.sr_pad is not None
     cfg.__dict__.pop("mem_rst_at", None)   # meminit=2: the SR pulse vector (fill: "__rst_at")
     cfail = dmiss = 0                      # meminit=2: C bits at GND against the plan, data bits missed
@@ -1319,9 +1441,15 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     fails_rf = fails
     rf_wsrc = []   # rfinit=1: per RegFile, the pads on its write address bits 0 / 1 (None: a constant)
     bram_init = []  # rfinit=1: per BlockRAM with 8 init vectors, its init pads (address, even, odd)
+    rfp = opt("rfproto") and MEM_INIT and cfg.sr_pad is not None
+    pstat = [0, 0]   # rfproto=1: address bits and W_en pins on a pad
     for ri, (r, p) in enumerate(rf.items()):
         if not arr.lut_tiles:
             break
+        if rfp:
+            l2, f2 = rf_proto_pins(cfg, r, p, bias, ri, rf_wsrc, rffix, pstat)
+            links, fails = links + l2, fails + f2
+            continue
         if route_const(cfg, 1, [p["en"]], r, bias + ri):
             links += 1
         else:
@@ -1412,7 +1540,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 links += 2
             else:
                 fails += 1
-        pads = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | set(cfg.mem_init)), bias + k)
+        we_rf = {q for q, v in cfg.rf_proto.items() if v == "we"}   # rfproto=1: 1 through the init
+        pads = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | set(cfg.mem_init) | we_rf), bias + k)
         helpers_t = _rot(lut_rank(arr, near, -1, 3), bias + k)
         cap, cfg.g.max_pop = cap_c, BRAM_MAX_POP
         pa = None
@@ -1521,6 +1650,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         rep["rf_fails"] = fails_rf
     if rf_miss is not None:
         rep["rf_init_miss"] = rf_miss
+    if rfp and rf:
+        rep["rf_proto"] = [pstat[0], pstat[1], len(rf)]   # address bits on pads (of 2 per RegFile), W_en pads
     if cfg.sr_pad is not None:   # after the chains: the reset tree takes what they leave
         rep["sr_tiles"], rep["sr_fails"] = sr_tree(cfg)
     if OPTS:   # --opt comb / combcfg / en: LUT modes, the EN tree (lutmodes)
