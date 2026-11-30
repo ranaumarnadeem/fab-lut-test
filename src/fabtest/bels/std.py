@@ -2,7 +2,8 @@
 
 lut4c, mux8lut, io_pad, config_access: modelled by the lut / io tile kinds (configs/
 sm_model.py, model/wio_model.py); listed here so they are matched and labelled.
-pass4: RAM_IO In/OutPass4 (outputs X unless a macro drives them, e.g. BlockRAM_1KB).
+pass4: RAM_IO In/OutPass4 (outputs X unless a macro drives them, e.g. BlockRAM_1KB);
+combinational, or registered per bit by a "__bel" marker (reg_pins, route --opt passreg).
 muladd: DSP_bot MULADD at config 0 (op M: Q = A * B + C, 8 x 8 + 20 bits).
 regfile32x4: RegFile_32x4 read ports (op F; fabric.seq_expected keeps the memory).
 blockram_1kb (macro): BlockRAM_1KB of eFPGA_top.v, read data on the RAM_IO InPass
@@ -40,6 +41,14 @@ class Pass4(Plugin):
         if ext in bel["ext_in"]:
             return bel["outputs"][bel["ext_in"].index(ext)]
         return bel["inputs"][bel["ext_out"].index(ext)]
+
+    def reg_pins(self, bel: dict) -> tuple[str, list[str]]:
+        """Config bit k of the BEL (feature Ik_reg; 1: O[k] = a UserCLK flop of I[k], X at
+        power-up, else O[k] = I[k]): ("in", InPass outputs) or ("out", OutPass inputs), the
+        fabric-side pin of each bit in bit order (fabric.seq_expected, "__bel" marker)."""
+        if bel["ext_in"]:
+            return "in", list(bel["outputs"])
+        return "out", list(bel["inputs"])
 
 
 class Opaque(Plugin):

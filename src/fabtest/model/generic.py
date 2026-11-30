@@ -106,6 +106,52 @@ class GenericFabric(fullfabric.FullFabric):
         c[t] = ops
         return ops
 
+    def pass_bits(self, t) -> list:
+        """[(tile config bit, "in" / "out", fabric-side net)] of the register bits of tile t's
+        pass BELs (bels/std.Pass4.reg_pins; the bits from the tile's ConfigMem wiring)."""
+        c = self.__dict__.setdefault("_passbits", {})
+        if t in c:
+            return c[t]
+        typ = self.types.get(t)
+        gt = self.gen.get(typ)
+        out = []
+        if gt is not None and self.kinds.get(typ, {}).get("kind") == "generic":
+            for (plug, b), sb in zip(self.bels(typ), self.spec.types[typ]["bels"]):
+                if plug.name != "pass4" or b.inst not in getattr(gt, "bel_bits", {}):
+                    continue
+                kind, pins = plug.reg_pins(sb)
+                lo, hi = gt.bel_bits[b.inst]
+                if hi - lo + 1 != len(pins):
+                    raise SystemExit(f"{typ}: {b.inst}: {hi - lo + 1} config bits for {len(pins)} pins")
+                out += [(lo + k, kind, self.canon(t, p)) for k, p in enumerate(pins)]
+        c[t] = out
+        return out
+
+    def pass_regs(self, sels: dict) -> tuple[set, set]:
+        """The registered pass bits of a config ("__bel" markers): ({(BlockRAM k, rd_data bit i)}
+        read through a registered InPass, {OutPass fabric-side input nets} registered towards a
+        BlockRAM pin). An InPass bit not on a bound BlockRAM's read data is an X source either
+        way; a "__bel" bit that is no pass register bit stops (the model has no meaning for it)."""
+        ins, outs = set(), set()
+        rd = None
+        for t in self.tiles:
+            m = sels.get(t, {}).get("__bel", 0)
+            if not m:
+                continue
+            if rd is None:
+                rd = {n: (k, i) for k, p in getattr(self, "bram_pins", {}).items() for i, n in enumerate(p["rd_data"])}
+            left = m
+            for b, kind, net in self.pass_bits(t):
+                if (m >> b) & 1:
+                    left &= ~(1 << b)
+                    if kind == "out":
+                        outs.add(net)
+                    elif net in rd:
+                        ins.add(rd[net])
+            if left:
+                raise SystemExit(f"{self.tn(t)}: \"__bel\" bits {bin(left)} are not pass register bits (not modelled)")
+        return ins, outs
+
     def _unmodelled(self) -> dict:
         """type -> [(BEL instance, plugin, fabric-side outputs without an op)] for the report
         (outputs to external tile ports, e.g. OutPass to a macro, are not counted)."""

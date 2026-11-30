@@ -3,7 +3,7 @@
 churn elsewhere): only the changed configs are simulated, the rest is the stored run's.
 
   python3 scripts/belsim.py --work W --base RUN --configs NEW.json --out RUNDIR
-                            [--jobs 4] [--also C,..]
+                            [--jobs 4] [--also C,..] [--stim-proof PROOF.json]
 
 RUN: a run dir (or a run name in results/<fabric>/) with a finished fault simulation of the
 same number of configs (drop mode or full). NEW.json: that run's configs with some of them
@@ -21,6 +21,13 @@ on its config and its index: XOR / XNOR, reset values, frame order). Steps:
      NEW.json and a "belsim" entry), configs.json (kept / left out), belsim.json.
 The inputs must match RUN's sample.json (netlist, kernel, FASTSIM_OSC, stimulus code key,
 random vectors), else it stops: the stored columns would not be those of this code.
+--stim-proof PROOF.json: the one override. A model / BEL change (e.g. a new opt-in marker)
+changes the stimulus code key while the default path stays as it was; PROOF.json
+(scripts/stimproof.py on RUN: every config's stimulus of the old code equal to this code's, and
+some configs fault-simulated again on a slice of the faults equal to RUN's cells) lets a key
+mismatch pass when it names RUN, RUN's key and this code's key and says equal. Only the
+stimulus key; every other mismatch still stops. The new run's sample.json keeps this code's
+key and records the proof ("belsim" "stim_proof").
 --also: unchanged configs simulated as well (all faults) and compared with RUN's cells
 where RUN has them (a check of this script; their columns stay RUN's).
 """
@@ -86,6 +93,8 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--also", default="")
+    ap.add_argument("--stim-proof", metavar="PROOF.json",
+                    help="accept a stimulus code key mismatch proven harmless (scripts/stimproof.py)")
     a = ap.parse_args()
     from fabtest import pipeline, synth
     from fabtest import spec as specmod
@@ -103,6 +112,19 @@ def main() -> int:
            "osc": os.environ.get("FASTSIM_OSC", "kill"), "stim": stimuli.code_key(),
            "vectors": spec.cfg["vectors"]["random"], "limit_factor": pipeline.LIMIT_FACTOR}
     bad = {k: (meta.get(k), v) for k, v in now.items() if k in meta and meta[k] != v}
+    proof = None
+    if a.stim_proof and set(bad) == {"stim"}:
+        proof = json.loads(Path(a.stim_proof).read_text())
+        ok = (proof.get("equal") is True and proof.get("base_stim") == meta["stim"]
+              and proof.get("new_stim") == now["stim"] and Path(proof.get("base", "")).resolve() == base.resolve())
+        if not ok:
+            raise SystemExit(f"belsim: {a.stim_proof} is no proof for {base.name} with this code "
+                             f"(equal {proof.get('equal')}, base {proof.get('base')}, keys {proof.get('base_stim')} "
+                             f"-> {proof.get('new_stim')}; need {meta['stim']} -> {now['stim']})")
+        print(f"belsim: stimulus code key {meta['stim'][:8]} -> {now['stim'][:8]} accepted by {a.stim_proof}: "
+              f"stimuli of {proof['stimuli']['configs']} configs equal to those of {proof.get('old_rev')}, "
+              f"fault simulation {proof['faultsim']['configs']} on {proof['faultsim']['faults']} faults", flush=True)
+        bad = {}
     if bad:
         raise SystemExit(f"belsim: {base.name} was simulated from other inputs: {bad}")
     bdata = json.loads((base / "configs.json").read_text())
@@ -213,6 +235,11 @@ def main() -> int:
     m["belsim"] = {"base": str(base), "changed": changed, "left_out": sorted(left),
                    "fill_faults": len(fill_j), "fill_configs": len(need), "fill_inconsistent": incons,
                    "also": chk}
+    if proof is not None:
+        m["stim"] = now["stim"]
+        m["belsim"]["stim_proof"] = {"file": str(Path(a.stim_proof).resolve()), "base_stim": meta["stim"],
+                                     "old_rev": proof.get("old_rev"), "stimuli": proof.get("stimuli"),
+                                     "faultsim": proof.get("faultsim")}
     (fd / "sample.json").write_text(json.dumps(m, indent=1))
     bk = json.loads((base / "faultsim" / "configs.json").read_text())
     (fd / "configs.json").write_text(json.dumps({"kept": out_cols, "left_out": sorted(

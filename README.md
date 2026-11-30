@@ -671,7 +671,10 @@ the pack kind `ensr` (its configs miss the reset pulse, the X comes back) and
 Experimental, no proven gain: the route options `m8` (MUX8LUT wide modes, not better in
 every F1 pair) and `comb`, `combcfg`, `srmix` (not graded), and the pack kind `ensr`
 (above). They are off by default and leave the default output unchanged; `__comb` and
-`__m8` configs export and replay correctly.
+`__m8` configs export and replay correctly. The route option `passreg=P` (with `passoff`,
+`passkind` 1 InPass, 2 OutPass, 3 both) registers the RAM_IO pass bits of every P-th config
+(`__bel` marker, modelled in `fabric.seq_expected`); `__bel` configs are not yet checked by
+export or replay.
 
 **Scope: the fabric without memories.** The BlockRAM wrappers and the RegFile BELs are
 left to memory BIST; the switch matrices and pass-throughs of the RAM_IO and RegFile tiles

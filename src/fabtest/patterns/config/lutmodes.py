@@ -47,6 +47,13 @@
               mode 0. The router graph keeps the mode-0 edges; the grade is exact.
               m8off=K: the m8 configs K earlier in each period (as enoff).
 
+  passreg=P   every P-th config: the RAM_IO pass registers on ("__bel" per tile: bit b = tile
+              config bit b, set in fill after routing; bels/std.Pass4.reg_pins). passkind=1
+              the InPass bits (BlockRAM read data one clock later), 2 the OutPass bits (every
+              BlockRAM pin one clock later), 3 both (default). passoff=K: those configs K
+              earlier in each period (as enoff). Routes unchanged; the router's two-valued grade
+              ignores the registers (as the BlockRAM timing), fabric.seq_expected models them.
+
 What the fault simulation applies is in the config's sels ("__comb"; the EN tree is plain
 mux selects and a "__lut" table); nothing here is read at simulation time.
 """
@@ -402,6 +409,29 @@ def m8_modes(g, sels: dict, bias: int) -> int:
         deps = trial
         sels[t]["__m8"] = mode
         n += 1
+    return n
+
+
+def pass_regs(g, sels: dict, bias: int) -> int:
+    """fill hook: the RAM_IO pass register bits of a passreg config into sels ("__bel", ORed
+    with a marker already there). Returns the tiles set."""
+    p = int(_opt("passreg"))
+    if p <= 0 or bias % p != (p - 1 - int(_opt("passoff"))) % p:   # passoff: as enoff
+        return 0
+    kind = int(_opt("passkind", 3))
+    arr = g.arr
+    if not hasattr(arr, "pass_bits"):
+        return 0
+    n = 0
+    for t in arr.tiles:
+        m = 0
+        for b, k, _net in arr.pass_bits(t):
+            if (kind & 1 and k == "in") or (kind & 2 and k == "out"):
+                m |= 1 << b
+        if m:
+            s = sels.setdefault(t, {})
+            s["__bel"] = s.get("__bel", 0) | m
+            n += 1
     return n
 
 

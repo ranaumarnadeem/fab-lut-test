@@ -9,6 +9,9 @@ to config c as route would to the config routed with bias c:
   m8=P [m8off=K]  MUX8LUT wide modes "__m8" (lutmodes.m8_modes: every P-th config, K earlier
                   in each period, modes 1..3 rotated by config and tile, a tile whose mode
                   would close a combinational loop keeps mode 0).
+  passreg=P [passoff=K] [passkind=1|2|3]  RAM_IO pass registers "__bel" (lutmodes.pass_regs:
+                  every P-th config, K earlier in each period; 1 InPass, 2 OutPass, 3 both
+                  register bits of every RAM_IO tile).
 The route side is the same function: route --opt m8=P writes the same marker in fill. Route
 there grades the config with the marker, so the configs routed after an m8 config differ;
 the overlay keeps them (the routes of every config stay as stored).
@@ -30,8 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-OVERLAY = {"m8": "__m8"}                 # option -> marker it writes
-AUX = {"m8off": "m8"}                    # option -> the overlay option it modifies
+OVERLAY = {"m8": "__m8", "passreg": "__bel"}   # option -> marker it writes
+AUX = {"m8off": "m8", "passoff": "passreg", "passkind": "passreg"}   # option -> the overlay option it modifies
 ROUTED = ("carrytop", "carrysv", "carry", "carryk", "carrylate", "carrydrv")
 
 
@@ -69,6 +72,8 @@ def apply(ff, data: dict, opts: dict) -> list[int]:
             n = 0
             if "m8" in opts:
                 n += lutmodes.m8_modes(g, sels, c)
+            if "passreg" in opts:
+                n += lutmodes.pass_regs(g, sels, c)
             if not n:
                 continue
             if ff.cycles(sels):

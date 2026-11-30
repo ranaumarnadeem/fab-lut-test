@@ -444,6 +444,18 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     # BEL outputs, the W_IO registered pad inputs (fullfabric._taint)
     unknown = set(getattr(arr, "rings", ())) | {"XU"} | set(getattr(arr, "x_seeds", ()))
 
+    # RAM_IO pass registers ("__bel" markers, route --opt passreg): a registered InPass bit reads
+    # the BlockRAM read data of the edge before (ireg), a registered OutPass bit gives the
+    # BlockRAM the fabric value of the edge before (oreg); both flops X at power-up
+    if hasattr(arr, "pass_regs"):
+        p_in, p_out = arr.pass_regs(sels)
+    elif any("__bel" in s for s in sels.values()):
+        raise SystemExit("fabtest: \"__bel\" markers need the spec model (model/generic.py)")
+    else:
+        p_in, p_out = (), ()
+    ireg = {key: (1, 1) for key in p_in}
+    oreg = {n: (1, 1) for n in p_out}
+
     def comb(inp: int):
         v = {}
         for j, n in enumerate(arr.border_in):
@@ -457,7 +469,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                 v[n] = v[a][::-1]
             elif op == "Q":   # BRAM read data (bram_clock: after each edge)
                 k, i = a[1]
-                v[n] = bst[k]["q"][i]
+                v[n] = ireg[(k, i)] if (k, i) in ireg else bst[k]["q"][i]
             elif op == "F":   # RegFile read: mem[address], X for an X address or entry
                 t, port, k = a[1]
                 adr = [v[p] for p in a[0][1:]]
@@ -618,7 +630,17 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     for inp in vecs:
         v = comb(inp)
         rf_write(v)
+        if ireg:   # the InPass flops take the read data before the edge
+            i_next = {(k, i): bst[k]["q"][i] for k, i in ireg}
+        if oreg:   # the BlockRAM sees the OutPass flops, which then take the fabric values
+            live = {n: v[n] for n in oreg}
+            v.update(oreg)
         bram_clock(v)
+        if oreg:
+            v.update(live)
+            oreg.update(live)
+        if ireg:
+            ireg.update(i_next)
         nq = {}
         for (t, x), old in q.items():
             tt, i0ci, _ff, rv = luts[t][x]
