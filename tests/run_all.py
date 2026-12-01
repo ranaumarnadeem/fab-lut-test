@@ -28,6 +28,7 @@ QUICK = {
     "vectors": [T / "model" / "test_vectors.py"],
     "fgrade": [T / "model" / "test_fgrade.py"],
     "rfproto": [T / "patterns" / "test_rfproto.py"],
+    "brproto": [T / "patterns" / "test_brproto.py"],
     "cli": [T / "cli" / "test_cli.py"],
     "safety": [T / "cli" / "test_safety.py"],
     "loops": [T / "patterns" / "test_loop_graph.py", "--moves", "10"],

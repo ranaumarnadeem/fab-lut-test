@@ -100,6 +100,11 @@ MEM_INIT_N = 8
 #             pulse 7 vectors W(0), W(2^i), a W_en = 0 cycle with other data, W(0), R(2^i) with
 #             W_en = 0, data by address parity (3 of the 4 bits flip). Pads have one protocol
 #             role per config (rf_proto_roles), written as "__ini" values through the pulse
+#   brproto=1 (with --mem-init, the SR pulse, 8 init vectors) the BlockRAM ordered address
+#             protocol in the configs with 32-bit writes (C0 C1 = 0) and C4 = 1: two of the
+#             address bits 1..7 (rotating) from role pads on both ports, bit 0 and the data from
+#             role pads, all 8 words written in the init vectors, then the 7 vectors of
+#             br_proto_roles after the pulse; the role pads are shared with rfproto's role map
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -1375,7 +1380,7 @@ def rf_proto_ini(arr, cfg, sels: dict) -> None:
         if "__rst" in sels.get(t, {}):
             at = sels[t].get("__rst_at", 0)
     start = (min(at) if isinstance(at, list) else at) + 1
-    roles = rf_proto_roles()
+    roles = {**rf_proto_roles(), **br_proto_roles()}
     if start + len(roles["we"]) > arr.NS:
         return
     base = stimuli.base_vectors(arr, sels)
@@ -1385,6 +1390,38 @@ def rf_proto_ini(arr, cfg, sels: dict) -> None:
         init = cfg.mem_init.get(q, ())
         bits = [init[v] if v < len(init) else 1 if rl == "we" else (base[v] >> j) & 1 for v in range(start)]
         sels[t].setdefault("__ini", {})[pp] = bits + roles[rl]
+
+
+def br_proto_roles() -> dict:
+    """brproto=1: the pad values of the BlockRAM ordered address protocol, 7 vectors as the
+    RegFile's (rf_proto_roles), on three address bits: "bb" bit 0 (write bb, read NOT bb
+    through the 0x5555 helper LUT), "ba0" / "ba1" two of the bits 1..7 on both ports, "bf" /
+    "bn" the even / odd data bits. With C4 = 1 every vector writes word (bb, ba0, ba1) and
+    reads (NOT bb, ba0, ba1), never the word written: W(0), W(2), W(4) (data 0 / 1 / 1 on
+    the even bits), R(0), W(0), R(2), R(4); a read vector writes a word with bit 0 = 1, which
+    the protocol never reads."""
+    rf = rf_proto_roles()
+    return {"bb": [1 - v for v in rf["we"]], "ba0": rf["a0"], "ba1": rf["a1"], "bf": rf["f"], "bn": rf["n"]}
+
+
+BR_INIT = {"bb": 1, "ba0": 2, "ba1": 4, "bf": 2, "bn": 4}   # brproto=1: init role masks (lin_role): all 8 words
+BR_ALIAS = {"ba0": "a0", "ba1": "a1", "bf": "f", "bn": "n"}   # RegFile roles with the same protocol values
+
+
+def br_fits(cfg, cand: list, want: str) -> list:
+    """brproto=1: the pads of cand that may take protocol role want: a pad with that role or
+    its RegFile alias (same values after the pulse), or with no role, and with no init values
+    yet or the role's own (BR_INIT)."""
+    ini = lin_role(BR_INIT[want], MEM_INIT_N)
+    ok = (want, BR_ALIAS.get(want, want))
+    return [q for q in cand if cfg.rf_proto.get(q, want) in ok and cfg.mem_init.get(q, ini) == ini]
+
+
+def br_take(cfg, q, want: str) -> None:
+    """brproto=1: pad q takes role want (a RegFile alias role stays) and its init values (MEM_INIT_N
+    vectors; a RegFile write address pad keeps them, rf_init_roles)."""
+    cfg.rf_proto.setdefault(q, want)
+    cfg.mem_init[q] = lin_role(BR_INIT[want], MEM_INIT_N)
 
 
 def link_pins(cfg: Cfg, t, x) -> list:
@@ -1513,6 +1550,9 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         ks = [k for k, s_ in enumerate(MM(i).inputs) if s_.kind == "const" and s_.port.startswith("GND")]
         return bool(ks) and cfg.assign(i, ks[0])
 
+    brp = opt("brproto") and MEM_INIT and cfg.sr_pad is not None
+    bstat = [0, 0]   # brproto=1: BlockRAMs on the protocol, address bits on a role pad (2 each)
+    rfw_all = {q for w in rf_wsrc for q in w if q is not None}   # brproto=1: RegFile address pads left out
     for k, bp in br.items():
         if not arr.lut_tiles:
             break
@@ -1532,8 +1572,54 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             continue
         links += 6
         we_pad = not cval[4]
+        # brproto=1: the protocol on this BlockRAM (32-bit writes, C4 = 1, 8 init vectors)
+        bpo = brp and wrc == 0 and not cval[0] and not cval[1] and cval[4] and opt("meminit") != 2
+        helpers_t = _rot(lut_rank(arr, near, -1, 3), bias + k)
+
+        def bit0(cands):   # write address bit 0 from a pad, read bit 0 its NOT (a 0x5555 helper LUT)
+            for src in cands:
+                for t, x in _free_luts(cfg, helpers_t, bias + k):
+                    before = set(cfg.sel)
+                    n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
+                    if route_to(cfg, src, {bp["wr_addr"][0]}, True) and \
+                            route_to(cfg, src, {arr.canon(t, f"L{x}_I0")}, True) and \
+                            route_const(cfg, 0, [arr.canon(t, f"L{x}_I{j_}") for j_ in (1, 2, 3)], t, bias + k) and \
+                            route_to(cfg, arr.canon(t, f"L{x}_O"), {bp["rd_addr"][0]}, True):
+                        cfg.lut_const.setdefault(t, {})[x] = {"tt": 0x5555}
+                        return src
+                    _undo(cfg, before)
+                    _drop_consts(cfg, n_before)
+            return None
+        drv, bcand, pa = (), [], None
+        if bpo:   # bit 0 first: without its own pad (init j & 1) no protocol here
+            bcand = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | (rfw_all - set(cfg.rf_proto))), bias + k)
+            cap_a, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
+            pa = bit0(br_fits(cfg, bcand, "bb"))
+            cfg.g.max_pop = cap_a
+            bpo = pa is not None
+        if bpo:
+            br_take(cfg, pa, "bb")
+            bstat[0] += 1
+            d0 = (bias + k) % 7
+            drv = (1 + d0, 1 + (d0 + 1 + (bias // 7) % 6) % 7)
         adr = bias % 128
         for i in range(1, 8):   # address bits 1..7: the same constant on both ports
+            if i in drv:   # brproto=1: one role pad on both ports
+                rl = f"ba{drv.index(i)}"
+                cap_a, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
+                got = None
+                for src in br_fits(cfg, bcand, rl)[:6]:
+                    before = set(cfg.sel)
+                    if all(route_to(cfg, src, {bp[port][i]}, True) for port in ("wr_addr", "rd_addr")):
+                        got = src
+                        break
+                    _undo(cfg, before)
+                cfg.g.max_pop = cap_a
+                if got is not None:
+                    br_take(cfg, got, rl)
+                    bstat[1] += 1
+                    links += 2
+                    continue
             ok = (adr >> (i - 1)) & 1 and route_const(cfg, 1, [bp[port][i] for port in ("wr_addr", "rd_addr")],
                                                       near, bias + k)
             if ok or (gnd(bp["wr_addr"][i]) and gnd(bp["rd_addr"][i])):
@@ -1542,24 +1628,9 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 fails += 1
         we_rf = {q for q, v in cfg.rf_proto.items() if v == "we"}   # rfproto=1: 1 through the init
         pads = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | set(cfg.mem_init) | we_rf), bias + k)
-        helpers_t = _rot(lut_rank(arr, near, -1, 3), bias + k)
         cap, cfg.g.max_pop = cap_c, BRAM_MAX_POP
-        pa = None
-        for src in pads:
-            for t, x in _free_luts(cfg, helpers_t, bias + k):
-                before = set(cfg.sel)
-                n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
-                if route_to(cfg, src, {bp["wr_addr"][0]}, True) and \
-                        route_to(cfg, src, {arr.canon(t, f"L{x}_I0")}, True) and \
-                        route_const(cfg, 0, [arr.canon(t, f"L{x}_I{j_}") for j_ in (1, 2, 3)], t, bias + k) and \
-                        route_to(cfg, arr.canon(t, f"L{x}_O"), {bp["rd_addr"][0]}, True):
-                    cfg.lut_const.setdefault(t, {})[x] = {"tt": 0x5555}
-                    pa = src
-                    break
-                _undo(cfg, before)
-                _drop_consts(cfg, n_before)
-            if pa is not None:
-                break
+        if not bpo:
+            pa = bit0(pads)
         if pa is None:
             fails += 1
             cfg.g.max_pop = cap
@@ -1577,13 +1648,15 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         used = {pa}
         for par in (0, 1):
             bits = [i for i in range(par, 32, 2) if not (we_pad and i == 20)]
-            for src in [x for x in pads if x not in used]:
+            for src in [x for x in (br_fits(cfg, bcand, ("bf", "bn")[par]) if bpo else pads) if x not in used]:
                 before = set(cfg.sel)
                 got = [route_to(cfg, src, {bp["wr_data"][i]}, True) for i in bits]
                 if sum(got) >= len(bits) - 4:
                     links += sum(got)
                     fails += len(got) - sum(got)
                     used.add(src)
+                    if bpo:
+                        br_take(cfg, src, ("bf", "bn")[par])
                     init[src] = [(j_ >> (1 + par)) & 1 for j_ in range(n_init)]
                     ipads[1 + par] = src
                     dmiss += len(got) - sum(got)
@@ -1606,7 +1679,7 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 dmiss += 1
         if MEM_INIT and (cfg.sr_pad is not None or (OPTS and lutmodes.free_pad(bias))):
             cfg.mem_init.update(init)   # combpad: the init values without a reset pad
-            if n_init == MEM_INIT_N:
+            if n_init == MEM_INIT_N and not bpo:   # brproto=1: the role pads keep their init values
                 bram_init.append(ipads)
             if mi2:   # the pulse after the last init write; with C5 one vector later
                 cfg.mem_rst_at = max(getattr(cfg, "mem_rst_at", 0), n_init - 1 + cval[5])
@@ -1652,6 +1725,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         rep["rf_init_miss"] = rf_miss
     if rfp and rf:
         rep["rf_proto"] = [pstat[0], pstat[1], len(rf)]   # address bits on pads (of 2 per RegFile), W_en pads
+    if brp and br:
+        rep["br_proto"] = [bstat[0], bstat[1], len(br)]   # BlockRAMs on the protocol, address bits on pads
     if cfg.sr_pad is not None:   # after the chains: the reset tree takes what they leave
         rep["sr_tiles"], rep["sr_fails"] = sr_tree(cfg)
     if OPTS:   # --opt comb / combcfg / en: LUT modes, the EN tree (lutmodes)
