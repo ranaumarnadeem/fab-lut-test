@@ -444,6 +444,50 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     # BEL outputs, the W_IO registered pad inputs (fullfabric._taint)
     unknown = set(getattr(arr, "rings", ())) | {"XU"} | set(getattr(arr, "x_seeds", ()))
 
+    # RAM_IO pass registers ("__bel" markers, route --opt passreg): a registered InPass bit reads
+    # the BlockRAM read data of the edge before (ireg), a registered OutPass bit gives the
+    # BlockRAM the fabric value of the edge before (oreg); both flops X at power-up
+    if hasattr(arr, "pass_regs"):
+        p_in, p_out = arr.pass_regs(sels)
+    elif any("__bel" in s for s in sels.values()):
+        raise SystemExit("fabtest: \"__bel\" markers need the spec model (model/generic.py)")
+    else:
+        p_in, p_out = (), ()
+    ireg = {key: (1, 1) for key in p_in}
+    oreg = {n: (1, 1) for n in p_out}
+
+    # MULADD modes ("__bel" markers on DSP tiles, route --opt dspmode): ConfigBits 0..2 operand
+    # registers (A, B, C of the edge before), 3 ACC (sum_in = accumulator), 4 signExtension,
+    # 5 ACCout (Q = accumulator); accumulator <= clr ? 0 : sum (X clr: X); registers X at power-up;
+    # any X operand: the whole sum X (at least as pessimistic as the gates)
+    dmode = arr.dsp_modes(sels) if hasattr(arr, "dsp_modes") else {}
+    XB = (1, 1)
+    dst = {key: {"A": [XB] * 8, "B": [XB] * 8, "C": [XB] * 20, "acc": [XB] * 20} for key in dmode}
+
+    def dsp_sum(key, v):
+        mode, p = dmode[key]
+        st = dst[key]
+        opa = st["A"] if mode & 1 else [v[n] for n in p["A"]]
+        opb = st["B"] if mode & 2 else [v[n] for n in p["B"]]
+        sin = st["acc"] if mode & 8 else st["C"] if mode & 4 else [v[n] for n in p["C"]]
+        if any(h and l for h, l in opa + opb + sin):
+            return [XB] * 20
+        a, b, c = (sum(h << i for i, (h, _) in enumerate(x)) for x in (opa, opb, sin))
+        if mode & 16:
+            a, b = a - ((a & 128) << 1), b - ((b & 128) << 1)
+        s = (a * b + c) & 0xFFFFF
+        return [((s >> k) & 1, 1 - ((s >> k) & 1)) for k in range(20)]
+
+    def dsp_clock(v):
+        new = {}
+        for key, (mode, p) in dmode.items():
+            s = dsp_sum(key, v)
+            ch, cl = v.get(p["clr"], XB)
+            acc = [(0, 1)] * 20 if not cl else s if not ch else [XB] * 20   # X clr: X
+            new[key] = {"acc": acc, **{x: [v[n] for n in p[x]] for x in "ABC"}}
+        for key, st in new.items():
+            dst[key].update(st)
+
     def comb(inp: int):
         v = {}
         for j, n in enumerate(arr.border_in):
@@ -457,7 +501,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                 v[n] = v[a][::-1]
             elif op == "Q":   # BRAM read data (bram_clock: after each edge)
                 k, i = a[1]
-                v[n] = bst[k]["q"][i]
+                v[n] = ireg[(k, i)] if (k, i) in ireg else bst[k]["q"][i]
             elif op == "F":   # RegFile read: mem[address], X for an X address or entry
                 t, port, k = a[1]
                 adr = [v[p] for p in a[0][1:]]
@@ -465,7 +509,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                     mem[t][sum(h << i for i, (h, _) in enumerate(adr))][k]
             elif op == "M":   # any X input: every output X (at least as pessimistic as the gates)
                 key = tuple(a[0])
-                if key not in mc:
+                if key in dmode and key not in mc:
+                    mc[key] = dst[key]["acc"] if dmode[key][0] & 32 else dsp_sum(key, v)
+                elif key not in mc:
                     iv = [v[p] for p in key]
                     mc[key] = [(1, 1)] * 20 if any(h and l for h, l in iv) else \
                         [(q, 1 - q) for q in _muladd([h for h, _ in iv], 1)]
@@ -618,7 +664,19 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     for inp in vecs:
         v = comb(inp)
         rf_write(v)
+        if dmode:
+            dsp_clock(v)
+        if ireg:   # the InPass flops take the read data before the edge
+            i_next = {(k, i): bst[k]["q"][i] for k, i in ireg}
+        if oreg:   # the BlockRAM sees the OutPass flops, which then take the fabric values
+            live = {n: v[n] for n in oreg}
+            v.update(oreg)
         bram_clock(v)
+        if oreg:
+            v.update(live)
+            oreg.update(live)
+        if ireg:
+            ireg.update(i_next)
         nq = {}
         for (t, x), old in q.items():
             tt, i0ci, _ff, rv = luts[t][x]

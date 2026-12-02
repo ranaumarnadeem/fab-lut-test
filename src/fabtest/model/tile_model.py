@@ -51,11 +51,13 @@ class TileType:
             t = tp.parse_tile(tile_dir, name)
             self.configmem, muxes, sm_base, port_net = t.configmem, t.muxes, t.sm_base, t.port_net
             tin, tout = t.tile_inputs, t.tile_outputs
+            self.bel_bits = dict(t.bels)   # BEL instance -> (lo, hi) tile config bits
         else:
             smv = (tile_dir / f"{name}_switch_matrix.v").read_text()
             muxes = {o: tp.Mux(o, [i], [], "direct")
                      for o, i in re.findall(r"^\s*assign\s+(\w+)\s*=\s*(\w+)\s*;", smv, re.M)}
             self.configmem, sm_base = {}, 0
+            self.bel_bits = {}
             inst = re.search(rf"{name}_switch_matrix Inst_{name}_switch_matrix\s*\((.*?)\);", tv, re.S)
             port_net = dict(re.findall(r"\.(\w+)\(([\w\[\]]+)\)", inst.group(1)))
             hdr = tv.split(");", 1)[0]
@@ -114,12 +116,21 @@ class TileType:
         self.n_frames = 1 + max((f for f, _ in self.configmem.values()), default=-1)
 
     def config_word(self, sel: dict[str, int]) -> dict[int, int]:
-        """Mux selects; every other config bit (BEL config) 0."""
+        """Mux selects; every other config bit (BEL config) 0, except the BEL config bits of
+        a "__bel" marker (bit b of the int: tile config bit b to 1; route --opt passreg)."""
         v = {b: 0 for b in self.configmem}
         for o, k in sel.items():
             m = self.muxes.get(o)
             if m is not None and m.model != "direct":
                 v.update(m.code_for(k))
+        bel = sel.get("__bel", 0)
+        if bel:
+            own = {b for lo, hi in self.bel_bits.values() for b in range(lo, hi + 1)}
+            for b in range(bel.bit_length()):
+                if (bel >> b) & 1:
+                    if b not in own or b not in v:
+                        raise SystemExit(f"{self.name}: \"__bel\" bit {b} is not a BEL config bit")
+                    v[b] = 1
         return v
 
     def frame_words(self, cfg: dict[int, int]) -> list[int]:
