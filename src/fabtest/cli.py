@@ -15,6 +15,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport).
   python3 -m fabtest untestable <work dir> [--run NAME] [--jobs 4]
   python3 -m fabtest clockcheck <work dir> [--run NAME] [--states 4] [--configs 8]
   python3 -m fabtest compact <work dir> [--run NAME] [--target 99 | --configs N] [--to NAME] [--by items]
+      [--opt fgrade=1]
   python3 -m fabtest pack <work dir> [--run NAME] [--configs 8] [--types LUT4AB,DSP_top] [--to NAME] [--solver cpsat|greedy]
       [--kinds mux,carry,ensr] [--opt KEY[=VAL] ...]
   python3 -m fabtest gaps <work dir> [--run NAME] [--jobs 2] [--limit N]
@@ -210,7 +211,13 @@ def cmd_compact(a) -> None:
         from fabtest.patterns.config import tail
         tail.reverse_compact(s, w, _run(a, w), a.to, _jobs(a, s))
         return
-    pipeline.compact(s, w, _run(a, w), a.target, a.configs, a.to, a.by, _jobs(a, s))
+    opts = _opts(a.opt)
+    if set(opts) - {"fgrade"}:
+        raise SystemExit(f"fabtest compact: --opt {', '.join(sorted(set(opts) - {'fgrade'}))}: only fgrade")
+    fg = bool(opts.get("fgrade"))
+    if fg and a.by != "items":
+        raise SystemExit("fabtest compact: --opt fgrade needs --by items")
+    pipeline.compact(s, w, _run(a, w), a.target, a.configs, a.to, a.by, _jobs(a, s), fgrade=fg)
 
 
 def cmd_xreport(a) -> None:
@@ -366,6 +373,8 @@ def main(argv=None) -> None:
     p.add_argument("--by", choices=("faults", "items", "reverse"), default="faults",
                    help="cover the run's fault simulation, or the router items of every config; reverse: "
                         "simulate the configs last to first with dropping, keep those with a first detection")
+    p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
+                   help="fgrade=1 (with --by items): the items of the route --opt fgrade grade")
     p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
     p = sub.add_parser("pack", help="more configs for the undetected faults: fault-targeted bin packing")
     p.add_argument("work")

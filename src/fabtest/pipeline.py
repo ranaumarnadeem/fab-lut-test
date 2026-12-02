@@ -678,26 +678,32 @@ _GR = None
 
 def _grade_one(c):
     from fabtest.model import fabric
-    ff, data = _GR
+    ff, data, fg = _GR
     sels = {t: dict(data["configs"][c][ff.tn(t)]) for t in ff.tiles}
-    return c, [(key, sorted(v, key=str)) for key, v in fabric.grade(ff, sels).items()]
+    if fg:   # --opt fgrade=1: the grade with the memory reads (patterns/config/fgrade.py)
+        from fabtest.patterns.config import fgrade
+        shown = fgrade.grade(ff, sels)
+    else:
+        shown = fabric.grade(ff, sels)
+    return c, [(key, sorted(v, key=str)) for key, v in shown.items()]
 
 
-def item_sets(spec, run: Path, jobs: int = 4) -> list:
-    """Per config of the run, the router items it shows (fabric.grade, the whole fabric):
-    sorted int32 id arrays, cached in run/items.npz (keyed by the configs)."""
+def item_sets(spec, run: Path, jobs: int = 4, fgrade: bool = False) -> list:
+    """Per config of the run, the router items it shows (fabric.grade, the whole fabric; with
+    fgrade the grade of --opt fgrade=1): sorted int32 id arrays, cached in run/items.npz (keyed
+    by the configs, and by the grade when fgrade)."""
     global _GR
     import multiprocessing as mp
     import numpy as np
     cfg = run / "configs.json"
-    key = hashlib.sha1(cfg.read_bytes()).hexdigest()
+    key = hashlib.sha1(cfg.read_bytes()).hexdigest() + ("+fgrade" if fgrade else "")
     cache = run / "items.npz"
     if cache.exists():
         z = np.load(cache, allow_pickle=False)
         if str(z["key"]) == key:
             return [z[f"c{i}"] for i in range(int(z["n"]))]
     data = json.loads(cfg.read_text())
-    _GR = (model(spec), data)
+    _GR = (model(spec), data, fgrade)
     ids: dict = {}
     out = [None] * len(data["configs"])
     t0 = time.time()
@@ -736,12 +742,13 @@ def cover_items(sets: list, names: list[str]) -> list[tuple[str, int, int]]:
 
 
 def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_configs: int | None = None,
-            name: str | None = None, by: str = "faults", jobs: int = 4) -> str:
+            name: str | None = None, by: str = "faults", jobs: int = 4, fgrade: bool = False) -> str:
     """A run with fewer configs (greedy set cover): the fewest configs that detect target_pct %
     of what all of them detect (default 100), or the max_configs best. by="faults": over the
     run's fault simulation (a sample overfits: the configs are chosen on the faults they are
     measured on); by="items": over the router items every config shows in the whole fabric
-    (fabric.grade, cached in run/items.npz), the fault simulation only measures. The new run <run>_c<k> holds them in cover order, renumbered
+    (fabric.grade, or with fgrade the grade of --opt fgrade=1, cached in run/items.npz), the
+    fault simulation only measures. The new run <run>_c<k> holds them in cover order, renumbered
     FF00.., with the fault simulation columns carried over (report and export work on it
     without simulating again); compact.json the whole cover curve. The new run is never the
     run itself or another run (only an earlier compaction of this run is replaced)."""
@@ -758,7 +765,7 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
     n_cfg = len(json.loads((run / "configs.json").read_text())["configs"])
     if by == "items":   # the router items of the whole fabric: no fault sample to overfit
         kept = [c for c in rows[0] if c not in ("id", "path", "polarity")] if rows else [f"FF{i:02d}" for i in range(n_cfg)]
-        sets = item_sets(spec, run, jobs)
+        sets = item_sets(spec, run, jobs, fgrade)
         idx = {f"FF{i:02d}": i for i in range(n_cfg)}
         cfgs = kept
         curve = cover_items([sets[idx[c]] for c in kept], kept)
