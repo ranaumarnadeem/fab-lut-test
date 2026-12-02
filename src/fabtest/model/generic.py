@@ -141,6 +141,8 @@ class GenericFabric(fullfabric.FullFabric):
             if rd is None:
                 rd = {n: (k, i) for k, p in getattr(self, "bram_pins", {}).items() for i, n in enumerate(p["rd_data"])}
             left = m
+            for lo, hi, _p in self.muladd_bits(t):   # MULADD mode bits: dsp_modes
+                left &= ~(((1 << (hi - lo + 1)) - 1) << lo)
             for b, kind, net in self.pass_bits(t):
                 if (m >> b) & 1:
                     left &= ~(1 << b)
@@ -151,6 +153,43 @@ class GenericFabric(fullfabric.FullFabric):
             if left:
                 raise SystemExit(f"{self.tn(t)}: \"__bel\" bits {bin(left)} are not pass register bits (not modelled)")
         return ins, outs
+
+    def muladd_bits(self, t) -> list:
+        """[(lo, hi, pins)] of tile t's MULADD BELs: their tile config bits (ConfigBits[k] = bit
+        lo + k: 0 A_reg, 1 B_reg, 2 C_reg, 3 ACC, 4 signExtension, 5 ACCout) and the fabric nets
+        of their pins (bels/std.Muladd.mode_pins: A, B, C, clr)."""
+        c = self.__dict__.setdefault("_muladdbits", {})
+        if t in c:
+            return c[t]
+        typ = self.types.get(t)
+        gt = self.gen.get(typ)
+        out = []
+        if gt is not None and self.kinds.get(typ, {}).get("kind") == "generic":
+            for plug, b in self.bels(typ):
+                if plug.name != "muladd" or b.inst not in getattr(gt, "bel_bits", {}):
+                    continue
+                pins = plug.mode_pins(self, t, b)
+                lo, hi = gt.bel_bits[b.inst]
+                if pins is None or hi - lo + 1 != 6:
+                    continue
+                out.append((lo, hi, pins))
+        c[t] = out
+        return out
+
+    def dsp_modes(self, sels: dict) -> dict:
+        """The MULADD modes of a config ("__bel" markers on DSP tiles, route --opt dspmode):
+        {tuple of the op M input nets (A, B, C): (mode bits ConfigBits[5:0], pins)} for the
+        MULADDs with a non-zero mode (fabric.seq_expected models them; mode 0 stays op M)."""
+        out = {}
+        for t in self.tiles:
+            m = sels.get(t, {}).get("__bel", 0)
+            if not m:
+                continue
+            for lo, hi, pins in self.muladd_bits(t):
+                mode = (m >> lo) & ((1 << (hi - lo + 1)) - 1)
+                if mode:
+                    out[tuple(pins["A"] + pins["B"] + pins["C"])] = (mode, pins)
+        return out
 
     def _unmodelled(self) -> dict:
         """type -> [(BEL instance, plugin, fabric-side outputs without an op)] for the report

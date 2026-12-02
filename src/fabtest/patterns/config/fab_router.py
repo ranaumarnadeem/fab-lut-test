@@ -734,6 +734,7 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
     if OPTS:   # --opt m8: MUX8LUT modes after routing, loop-free (lutmodes)
         lutmodes.m8_modes(g, sels, bias)
         lutmodes.pass_regs(g, sels, bias)   # --opt passreg: RAM_IO pass registers ("__bel")
+        lutmodes.dsp_modes(g, sels, bias)   # --opt dspmode: DSP MULADD modes ("__bel")
     if getattr(cfg, "sr_tiles", None):   # SR pulse (SR_PULSE): the tiles, the reset pad
         from fabtest.model import wio_model as wm
         for t in cfg.sr_tiles:

@@ -675,6 +675,9 @@ every F1 pair) and `comb`, `combcfg`, `srmix` (not graded), and the pack kind `e
 `passkind` 1 InPass, 2 OutPass, 3 both) registers the RAM_IO pass bits of every P-th config
 (`__bel` marker, modelled in `fabric.seq_expected`); `__bel` configs are not yet checked by
 export or replay.
+The route option `dspmode=P` (with `dspoff`, `dspbits` = MULADD ConfigBits[5:0], default 48)
+sets the DSP MULADD modes of every P-th config in the same `__bel` marker (registers,
+accumulator from clr, sign extension, ACCout; no ACC / ACCout where clr depends on a MULADD Q).
 
 **Scope: the fabric without memories.** The BlockRAM wrappers and the RegFile BELs are
 left to memory BIST; the switch matrices and pass-throughs of the RAM_IO and RegFile tiles

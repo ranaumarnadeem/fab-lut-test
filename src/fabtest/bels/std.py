@@ -4,7 +4,8 @@ lut4c, mux8lut, io_pad, config_access: modelled by the lut / io tile kinds (conf
 sm_model.py, model/wio_model.py); listed here so they are matched and labelled.
 pass4: RAM_IO In/OutPass4 (outputs X unless a macro drives them, e.g. BlockRAM_1KB);
 combinational, or registered per bit by a "__bel" marker (reg_pins, route --opt passreg).
-muladd: DSP_bot MULADD at config 0 (op M: Q = A * B + C, 8 x 8 + 20 bits).
+muladd: DSP_bot MULADD at config 0 (op M: Q = A * B + C, 8 x 8 + 20 bits); other modes
+(registers, accumulator, sign extension) by a "__bel" marker (mode_pins, route --opt dspmode).
 regfile32x4: RegFile_32x4 read ports (op F; fabric.seq_expected keeps the memory).
 blockram_1kb (macro): BlockRAM_1KB of eFPGA_top.v, read data on the RAM_IO InPass
 outputs (op Q; fabric.seq_expected keeps the memory).
@@ -75,6 +76,15 @@ class Muladd(Plugin):
             return {}
         ins = [fab.canon(t, n) for p in "ABC" for n in _bus(bel.pins_in, p)]
         return {n: ("M", (ins, k)) for k, n in enumerate(_bus(bel.pins_out, "Q"))}
+
+    def mode_pins(self, fab, t, bel: Bel) -> dict | None:
+        """Fabric nets of A, B, C (lists, as ops) and clr, for the modes of a "__bel" marker
+        (ConfigBits 0..2 operand registers, 3 ACC, 4 signExtension, 5 ACCout; fabric.seq_expected)."""
+        if not self.feasible(bel) or "clr" not in bel.pins_in:
+            return None
+        out = {p: [fab.canon(t, n) for n in _bus(bel.pins_in, p)] for p in "ABC"}
+        out["clr"] = fab.canon(t, bel.pins_in["clr"])
+        return out
 
 
 class Regfile32x4(Plugin):

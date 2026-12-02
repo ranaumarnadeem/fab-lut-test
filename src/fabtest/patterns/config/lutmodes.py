@@ -54,6 +54,14 @@
               earlier in each period (as enoff). Routes unchanged; the router's two-valued grade
               ignores the registers (as the BlockRAM timing), fabric.seq_expected models them.
 
+  dspmode=P   every P-th config: the DSP MULADD modes ("__bel" on each DSP tile with a MULADD,
+              its ConfigBits[5:0] = dspbits, default 48: signExtension + ACCout; 1, 2, 4 the
+              A / B / C registers, 8 ACC, 16 signExtension, 32 ACCout; with ACC the accumulator
+              is defined only after a clr = 1 edge). dspoff=K: those configs K earlier in each period.
+              A MULADD whose clr depends on some MULADD Q (through the config, LUT flops
+              included) drops ACC / ACCout (the X would loop); dspclrloop=1 keeps them.
+              Routes unchanged; the grade keeps mode 0, fabric.seq_expected models the modes.
+
 What the fault simulation applies is in the config's sels ("__comb"; the EN tree is plain
 mux selects and a "__lut" table); nothing here is read at simulation time.
 """
@@ -387,6 +395,7 @@ def en_tree(cfg) -> tuple[int, int]:
     return got, miss
 
 
+
 # ---------------------------------------------------------------- MUX8LUT wide modes
 
 def m8_modes(g, sels: dict, bias: int) -> int:
@@ -433,6 +442,60 @@ def pass_regs(g, sels: dict, bias: int) -> int:
             s["__bel"] = s.get("__bel", 0) | m
             n += 1
     return n
+
+
+def dsp_modes(g, sels: dict, bias: int) -> int:
+    """fill hook: the MULADD mode bits of a dspmode config into sels ("__bel", ORed with a
+    marker already there). Returns the tiles set."""
+    p = int(_opt("dspmode"))
+    if p <= 0 or bias % p != (p - 1 - int(_opt("dspoff"))) % p:   # dspoff: as enoff
+        return 0
+    bits = int(_opt("dspbits", 48))
+    if not 0 < bits < 64:
+        raise SystemExit(f"dspbits={bits}: MULADD ConfigBits[5:0], 1..63")
+    arr = g.arr
+    if not hasattr(arr, "muladd_bits"):
+        return 0
+    qdep = None
+    if bits & 40 and not int(_opt("dspclrloop")):   # ACC / ACCout: the accumulator needs a defined clr
+        qdep = _clr_from_q(arr, sels)
+    n = 0
+    for t in arr.tiles:
+        m = 0
+        for lo, _hi, pins in arr.muladd_bits(t):
+            b = bits & ~40 if qdep is not None and pins["clr"] in qdep else bits
+            m |= b << lo
+        if m:
+            s = sels.setdefault(t, {})
+            s["__bel"] = s.get("__bel", 0) | m
+            n += 1
+    return n
+
+
+def _clr_from_q(arr, sels: dict) -> set:
+    """The MULADD clr nets of the config that depend on some MULADD Q (through the config's ops
+    and the LUT flops): an accumulator mode there would feed its X back into clr and stay X."""
+    from fabtest.model import fabric
+    ops = arr.ops(sels)
+    deps = {n: fabric._deps(op, a) for n, op, a in ops}
+    for t in arr.lut_tiles:   # a LUT flop output depends on the LUT's inputs, EN and SR
+        for x in sc.LUTS:
+            o = arr.canon(t, f"L{x}_O")
+            deps[o] = list(deps.get(o, ())) + [arr.canon(t, f"L{x}_{p}") for p in ("I0", "I1", "I2", "I3", "Ci", "EN", "SR")]
+    qs = {n for n, op, _a in ops if op == "M"}
+    out = set()
+    for t in arr.tiles:
+        for _lo, _hi, pins in arr.muladd_bits(t):
+            seen, st = set(), [pins["clr"]]
+            while st:
+                x = st.pop()
+                if x in seen:
+                    continue
+                seen.add(x)
+                st += deps.get(x, ())
+            if seen & qs:
+                out.add(pins["clr"])
+    return out
 
 
 def _reaches(deps: dict, out: str) -> bool:
