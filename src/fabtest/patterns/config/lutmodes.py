@@ -61,6 +61,10 @@
               A MULADD whose clr depends on some MULADD Q (through the config, LUT flops
               included) drops ACC / ACCout (the X would loop); dspclrloop=1 keeps them.
               Routes unchanged; the grade keeps mode 0, fabric.seq_expected models the modes.
+  dspxfix=1   with dspmode, after the config is complete: a MULADD with ACC / ACCout whose output
+              is still X at the end drops ACC / ACCout, and a second SR pulse ("__rst_at" list)
+              follows the last vector with an X MULADD output (dsp_xfix). The DSP registers
+              take no reset, so a pulse before they settle leaves the LUT flops X for good.
 
 What the fault simulation applies is in the config's sels ("__comb"; the EN tree is plain
 mux selects and a "__lut" table); nothing here is read at simulation time.
@@ -496,6 +500,73 @@ def _clr_from_q(arr, sels: dict) -> set:
             if seen & qs:
                 out.add(pins["clr"])
     return out
+
+
+def dsp_xfix(arr, sels: dict, bias: int, margin: int = 1) -> int | None:
+    """dspxfix=1 (after the config is complete, dspmode configs with a reset pad): the MULADD
+    registers take no reset and stay X for some vectors after power-up (one more per registered
+    MULADD down a chain). When the SR pulse comes before they settle, the LUT flops load that X
+    just after their reset and the LUT feedback loops keep it to the end of the config. Here the
+    config's own sequence (clocked model, fabric.seq_expected) gives the last vector L with an X
+    MULADD output; a second pulse at L + margin ("__rst_at" list, as rst2) clears the flops
+    again once the MULADDs are defined. Before that, a MULADD with ACC / ACCout whose output is
+    still X in the last `tail` vectors (its clr never takes a defined 1) drops ACC / ACCout.
+    Returns the vector of the added pulse, None if none."""
+    if not hasattr(arr, "dsp_modes"):
+        return None
+    if not any(mode & 47 for mode, _p in arr.dsp_modes(sels).values()):   # registers / ACC / ACCout: state
+        return None
+    rt = next((t for t in getattr(arr, "io_tiles", ()) if "__rst" in sels.get(t, {})), None)
+    if rt is None:
+        return None
+    from fabtest.model import fabric
+    from fabtest.sim import stimuli
+    tail = 8
+
+    def run():
+        dm = arr.dsp_modes(sels)
+        data = {"configs": {bias: {arr.tn(t): s for t, s in sels.items() if s}}}
+        s2, _order, luts = stimuli.config_setup(arr, data, bias)
+        vecs = stimuli.config_vectors(arr, data, bias, s2)
+        qn = {}
+        for n, op, a in arr.ops(s2, luts):
+            if op == "M" and tuple(a[0]) in dm:
+                qn.setdefault(tuple(a[0]), []).append(n)
+        last, late = [-1], set()
+
+        def tr(k, _pre, post):
+            for key, ns in qn.items():
+                if any(post[n][0] and post[n][1] for n in ns if n in post):
+                    last[0] = k
+                    if k >= len(vecs) - tail:
+                        late.add(key)
+        fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr)
+        return last[0], late, len(vecs)
+
+    last, late, nv = run()
+    acc_late = False
+    for t in arr.tiles:
+        m = sels.get(t, {}).get("__bel", 0)
+        if not m:
+            continue
+        for lo, _hi, pins in arr.muladd_bits(t):
+            mode = (m >> lo) & 63
+            if tuple(pins["A"] + pins["B"] + pins["C"]) in late and mode & 40:
+                m &= ~(40 << lo)
+                acc_late = True
+        if m:
+            sels[t]["__bel"] = m
+        else:
+            del sels[t]["__bel"]
+    if acc_late:
+        last, _late, nv = run()
+    at = sels[rt].get("__rst_at", 0)
+    ats = list(at) if isinstance(at, list) else [at]
+    v = last + margin
+    if last < 0 or v <= max(ats) or v >= nv - 1:
+        return None
+    sels[rt]["__rst_at"] = sorted(set(ats) | {v})
+    return v
 
 
 def _reaches(deps: dict, out: str) -> bool:

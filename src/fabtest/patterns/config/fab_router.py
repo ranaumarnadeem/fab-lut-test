@@ -773,6 +773,8 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         moves = g.arr.break_loops(sels, max_moves=getattr(g.arr, "loop_max_moves", 2000),
                                   pinned=getattr(cfg, "pinned", frozenset()))
         print(f"    (array check: {len(moves)} loop moves)", flush=True)
+    if opt("dspxfix"):   # --opt dspxfix: second SR pulse once the MULADD registers settle (lutmodes)
+        lutmodes.dsp_xfix(g.arr, sels, bias)
     return sels
 
 
