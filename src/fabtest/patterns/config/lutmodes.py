@@ -65,6 +65,9 @@
               is still X at the end drops ACC / ACCout, and a second SR pulse ("__rst_at" list)
               follows the last vector with an X MULADD output (dsp_xfix). The DSP registers
               take no reset, so a pulse before they settle leaves the LUT flops X for good.
+  xpulse=1    dspmode and passreg configs (the RAM_IO pass flops take no reset either): the second
+              SR pulse with the fewest X border outputs over the config's own sequence, of none,
+              first pulse + 1..3 and the dspxfix pulse (reg_xpulse). Replaces dspxfix.
 
 What the fault simulation applies is in the config's sels ("__comb"; the EN tree is plain
 mux selects and a "__lut" table); nothing here is read at simulation time.
@@ -567,6 +570,46 @@ def dsp_xfix(arr, sels: dict, bias: int, margin: int = 1) -> int | None:
         return None
     sels[rt]["__rst_at"] = sorted(set(ats) | {v})
     return v
+
+
+def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | None:
+    """xpulse=1 (after the config is complete): a config with BEL state that takes no reset
+    (dspmode MULADD registers / ACC, passreg RAM_IO pass flops) and a reset pad gets the second
+    SR pulse that leaves the fewest X border outputs over its own sequence (clocked model):
+    candidates none, the first pulse + 1..3 (pass flops settle in one or two edges) and the
+    dsp_xfix pulse (after the last X MULADD output; its ACC / ACCout drop is kept). Ties: the
+    earlier candidate. Returns the vector of the added pulse, None if none."""
+    rt = next((t for t in getattr(arr, "io_tiles", ()) if "__rst" in sels.get(t, {})), None)
+    if rt is None:
+        return None
+    dsp = hasattr(arr, "dsp_modes") and any(mode & 47 for mode, _p in arr.dsp_modes(sels).values())
+    pas = hasattr(arr, "pass_regs") and any(arr.pass_regs(sels))
+    if not (dsp or pas):
+        return None
+    from fabtest.model import fabric
+    from fabtest.sim import stimuli
+    at0 = sels[rt].get("__rst_at", 0)
+    ats = list(at0) if isinstance(at0, list) else [at0]
+    vd = dsp_xfix(arr, sels, bias) if dsp else None
+    sels[rt]["__rst_at"] = at0
+    nv = len(arr.vecs)
+    cands = [None] + [max(ats) + k for k in near] + ([vd] if vd is not None else [])
+    cands = [v for i, v in enumerate(cands) if v not in cands[:i] and (v is None or v < nv - 1)]
+
+    def xcount(v):
+        sels[rt]["__rst_at"] = at0 if v is None else sorted(set(ats) | {v})
+        data = {"configs": {bias: {arr.tn(t): s for t, s in sels.items() if s}}}
+        s2, _order, luts = stimuli.config_setup(arr, data, bias)
+        vecs = stimuli.config_vectors(arr, data, bias, s2)
+        n = [0]
+
+        def tr(_k, _pre, post):
+            n[0] += sum(1 for o in arr.border_out if post[o][0] and post[o][1])
+        fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr)
+        return n[0]
+    best = min(cands, key=lambda v: (xcount(v), cands.index(v)))
+    sels[rt]["__rst_at"] = at0 if best is None else sorted(set(ats) | {best})
+    return best
 
 
 def _reaches(deps: dict, out: str) -> bool:
