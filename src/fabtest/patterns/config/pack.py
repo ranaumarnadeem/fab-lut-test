@@ -144,7 +144,7 @@ def fault_weights(nl, g, faults, kinds=("mux",), codes: dict | None = None) -> t
         stat["mapped" if hit else "unmapped"] += 1
         stat["carry"] += any(is_ci(i) for i in hit)
         stat["ensr"] += "ensr" in kinds and any(ENSR_RE.match(i[1]) for i in hit if not is_ci(i))
-        for i in hit:
+        for i in sorted(hit):   # sorted: a set's order follows the string hash seed (per process)
             wm[i] += 1 / len(hit)
     w = {}
     for i, v in wm.items():
@@ -189,7 +189,7 @@ def _dict_weights(nl, g, faults, kinds, codes: dict) -> tuple[dict, dict]:
         stat["carry"] += any(is_ci(i) for i in hit)
         stat["ensr"] += "ensr" in kinds and any(ENSR_RE.match(i[1]) for i in hit if not is_ci(i))
         used = False
-        for i in hit:
+        for i in sorted(hit):   # as fault_weights: independent of the string hash seed
             share = 1 / len(hit)
             if is_ci(i):
                 w[(i, 1)] += share
