@@ -400,8 +400,9 @@ def grade(arr, sels: dict, only: list | None = None) -> dict:
         if only is None else only
     ops, loop = order(arr, ops0)
     shown = {}
-    for c0 in range(0, len(muxes), GRADE_CHUNK):
-        shown.update(grade_chunk(arr, sels, muxes[c0:c0 + GRADE_CHUNK], ops, loop))
+    chunks = [muxes[c0:c0 + GRADE_CHUNK] for c0 in range(0, len(muxes), GRADE_CHUNK)]
+    for part in fabric.chunk_map(grade_chunk, arr, sels, chunks, ops, loop):   # in order (FABTEST_GRADE_JOBS)
+        shown.update(part)
     return shown
 
 

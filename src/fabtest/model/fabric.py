@@ -321,6 +321,30 @@ def work_items_m(m, k: int) -> set:
 
 GRADE_CHUNK = 1500   # muxes per pass: the lane vectors are (chunk + 1) x samples bits wide
 
+_CHUNK_JOB = None   # (function, arguments) for the forked chunk workers
+
+
+def _chunk_one(chunk):
+    fn, args = _CHUNK_JOB
+    return fn(*args[:2], chunk, *args[2:])
+
+
+def chunk_map(fn, arr, sels, chunks: list, *rest) -> list:
+    """[fn(arr, sels, chunk, *rest) for chunk in chunks], in order. FABTEST_GRADE_JOBS=N (> 1):
+    the chunks in N forked workers (main process only: a pool worker cannot start one)."""
+    global _CHUNK_JOB
+    import multiprocessing as mp
+    import os
+    jobs = int(os.environ.get("FABTEST_GRADE_JOBS", "1") or 1)
+    if jobs <= 1 or len(chunks) <= 1 or mp.parent_process() is not None:
+        return [fn(arr, sels, c, *rest) for c in chunks]
+    _CHUNK_JOB = (fn, (arr, sels, *rest))
+    try:
+        with mp.get_context("fork").Pool(min(jobs, len(chunks))) as pool:
+            return pool.map(_chunk_one, chunks)
+    finally:
+        _CHUNK_JOB = None
+
 
 def grade(arr: Array, sels: dict, only: list | None = None) -> dict:
     """grade_chunk over chunks of at most GRADE_CHUNK muxes (memory)."""
@@ -329,8 +353,9 @@ def grade(arr: Array, sels: dict, only: list | None = None) -> dict:
     muxes = [(t, o) for t in arr.tiles for o, m in arr.MT(t).items() if arr.canon(t, m.net) in vals] \
         if only is None else only
     shown = {}
-    for c0 in range(0, len(muxes), GRADE_CHUNK):
-        shown.update(grade_chunk(arr, sels, muxes[c0:c0 + GRADE_CHUNK], ops))
+    chunks = [muxes[c0:c0 + GRADE_CHUNK] for c0 in range(0, len(muxes), GRADE_CHUNK)]
+    for part in chunk_map(grade_chunk, arr, sels, chunks, ops):
+        shown.update(part)
     return shown
 
 
