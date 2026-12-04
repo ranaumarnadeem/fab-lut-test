@@ -596,7 +596,18 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
     cands = [None] + [max(ats) + k for k in near] + ([vd] if vd is not None else [])
     cands = [v for i, v in enumerate(cands) if v not in cands[:i] and (v is None or v < nv - 1)]
 
-    def xcount(v):
+    class _Lost(Exception):
+        pass
+
+    # The choice is min over (X outputs, index in cands). The candidates are simulated with the
+    # likely winners first (pulse + 2, + 1, + 3, the dsp_xfix pulse, none) so that the bound is
+    # tight early; a run stops once it cannot beat the best (the count only grows), with ties
+    # decided by the index in cands, so the result is the same as simulating all in order.
+    rank = {v: i for i, v in enumerate(cands)}
+    pref = [max(ats) + 2, max(ats) + 1, max(ats) + 3, vd, None]
+    order = list(dict.fromkeys([v for v in pref if v in rank] + cands))   # each candidate once
+    best, best_n = None, None
+    for v in order:
         sels[rt]["__rst_at"] = at0 if v is None else sorted(set(ats) | {v})
         data = {"configs": {bias: {arr.tn(t): s for t, s in sels.items() if s}}}
         s2, _order, luts = stimuli.config_setup(arr, data, bias)
@@ -605,9 +616,14 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
 
         def tr(_k, _pre, post):
             n[0] += sum(1 for o in arr.border_out if post[o][0] and post[o][1])
-        fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr)
-        return n[0]
-    best = min(cands, key=lambda v: (xcount(v), cands.index(v)))
+            if best_n is not None and (n[0] > best_n or (n[0] == best_n and rank[v] > rank[best])):
+                raise _Lost   # the count only grows: this candidate cannot win any more
+        try:
+            fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr)
+        except _Lost:
+            continue
+        if best_n is None or (n[0], rank[v]) < (best_n, rank[best]):
+            best, best_n = v, n[0]
     sels[rt]["__rst_at"] = at0 if best is None else sorted(set(ats) | {best})
     return best
 
