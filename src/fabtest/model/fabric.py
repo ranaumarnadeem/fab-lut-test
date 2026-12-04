@@ -253,24 +253,26 @@ class Array:
         names = sorted(d)
         idx = {n: j for j, n in enumerate(names)}
         lg = loop_graph([[idx[p] for p in d[n] if p in idx] for n in names])
-        muxes = []   # (tile, mux, model, index of its output net)
+        # mux output net index -> [(fan_in, tile name, mux, tile, index, input net indices)]; an
+        # input's index is None for a constant or a net outside the graph (never in a loop)
+        by_net: dict = {}
         for t in self.tiles:
+            tn = self.tn(t)
             for o in self.real(t):
+                if (t, o) in pinned:
+                    continue
                 m = self.MT(t)[o]
                 j = idx.get(self.canon(t, m.net))
                 if j is not None:
-                    muxes.append((t, o, m, j))
+                    src = [None if s.kind == "const" else idx.get(self.canon(t, s.net)) for s in m.inputs]
+                    by_net.setdefault(j, []).append((m.fan_in, tn, o, t, j, src))
         for _ in range(max_moves):
             comp = set(lg.first_cycle())
             if not comp:
                 return log
-            cand = []
-            for t, o, m, j in muxes:
-                if j not in comp or (t, o) in pinned:
-                    continue
-                s = m.inputs[sels[t][o]]
-                if s.kind != "const" and idx.get(self.canon(t, s.net)) in comp and moves.get((t, o), 0) < m.fan_in - 1:
-                    cand.append((m.fan_in, self.tn(t), o, t, j))
+            # only the loop's own muxes; min() over unique tuples, so the scan order does not matter
+            cand = [(fan, tn, o, t, j) for jj in comp for fan, tn, o, t, j, src in by_net.get(jj, ())
+                    if src[sels[t][o]] in comp and moves.get((t, o), 0) < fan - 1]
             if not cand:
                 raise SystemExit(f"array loop {sorted(names[j] for j in comp)[:6]} has no movable mux")
             _, _, o, t, j = min(cand)
