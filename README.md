@@ -1,5 +1,8 @@
 # fab-lut-test (fabtest)
 
+This work is carried out under the mentorship of and in collaboration with Prof. Dirk Koch,
+Novel Computing Technologies group, Institute of Computer Engineering (ZITI), Heidelberg University.
+
 Configuration-based manufacturing test for [FABulous](https://github.com/FPGA-Research/FABulous)
 eFPGA fabrics, without scan chains and without changing FABulous. From a FABulous project
 with its generated RTL, fabtest builds test configurations (bitstreams), input vectors
