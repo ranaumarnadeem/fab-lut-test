@@ -434,7 +434,7 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: l
         group = list(range(c, c + g))
         t0 = time.time()
         stims = [rf.build_stim(ff, data, k) for k in group]
-        ffr, stat = _drop_group(nl, stims, [faults[smp[j]] for j in todo], jobs)
+        ffr, stat = _drop_group_pruned(nl, ff, stims, [faults[smp[j]] for j in todo], jobs, batches)
         for st in stims:
             if ffr[st.name] is not None:
                 print(f"  left out {st.name}: {ffr[st.name]}", flush=True)
@@ -483,6 +483,37 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: l
                                               "cfg_shas": shas[:len(cols)]})
     shutil.rmtree(ddir)   # the chunks hold every column now
     return fdir
+
+
+def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -> tuple[dict, list]:
+    """_drop_group, with FABTEST_PRUNE=1 (sim/fsim2/prune.py) for a single config with at least
+    two fault batches: the pairs that cannot change a sampled output take the fault-free lane's
+    status and are not simulated. FABTEST_PRUNE_CANARY=N (per mille, default 10) of them are
+    simulated anyway and must give that status (else the run stops)."""
+    import numpy as np
+    from fabtest.sim.fsim2 import prune
+    if not prune.enabled() or len(stims) != 1 or batches < 2 or not fl:
+        return _drop_group(nl, stims, fl, jobs)
+    st = stims[0]
+    items = [(nl.net_bit[f["net"]], int(f["polarity"])) for f in fl]
+    ncfg = int(np.asarray(st.rows).shape[0]) - 3 * ff.NS
+    cls, free = prune.classify(nl, st, items, LIMIT_FACTOR, ncfg)
+    pruned = [t for t, c in enumerate(cls) if c == 0]
+    per = int(os.environ.get("FABTEST_PRUNE_CANARY", "10") or 0)
+    canary = set(pruned[::max(1, 1000 // per)]) if per > 0 and pruned else set()
+    sim = [t for t, c in enumerate(cls) if c != 0 or t in canary]
+    ffr, stat_sim = _drop_group(nl, stims, [fl[t] for t in sim], jobs)
+    if ffr[st.name] is not None:
+        return ffr, stat_sim
+    stat = [{st.name: free} for _ in fl]
+    for t, s in zip(sim, stat_sim):
+        if t in canary and s[st.name] != free:
+            raise SystemExit(f"fabtest faultsim: pruning canary failed on {st.name}: fault {fl[t]['net']} "
+                             f"{fl[t]['polarity']} is {s[st.name]}, not {free} (run without FABTEST_PRUNE)")
+        stat[t] = s
+    print(f"  {st.name}: pruned {len(pruned)} of {len(fl)} faults ({len(canary)} canaries simulated), "
+          f"fault-free status {free}", flush=True)
+    return ffr, stat
 
 
 def _drop_group(nl, stims: list, fl: list, jobs: int) -> tuple[dict, list]:
