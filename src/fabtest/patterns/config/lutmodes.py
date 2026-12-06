@@ -414,15 +414,35 @@ def m8_modes(g, sels: dict, bias: int) -> int:
         return 0
     arr = g.arr
     deps = arr.deps(sels)
-    n = 0
+    news = []
     for j, t in enumerate(sorted(arr.lut_tiles)):
         mode = 1 + (bias // p + j) % 3
-        new = {arr.canon(t, o): [arr.canon(t, q) for q in ins]
-               for o, ins in sc.mux8_deps(mode & 1, mode >> 1).items()}
-        trial = {**deps, **new}
-        if any(_reaches(trial, out) for out in new if not out.split("/")[-1].startswith("M8_")):
+        news.append((t, mode, {arr.canon(t, o): [arr.canon(t, q) for q in ins]
+                               for o, ins in sc.mux8_deps(mode & 1, mode >> 1).items()}))
+    # the dependency graph once (sim/graph.loop_graph: native when it builds); a tile's mode
+    # replaces its outputs' dependencies, put back when one of them then depends on itself
+    from fabtest.sim.graph import loop_graph
+    names = set(deps)
+    for v in deps.values():
+        names.update(v)
+    for _t, _m, new in news:
+        names.update(new)
+        for v in new.values():
+            names.update(v)
+    names = sorted(names)
+    idx = {nm: i for i, nm in enumerate(names)}
+    lg = loop_graph([[idx[q] for q in deps.get(nm, ())] for nm in names])
+    n = 0
+    for t, mode, new in news:
+        old = {}
+        for o, ins in new.items():
+            i = idx[o]
+            old[i] = lg.get_succ(i)
+            lg.set_succ(i, [idx[q] for q in ins])
+        if any(lg.reaches_self(idx[out]) for out in new if not out.split("/")[-1].startswith("M8_")):
+            for i, s in old.items():
+                lg.set_succ(i, s)
             continue
-        deps = trial
         sels[t]["__m8"] = mode
         n += 1
     return n
