@@ -393,28 +393,108 @@ class Mem:
 
 
 def grade(arr, sels: dict, only: list | None = None) -> dict:
-    """fabric.grade with the reads of the memories (module doc)."""
+    """fabric.grade with the reads of the memories (module doc). Each chunk evaluates only the
+    forward cone of its flipped nets; every other net is the fault-free value in every block
+    (FABTEST_GRADE_CONE=0: every net, as before; =check: both, compared)."""
+    import os
     ops0 = arr.ops(sels)
     vals = {n for n, _, _ in ops0}
     muxes = [(t, o) for t in arr.tiles for o, m in arr.MT(t).items() if arr.canon(t, m.net) in vals] \
         if only is None else only
     ops, loop = order(arr, ops0)
+    mode = os.environ.get("FABTEST_GRADE_CONE", "1")
+    ctx = None
+    todo = muxes
+    if mode != "0":
+        bv, bx = evaluate(arr, ops, loop, Lanes(arr.NS, 1), {})
+        cons = consumers(arr, ops)
+        ctx = (bv, bx, cons)
+        # a mux whose output reaches no border output shows nothing; the rest in the ops' order,
+        # so that a chunk's cones overlap
+        pred: dict = {}
+        for p, qs in cons.items():
+            for q in qs:
+                pred.setdefault(q, []).append(p)
+        reach, stack = set(arr.border_out), list(arr.border_out)
+        while stack:
+            for p in pred.get(stack.pop(), ()):
+                if p not in reach:
+                    reach.add(p)
+                    stack.append(p)
+        pos = {n: i for i, (n, _, _) in enumerate(ops)}
+        net = {m: arr.canon(m[0], arr.MT(m[0])[m[1]].net) for m in muxes}
+        todo = sorted((m for m in muxes if net[m] in reach), key=lambda m: pos.get(net[m], -1))
     shown = {}
-    chunks = [muxes[c0:c0 + GRADE_CHUNK] for c0 in range(0, len(muxes), GRADE_CHUNK)]
-    for part in fabric.chunk_map(grade_chunk, arr, sels, chunks, ops, loop):   # in order (FABTEST_GRADE_JOBS)
+    chunks = [todo[c0:c0 + GRADE_CHUNK] for c0 in range(0, len(todo), GRADE_CHUNK)]
+    for part in fabric.chunk_map(grade_chunk, arr, sels, chunks, ops, loop, ctx):   # in order (FABTEST_GRADE_JOBS)
         shown.update(part)
+    if ctx is not None:   # the keys in the order of the full grade
+        rank = {m: i for i, m in enumerate(muxes)}
+        shown = dict(sorted(shown.items(), key=lambda kv: rank[kv[0][:2]]))
+    if mode == "check":
+        full = {}
+        for part in fabric.chunk_map(grade_chunk, arr, sels,
+                                     [muxes[c0:c0 + GRADE_CHUNK] for c0 in range(0, len(muxes), GRADE_CHUNK)],
+                                     ops, loop, None):
+            full.update(part)
+        if full != shown or list(full) != list(shown):
+            raise SystemExit("fgrade: the cone-restricted grade differs from the full grade")
     return shown
 
 
-def evaluate(arr, ops: list, loop: set, L: Lanes, flip: dict) -> tuple[dict, dict]:
-    """Values and unknown masks of every net (lanes of L), mux outputs flipped as flip."""
+def consumers(arr, ops: list) -> dict:
+    """Net -> the ops that read it in evaluate (a memory read reads every pin of its memory)."""
+    cons: dict = {}
+    for n, op, a in ops:
+        if op == "F":
+            p = arr.rf_pins[a[1][0]]
+            deps = [q for v in p.values() for q in (v if isinstance(v, (list, tuple)) else [v])]
+        elif op == "Q":
+            p = arr.bram_pins[a[1][0]]
+            deps = [q for v in p.values() for q in (v if isinstance(v, (list, tuple)) else [v])]
+        else:
+            deps = []
+        deps = list(deps) + list(fabric._deps(op, a))
+        for q in deps:
+            cons.setdefault(q, []).append(n)
+    return cons
+
+
+class _Rep(dict):
+    """Values of the nets a chunk does not evaluate: the fault-free value in every block."""
+
+    def __init__(self, base: dict, rep: int, dflt):
+        super().__init__()
+        self.b, self.rep, self.dflt = base, rep, dflt
+
+    def __missing__(self, k):
+        r = self.b[k] * self.rep
+        self[k] = r
+        return r
+
+    def get(self, k, d=None):
+        if k in self:
+            return dict.__getitem__(self, k)
+        if k in self.b:
+            return self.__missing__(k)
+        return self.dflt if d is None else d
+
+
+def evaluate(arr, ops: list, loop: set, L: Lanes, flip: dict, base=None, cone=None) -> tuple[dict, dict]:
+    """Values and unknown masks of every net (lanes of L), mux outputs flipped as flip. With
+    base (fault-free values and masks, one block) and cone, only the ops in cone are evaluated."""
     ALL = L.ALL
-    v = {n: val * L.REP for n, val in arr.invec.items()}
-    xm: dict = {}
+    if cone is None:
+        v = {n: val * L.REP for n, val in arr.invec.items()}
+        xm: dict = {}
+    else:
+        v, xm = _Rep(base[0], L.REP, None), _Rep(base[1], L.REP, 0)
     mem = Mem(arr, L, v, xm)
     mc: dict = {}
     unknown = set(getattr(arr, "rings", ())) | {"XU"} | set(getattr(arr, "x_seeds", ()))   # as seq_expected
     for n, op, a in ops:
+        if cone is not None and n not in cone:
+            continue
         x = 0
         if op == "b":
             r = v[a]
@@ -458,13 +538,14 @@ def evaluate(arr, ops: list, loop: set, L: Lanes, flip: dict) -> tuple[dict, dic
         if f:
             r ^= f
         v[n] = r
-        if x:
+        if x or cone is not None:   # in a cone the mask is stored even when 0 (not the base's)
             xm[n] = x & ALL
     return v, xm
 
 
-def grade_chunk(arr, sels: dict, only: list, ops: list, loop: set) -> dict:
-    """fabric.grade_chunk on the reordered ops, with the unknown masks (module doc)."""
+def grade_chunk(arr, sels: dict, only: list, ops: list, loop: set, ctx=None) -> dict:
+    """fabric.grade_chunk on the reordered ops, with the unknown masks (module doc). ctx:
+    (fault-free values, masks, consumers) for the cone-restricted evaluation."""
     muxes = only
     NS, FULL = arr.NS, arr.FULL
     L = Lanes(NS, len(muxes) + 1)
@@ -473,9 +554,23 @@ def grade_chunk(arr, sels: dict, only: list, ops: list, loop: set) -> dict:
     for i, (t, o) in enumerate(muxes):
         n = arr.canon(t, arr.MT(t)[o].net)
         flip[n] = flip.get(n, 0) | (FULL << ((i + 1) * NS))
-    v, xm = evaluate(arr, ops, loop, L, flip)
+    cone = None
+    if ctx is not None:
+        cons = ctx[2]
+        cone = set(flip)
+        stack = list(flip)
+        while stack:
+            for q in cons.get(stack.pop(), ()):
+                if q not in cone:
+                    cone.add(q)
+                    stack.append(q)
+        v, xm = evaluate(arr, ops, loop, L, flip, base=ctx[:2], cone=cone)
+    else:
+        v, xm = evaluate(arr, ops, loop, L, flip)
     diff = 0
     for n in arr.border_out:
+        if cone is not None and n not in cone:
+            continue   # the fault-free value in every block: no difference
         w = v[n]
         x = xm.get(n, 0)
         diff |= (w ^ ((w & FULL) * REP)) & ~(x | ((x & FULL) * REP)) & ALL
