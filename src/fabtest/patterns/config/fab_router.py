@@ -396,6 +396,7 @@ class Cfg:
         cut = self.cut if opt("cutfix") or getattr(self.g, "t2_carry", False) else ()
         jit = self.__dict__.get("_jit")
         ccost = self.__dict__.get("_cc")   # observe.py novel: per (mux, code) cost
+        om = self._open_muxes(open_work) if open_work else ()   # fixed during the search
         while pq:
             d, n = heapq.heappop(pq)
             if d > dist.get(n, 1e18):
@@ -425,7 +426,7 @@ class Cfg:
                 else:
                     if open_work.get((*i, k)):
                         c = 0.4
-                    elif i in self._open_muxes(open_work):
+                    elif i in om:
                         c = 4.0
                     else:
                         c = 1.0
