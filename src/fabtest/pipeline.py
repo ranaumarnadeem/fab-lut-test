@@ -173,11 +173,12 @@ def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool 
     return out
 
 
-def _stims(spec, cfg_path: Path, only: list[int] | None = None, ff=None):
-    """The stimuli of a config set (ff: a model of spec to reuse, else one is built)."""
+def _stims(spec, cfg_path: Path, only: list[int] | None = None, ff=None, jobs: int = 1):
+    """The stimuli of a config set (ff: a model of spec to reuse, else one is built; jobs:
+    forked workers for the stimuli not yet in the cache)."""
     from fabtest.sim import stimuli as rf
     ff = ff or model(spec)
-    return rf.build_stims(ff, cfg_path, only=only, quiet=True)
+    return rf.build_stims(ff, cfg_path, only=only, quiet=True, jobs=jobs)
 
 
 def cfg_shas(data: dict) -> list[str]:
@@ -303,7 +304,7 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
     if drop:
         smp = sorted(random.Random(seed).sample(range(len(faults)), n)) if n < len(faults) else list(range(n))
         return _faultsim_drop(spec, work, run, meta, faults, smp, jobs, ff=ff, nl=nl)
-    stims = _stims(spec, run / "configs.json")
+    stims = _stims(spec, run / "configs.json", jobs=jobs)
     nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
     ff_res = fastsim.fault_free(nl, stims, jobs)
     keep = []
@@ -433,7 +434,7 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: l
         g = 1 if batches >= 2 * jobs else min(n_cfg - c, -(-2 * jobs // batches))
         group = list(range(c, c + g))
         t0 = time.time()
-        stims = [rf.build_stim(ff, data, k) for k in group]
+        stims = rf.build_stims_at(ff, data, group, jobs)
         ffr, stat = _drop_group_pruned(nl, ff, stims, [faults[smp[j]] for j in todo], jobs, batches)
         for st in stims:
             if ffr[st.name] is not None:
@@ -1209,7 +1210,7 @@ def powerup(spec, work: Path, run: Path, sample: int = 400, seed: int = 2, max_u
     netlist = work / "synth" / "netlist.json"
     nl = fastsim.Netlist("fabtest", netlist)   # first: the JSON parse is the memory peak
     gc.collect()
-    stims = {st.name: st for st in _stims(spec, run / "configs.json")}
+    stims = {st.name: st for st in _stims(spec, run / "configs.json", jobs=jobs)}
     stims = [stims[c] for c in cfgs]
     t0 = time.time()
     pu = pu_mod.PowerUp(nl, stims, netlist, limit_factor=200)
