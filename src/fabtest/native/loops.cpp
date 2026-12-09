@@ -32,6 +32,28 @@ public:
 
     int32_t size() const { return n_; }
 
+    // v depends on itself: a path of successors from v back to v (lutmodes.m8_modes, as _reaches)
+    bool reaches_self(int32_t v) {
+        if (v < 0 || v >= n_) throw py::value_error("LoopGraph.reaches_self: node out of range");
+        if (seen_.size() != (size_t)n_) seen_.assign(n_, 0);
+        ++epoch_;
+        std::vector<int32_t> stack(succ_[v].begin(), succ_[v].end());
+        while (!stack.empty()) {
+            int32_t q = stack.back();
+            stack.pop_back();
+            if (q == v) return true;
+            if (seen_[q] == epoch_) continue;
+            seen_[q] = epoch_;
+            for (int32_t w : succ_[q]) stack.push_back(w);
+        }
+        return false;
+    }
+
+    std::vector<int32_t> get_succ(int32_t v) const {
+        if (v < 0 || v >= n_) throw py::value_error("LoopGraph.get_succ: node out of range");
+        return succ_[v];
+    }
+
     // first loop SCC in Tarjan emission order, empty if the graph is loop-free
     std::vector<int32_t> first_cycle() const {
         std::vector<int32_t> index(n_, -1), low(n_, 0);
@@ -90,6 +112,8 @@ public:
 private:
     std::vector<std::vector<int32_t>> succ_;
     int32_t n_ = 0;
+    std::vector<uint32_t> seen_;
+    uint32_t epoch_ = 0;
 };
 
 void init_router(py::module_& m);
@@ -101,5 +125,7 @@ PYBIND11_MODULE(_native, m) {
         .def(py::init<const std::vector<std::vector<int32_t>>&>())
         .def("set_succ", &LoopGraph::set_succ)
         .def("first_cycle", &LoopGraph::first_cycle)
+        .def("reaches_self", &LoopGraph::reaches_self)
+        .def("get_succ", &LoopGraph::get_succ)
         .def("__len__", &LoopGraph::size);
 }

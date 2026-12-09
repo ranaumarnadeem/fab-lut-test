@@ -396,6 +396,7 @@ class Cfg:
         cut = self.cut if opt("cutfix") or getattr(self.g, "t2_carry", False) else ()
         jit = self.__dict__.get("_jit")
         ccost = self.__dict__.get("_cc")   # observe.py novel: per (mux, code) cost
+        om = self._open_muxes(open_work) if open_work else ()   # fixed during the search
         while pq:
             d, n = heapq.heappop(pq)
             if d > dist.get(n, 1e18):
@@ -425,7 +426,7 @@ class Cfg:
                 else:
                     if open_work.get((*i, k)):
                         c = 0.4
-                    elif i in self._open_muxes(open_work):
+                    elif i in om:
                         c = 4.0
                     else:
                         c = 1.0
@@ -1748,11 +1749,69 @@ def _grade(arr, sels: dict, **kw) -> dict:
     return fabric.grade(arr, sels, **kw)
 
 
+_GRADE_CODE = None
+
+
+def _grade_cache(arr, sels: dict):
+    """Cache file of a whole-config grade (build/cache/grades): keyed by the code the grade
+    depends on (stimuli's code hash, fgrade.py, this file), the fabric model, --opt fgrade and
+    the config as configs.json stores it. FABTEST_GRADE_CACHE=0: no cache; =check: every hit
+    is graded again and compared (a mismatch stops). None when the config cannot be keyed."""
+    mode = os.environ.get("FABTEST_GRADE_CACHE", "1")
+    if mode == "0":
+        return None, mode
+    global _GRADE_CODE
+    import hashlib
+    import json
+    from pathlib import Path
+    from fabtest.paths import BUILD
+    from fabtest.sim import stimuli
+    if _GRADE_CODE is None:
+        here = Path(__file__).resolve().parent
+        h = hashlib.sha1(stimuli._code_hash().encode())
+        for f in (here / "fgrade.py", Path(__file__).resolve()):
+            h.update(f.read_bytes())
+        _GRADE_CODE = h.hexdigest()
+    try:
+        cfg = json.dumps({arr.tn(t): s for t, s in sels.items() if s}, sort_keys=True)
+    except (TypeError, ValueError):
+        return None, mode   # a value JSON does not take (a set): graded every time
+    key = hashlib.sha1(f"{_GRADE_CODE}:{stimuli._fabric_key(arr)}:{int(bool(opt('fgrade')))}:".encode()
+                       + cfg.encode()).hexdigest()
+    return BUILD / "cache" / "grades" / f"{key}.pkl", mode
+
+
 def grade_as_driven(arr, sels: dict, **kw) -> dict:
     """fabric.grade of a config (selects per tile) with the border inputs as its own vectors
     drive them (stimuli.config_vectors: the reset pulse, the "__ini" init values, "__vec") instead of
     the fabric's shared vectors; arr.invec is restored after. A config with neither marker
-    is graded as it is."""
+    is graded as it is. A whole-config grade (no only=) is cached (_grade_cache): route, tail
+    and route --extend grade the same configs again."""
+    if kw:
+        return _grade_as_driven(arr, sels, **kw)
+    import pickle
+    cache, mode = _grade_cache(arr, sels)
+    if cache is not None and cache.exists():
+        try:
+            with cache.open("rb") as fh:
+                got = pickle.load(fh)
+        except Exception:   # unreadable (a half-written file): graded again
+            got = None
+        if got is not None:
+            if mode == "check" and got != _grade_as_driven(arr, sels):
+                raise SystemExit(f"fabtest: cached grade {cache.name} differs from a new grade")
+            return got
+    shown = _grade_as_driven(arr, sels)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(f".tmp{os.getpid()}")
+        with tmp.open("wb") as fh:
+            pickle.dump(shown, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp.replace(cache)
+    return shown
+
+
+def _grade_as_driven(arr, sels: dict, **kw) -> dict:
     io = getattr(arr, "io_tiles", ())
     if not any("__rst" in sels.get(t, {}) or "__ini" in sels.get(t, {}) or "__vec" in sels.get(t, {}) for t in io):
         return _grade(arr, sels, **kw)

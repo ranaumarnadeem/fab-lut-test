@@ -56,6 +56,21 @@ class LoopGraph:
     def set_succ(self, v: int, s: list[int]) -> None:
         self.succ[v] = list(s)
 
+    def get_succ(self, v: int) -> list[int]:
+        return list(self.succ[v])
+
+    def reaches_self(self, v: int) -> bool:
+        succ = self.succ
+        seen, stack = set(), list(succ[v])
+        while stack:
+            q = stack.pop()
+            if q == v:
+                return True
+            if q not in seen:
+                seen.add(q)
+                stack.extend(succ[q])
+        return False
+
     def __len__(self) -> int:
         return len(self.succ)
 

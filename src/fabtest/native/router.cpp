@@ -80,6 +80,18 @@ public:
         for (int32_t i : muxes) open_mux_.at(i) = 1;
     }
     int32_t last_end() const { return last_end_; }
+    // the state as id lists (pack: a native backbone copied into a Python Cfg)
+    std::vector<int32_t> obs_list() const {
+        std::vector<int32_t> out;
+        for (int32_t v = 0; v < n_; ++v) if (obs_[v]) out.push_back(v);
+        return out;
+    }
+    std::vector<int32_t> cut_list() const {
+        std::vector<int32_t> out;
+        for (int32_t v = 0; v < n_; ++v) if (cut_[v]) out.push_back(v);
+        return out;
+    }
+    int32_t saved_depth() const { return (int32_t)saved_.size(); }
     // Graph.loop (route --opt loopedges=1): loop-only edges a -> b (combinational BEL ops of
     // other tiles), followed by reaches / path_muxes after the fixed and mux edges, never by
     // route / mark. An empty list: none (the default).
@@ -286,6 +298,9 @@ void init_router(py::module_& m) {
         .def("del_cut", &Router::del_cut)
         .def("set_open", &Router::set_open)
         .def("last_end", &Router::last_end)
+        .def("obs_list", &Router::obs_list)
+        .def("cut_list", &Router::cut_list)
+        .def("saved_depth", &Router::saved_depth)
         .def("set_loop", &Router::set_loop)
         .def("set_jitter", &Router::set_jitter)
         .def("set_codecost", &Router::set_codecost)

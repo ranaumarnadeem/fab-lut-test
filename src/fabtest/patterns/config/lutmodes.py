@@ -414,15 +414,35 @@ def m8_modes(g, sels: dict, bias: int) -> int:
         return 0
     arr = g.arr
     deps = arr.deps(sels)
-    n = 0
+    news = []
     for j, t in enumerate(sorted(arr.lut_tiles)):
         mode = 1 + (bias // p + j) % 3
-        new = {arr.canon(t, o): [arr.canon(t, q) for q in ins]
-               for o, ins in sc.mux8_deps(mode & 1, mode >> 1).items()}
-        trial = {**deps, **new}
-        if any(_reaches(trial, out) for out in new if not out.split("/")[-1].startswith("M8_")):
+        news.append((t, mode, {arr.canon(t, o): [arr.canon(t, q) for q in ins]
+                               for o, ins in sc.mux8_deps(mode & 1, mode >> 1).items()}))
+    # the dependency graph once (sim/graph.loop_graph: native when it builds); a tile's mode
+    # replaces its outputs' dependencies, put back when one of them then depends on itself
+    from fabtest.sim.graph import loop_graph
+    names = set(deps)
+    for v in deps.values():
+        names.update(v)
+    for _t, _m, new in news:
+        names.update(new)
+        for v in new.values():
+            names.update(v)
+    names = sorted(names)
+    idx = {nm: i for i, nm in enumerate(names)}
+    lg = loop_graph([[idx[q] for q in deps.get(nm, ())] for nm in names])
+    n = 0
+    for t, mode, new in news:
+        old = {}
+        for o, ins in new.items():
+            i = idx[o]
+            old[i] = lg.get_succ(i)
+            lg.set_succ(i, [idx[q] for q in ins])
+        if any(lg.reaches_self(idx[out]) for out in new if not out.split("/")[-1].startswith("M8_")):
+            for i, s in old.items():
+                lg.set_succ(i, s)
             continue
-        deps = trial
         sels[t]["__m8"] = mode
         n += 1
     return n
@@ -596,7 +616,18 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
     cands = [None] + [max(ats) + k for k in near] + ([vd] if vd is not None else [])
     cands = [v for i, v in enumerate(cands) if v not in cands[:i] and (v is None or v < nv - 1)]
 
-    def xcount(v):
+    class _Lost(Exception):
+        pass
+
+    # The choice is min over (X outputs, index in cands). The candidates are simulated with the
+    # likely winners first (pulse + 2, + 1, + 3, the dsp_xfix pulse, none) so that the bound is
+    # tight early; a run stops once it cannot beat the best (the count only grows), with ties
+    # decided by the index in cands, so the result is the same as simulating all in order.
+    rank = {v: i for i, v in enumerate(cands)}
+    pref = [max(ats) + 2, max(ats) + 1, max(ats) + 3, vd, None]
+    order = list(dict.fromkeys([v for v in pref if v in rank] + cands))   # each candidate once
+    best, best_n = None, None
+    for v in order:
         sels[rt]["__rst_at"] = at0 if v is None else sorted(set(ats) | {v})
         data = {"configs": {bias: {arr.tn(t): s for t, s in sels.items() if s}}}
         s2, _order, luts = stimuli.config_setup(arr, data, bias)
@@ -605,9 +636,14 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
 
         def tr(_k, _pre, post):
             n[0] += sum(1 for o in arr.border_out if post[o][0] and post[o][1])
-        fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr)
-        return n[0]
-    best = min(cands, key=lambda v: (xcount(v), cands.index(v)))
+            if best_n is not None and (n[0] > best_n or (n[0] == best_n and rank[v] > rank[best])):
+                raise _Lost   # the count only grows: this candidate cannot win any more
+        try:
+            fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr)
+        except _Lost:
+            continue
+        if best_n is None or (n[0], rank[v]) < (best_n, rank[best]):
+            best, best_n = v, n[0]
     sels[rt]["__rst_at"] = at0 if best is None else sorted(set(ats) | {best})
     return best
 

@@ -144,7 +144,7 @@ def fault_weights(nl, g, faults, kinds=("mux",), codes: dict | None = None) -> t
         stat["mapped" if hit else "unmapped"] += 1
         stat["carry"] += any(is_ci(i) for i in hit)
         stat["ensr"] += "ensr" in kinds and any(ENSR_RE.match(i[1]) for i in hit if not is_ci(i))
-        for i in hit:
+        for i in sorted(hit):   # sorted: a set's order follows the string hash seed (per process)
             wm[i] += 1 / len(hit)
     w = {}
     for i, v in wm.items():
@@ -189,7 +189,7 @@ def _dict_weights(nl, g, faults, kinds, codes: dict) -> tuple[dict, dict]:
         stat["carry"] += any(is_ci(i) for i in hit)
         stat["ensr"] += "ensr" in kinds and any(ENSR_RE.match(i[1]) for i in hit if not is_ci(i))
         used = False
-        for i in hit:
+        for i in sorted(hit):   # as fault_weights: independent of the string hash seed
             share = 1 / len(hit)
             if is_ci(i):
                 w[(i, 1)] += share
@@ -232,6 +232,23 @@ def _clone(c):
     return n
 
 
+def _python_cfg(nc):
+    """A Python Cfg with the state of NativeCfg nc (selects in their order, observed and cut
+    nets, every attribute the backbone set), for _clone."""
+    r = nc._r
+    if r.saved_depth():
+        raise RuntimeError("pack: native backbone left an observed-set save open")
+    c = fr.Cfg.__new__(fr.Cfg)
+    skip = {"_r", "_nid", "_names", "sel", "_open_src", "_om_src", "_om"}
+    c.__dict__.update({k: v for k, v in nc.__dict__.items() if k not in skip})
+    c.sel = dict(nc.sel)
+    names = nc._names
+    c.obs = {names[j] for j in r.obs_list()}
+    c.cut = {names[j] for j in r.cut_list()}
+    c._obs_saved = []
+    return c
+
+
 _JOB = None   # (graph, open work, targets, kinds) for the forked workers
 
 
@@ -239,13 +256,21 @@ def _candidates(bias: int):
     """Routes of the targets, each alone on the backbone of config `bias` (pure Python Cfg:
     it can be copied)."""
     g, open_work, targets, kinds = _JOB
-    base = fr.Cfg(g)
-    base.bias, base._open_work = bias, open_work
-    if fr.opt("jitter") and fr.opt("packjit"):   # observe.py: build_config's route costs (opt-in:
-        # measured a loss, unplaced candidates fall back to the greedy cover, which does better)
-        from fabtest.patterns.config import observe
-        observe.set_jitter(g, base, bias)
-    fr.backbone(base, bias)
+    packjit = fr.opt("jitter") and fr.opt("packjit")
+    r = None if packjit else fr._native_router(g)
+    if r is not None:   # the backbone on the native router (same steps), then a Python copy
+        nb = fr.NativeCfg(g, r)
+        nb.bias, nb._open_work = bias, open_work
+        fr.backbone(nb, bias)
+        base = _python_cfg(nb)
+    else:
+        base = fr.Cfg(g)
+        base.bias, base._open_work = bias, open_work
+        if packjit:   # observe.py: build_config's route costs (opt-in:
+            # measured a loss, unplaced candidates fall back to the greedy cover, which does better)
+            from fabtest.patterns.config import observe
+            observe.set_jitter(g, base, bias)
+        fr.backbone(base, bias)
     fr._ctrl(base)
     cn = g.arr.canon
     out = {}
@@ -440,6 +465,7 @@ def pack(arr: fabric.Array, prior: list, nl, faults: list, K: int, time_limit: f
               f"{extra}, {len(targets)} target codes ({time.time() - t0:.0f} s)", flush=True)
     idx0 = len(prior) if bias0 is None else bias0
     _JOB = (g, open_work, targets, tuple(kinds))
+    fr._native_router(g)   # built once before the fork (the workers' backbones), or None
     cand = {}
     with mp.get_context("fork").Pool(min(jobs, K)) as pool:   # imap: cand in bias order, so the
         for bias, out in pool.imap(_candidates, range(idx0, idx0 + K)):   # greedy's ties do not follow worker timing

@@ -210,14 +210,39 @@ def build_stim(ff, data: dict, c: int):
     return st
 
 
-def build_stims(ff, cfg_path: Path, only: list[int] | None = None, quiet: bool = False) -> list:
-    """Clocked chain stimuli of a config set; only: these config indices."""
+_STIM_JOB = None
+
+
+def _stim_one(c: int):
+    ff, data = _STIM_JOB
+    return build_stim(ff, data, c)
+
+
+def build_stims_at(ff, data: dict, cs: list[int], jobs: int = 1) -> list:
+    """[build_stim(ff, data, c) for c in cs], in order. jobs > 1: the stimuli not in the cache
+    are built in forked workers (main process only; each writes the cache file, the result is
+    the same as built here)."""
+    import multiprocessing as mp
+    miss = [c for c in cs if (p := _stim_cache(ff, data, c)) is None or not p.exists()]
+    if jobs <= 1 or len(miss) <= 1 or mp.parent_process() is not None:
+        return [build_stim(ff, data, c) for c in cs]
+    global _STIM_JOB
+    _STIM_JOB = (ff, data)
+    try:
+        with mp.get_context("fork").Pool(min(jobs, len(miss))) as pool:
+            built = dict(zip(miss, pool.map(_stim_one, miss, chunksize=1)))
+    finally:
+        _STIM_JOB = None
+    return [built[c] if c in built else build_stim(ff, data, c) for c in cs]
+
+
+def build_stims(ff, cfg_path: Path, only: list[int] | None = None, quiet: bool = False,
+                jobs: int = 1) -> list:
+    """Clocked chain stimuli of a config set; only: these config indices; jobs: see build_stims_at."""
     data = json.loads(Path(cfg_path).read_text())
-    stims = []
-    for c in range(len(data["configs"])):
-        if only is not None and c not in only:
-            continue
-        stims.append(build_stim(ff, data, c))
-        if not quiet:
-            print(f"  FF{c:02d}: {int(stims[-1].sample.sum())} samples", flush=True)
+    cs = [c for c in range(len(data["configs"])) if only is None or c in only]
+    stims = build_stims_at(ff, data, cs, jobs)
+    if not quiet:
+        for c, st in zip(cs, stims):
+            print(f"  FF{c:02d}: {int(st.sample.sum())} samples", flush=True)
     return stims

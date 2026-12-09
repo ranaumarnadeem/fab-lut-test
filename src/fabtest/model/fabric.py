@@ -253,24 +253,26 @@ class Array:
         names = sorted(d)
         idx = {n: j for j, n in enumerate(names)}
         lg = loop_graph([[idx[p] for p in d[n] if p in idx] for n in names])
-        muxes = []   # (tile, mux, model, index of its output net)
+        # mux output net index -> [(fan_in, tile name, mux, tile, index, input net indices)]; an
+        # input's index is None for a constant or a net outside the graph (never in a loop)
+        by_net: dict = {}
         for t in self.tiles:
+            tn = self.tn(t)
             for o in self.real(t):
+                if (t, o) in pinned:
+                    continue
                 m = self.MT(t)[o]
                 j = idx.get(self.canon(t, m.net))
                 if j is not None:
-                    muxes.append((t, o, m, j))
+                    src = [None if s.kind == "const" else idx.get(self.canon(t, s.net)) for s in m.inputs]
+                    by_net.setdefault(j, []).append((m.fan_in, tn, o, t, j, src))
         for _ in range(max_moves):
             comp = set(lg.first_cycle())
             if not comp:
                 return log
-            cand = []
-            for t, o, m, j in muxes:
-                if j not in comp or (t, o) in pinned:
-                    continue
-                s = m.inputs[sels[t][o]]
-                if s.kind != "const" and idx.get(self.canon(t, s.net)) in comp and moves.get((t, o), 0) < m.fan_in - 1:
-                    cand.append((m.fan_in, self.tn(t), o, t, j))
+            # only the loop's own muxes; min() over unique tuples, so the scan order does not matter
+            cand = [(fan, tn, o, t, j) for jj in comp for fan, tn, o, t, j, src in by_net.get(jj, ())
+                    if src[sels[t][o]] in comp and moves.get((t, o), 0) < fan - 1]
             if not cand:
                 raise SystemExit(f"array loop {sorted(names[j] for j in comp)[:6]} has no movable mux")
             _, _, o, t, j = min(cand)
@@ -319,6 +321,30 @@ def work_items_m(m, k: int) -> set:
 
 GRADE_CHUNK = 1500   # muxes per pass: the lane vectors are (chunk + 1) x samples bits wide
 
+_CHUNK_JOB = None   # (function, arguments) for the forked chunk workers
+
+
+def _chunk_one(chunk):
+    fn, args = _CHUNK_JOB
+    return fn(*args[:2], chunk, *args[2:])
+
+
+def chunk_map(fn, arr, sels, chunks: list, *rest) -> list:
+    """[fn(arr, sels, chunk, *rest) for chunk in chunks], in order. FABTEST_GRADE_JOBS=N (> 1):
+    the chunks in N forked workers (main process only: a pool worker cannot start one)."""
+    global _CHUNK_JOB
+    import multiprocessing as mp
+    import os
+    jobs = int(os.environ.get("FABTEST_GRADE_JOBS", "1") or 1)
+    if jobs <= 1 or len(chunks) <= 1 or mp.parent_process() is not None:
+        return [fn(arr, sels, c, *rest) for c in chunks]
+    _CHUNK_JOB = (fn, (arr, sels, *rest))
+    try:
+        with mp.get_context("fork").Pool(min(jobs, len(chunks))) as pool:
+            return pool.map(_chunk_one, chunks)
+    finally:
+        _CHUNK_JOB = None
+
 
 def grade(arr: Array, sels: dict, only: list | None = None) -> dict:
     """grade_chunk over chunks of at most GRADE_CHUNK muxes (memory)."""
@@ -327,8 +353,9 @@ def grade(arr: Array, sels: dict, only: list | None = None) -> dict:
     muxes = [(t, o) for t in arr.tiles for o, m in arr.MT(t).items() if arr.canon(t, m.net) in vals] \
         if only is None else only
     shown = {}
-    for c0 in range(0, len(muxes), GRADE_CHUNK):
-        shown.update(grade_chunk(arr, sels, muxes[c0:c0 + GRADE_CHUNK], ops))
+    chunks = [muxes[c0:c0 + GRADE_CHUNK] for c0 in range(0, len(muxes), GRADE_CHUNK)]
+    for part in chunk_map(grade_chunk, arr, sels, chunks, ops):
+        shown.update(part)
     return shown
 
 
@@ -421,6 +448,68 @@ def _lut3(tt: int, ins: list[tuple[int, int]]) -> tuple[int, int]:
     return (b, 1 - b)
 
 
+_SEQ_GEN: dict = {}
+
+
+def _seq_gen(ops: list, unknown: set, flop_of: dict):
+    """seq_expected's combinational step as one generated function (the same operations in the
+    same order as the interpreted loop, without its per-op dispatch); cached by the ops.
+    Returns (function, constants) or None for an op it does not know."""
+    import hashlib
+    import pickle
+    key = hashlib.sha1(pickle.dumps((ops, sorted(unknown)), protocol=4)).hexdigest()
+    hit = _SEQ_GEN.get(key)
+    if hit is not None:
+        return hit
+    K: list = []
+
+    def k(x):
+        K.append(x)
+        return f"K[{len(K) - 1}]"
+    lines = ["def _step(v, K, mc, q, F, M, Q, L3):"]
+    for n, op, a in ops:
+        N = repr(n)
+        if op == "n":
+            lines.append(f" v[{N}] = v[{a!r}][::-1]")
+        elif op == "Q":
+            lines.append(f" v[{N}] = Q({k(a)})")
+        elif op == "F":
+            lines.append(f" v[{N}] = F(v, {k(a)})")
+        elif op == "M":
+            lines.append(f" v[{N}] = M(v, mc, {k(a)})")
+        elif op == "q":
+            lines.append(f" v[{N}] = q[{k(flop_of[n])}]")
+        elif op == "b":
+            lines.append(f" v[{N}] = v[{a!r}]")
+        elif op == "c":
+            val = (1, 1) if n in unknown else (1, 0) if a else (0, 1)
+            lines.append(f" v[{N}] = {val!r}")
+        elif op == "l":
+            lines.append(f" v[{N}] = L3({a[1]!r}, [{', '.join(f'v[{p!r}]' for p in a[0])}])")
+        elif op == "x":
+            lines.append(f" h, l = v[{a[0]!r}]")
+            for p in a[1:]:
+                lines.append(f" h2, l2 = v[{p!r}]")
+                lines.append(" h, l = (h & l2) | (l & h2), (h & h2) | (l & l2)")
+            lines.append(f" v[{N}] = (h, l)")
+        elif op == "m":
+            lines.append(f" (h1, l1), (h2, l2), (h3, l3) = v[{a[0]!r}], v[{a[1]!r}], v[{a[2]!r}]")
+            lines.append(f" v[{N}] = ((h1 & h2) | (h1 & h3) | (h2 & h3), (l1 & l2) | (l1 & l3) | (l2 & l3))")
+        elif op == "s":
+            lines.append(f" (ha, la), (hb, lb), (hs, ls) = v[{a[0]!r}], v[{a[1]!r}], v[{a[2]!r}]")
+            lines.append(f" v[{N}] = (1, 1) if hs and ls else ((hs & hb) | (ls & ha), (hs & lb) | (ls & la))")
+        else:
+            return None
+    if len(lines) == 1:
+        lines.append(" pass")
+    ns: dict = {}
+    exec(compile("\n".join(lines), "<seq_expected step>", "exec"), ns)
+    if len(_SEQ_GEN) >= 8:
+        _SEQ_GEN.pop(next(iter(_SEQ_GEN)))
+    hit = _SEQ_GEN[key] = (ns["_step"], K)
+    return hit
+
+
 def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                  luts: dict | None = None, partial: bool = False, trace=None) -> tuple[list[int], list[str]]:
     """Clocked array: per vector inputs, UserCLK rising edge, sample.
@@ -488,7 +577,10 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
         for key, st in new.items():
             dst[key].update(st)
 
-    def comb(inp: int):
+    import os as _os
+    gen_mode = _os.environ.get("FABTEST_SEQ_GEN", "1")
+
+    def comb_ref(inp: int):
         v = {}
         for j, n in enumerate(arr.border_in):
             b = (inp >> j) & 1
@@ -537,6 +629,42 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                 (ha, la), (hb, lb), (hs, ls) = (v[p] for p in a)
                 # X select: X (at least as pessimistic as the gates)
                 v[n] = (1, 1) if hs and ls else ((hs & hb) | (ls & ha), (hs & lb) | (ls & la))
+        return v
+
+    def comb_F(v, a):
+        t, port, k = a[1]
+        adr = [v[p] for p in a[0][1:]]
+        return (1, 1) if any(h and l for h, l in adr) else \
+            mem[t][sum(h << i for i, (h, _) in enumerate(adr))][k]
+
+    def comb_M(v, mc, a):
+        key = tuple(a[0])
+        if key in dmode and key not in mc:
+            mc[key] = dst[key]["acc"] if dmode[key][0] & 32 else dsp_sum(key, v)
+        elif key not in mc:
+            iv = [v[p] for p in key]
+            mc[key] = [(1, 1)] * 20 if any(h and l for h, l in iv) else \
+                [(q_, 1 - q_) for q_ in _muladd([h for h, _ in iv], 1)]
+        return mc[key][a[1]]
+
+    def comb_Q(a):
+        k, i = a[1]
+        return ireg[(k, i)] if (k, i) in ireg else bst[k]["q"][i]
+
+    gen = _seq_gen(ops, unknown, flop_of) if gen_mode != "0" else None
+
+    def comb(inp: int):
+        if gen is None:
+            return comb_ref(inp)
+        v = {}
+        for j, n in enumerate(arr.border_in):
+            b = (inp >> j) & 1
+            v[n] = (b, 1 - b)
+        v["GND"] = (0, 1)
+        v["XU"] = (1, 1)
+        gen[0](v, gen[1], {}, q, comb_F, comb_M, comb_Q, _lut3)
+        if gen_mode == "check" and v != comb_ref(inp):
+            raise SystemExit("fabtest: generated seq_expected step differs from the interpreted one")
         return v
 
     rf = getattr(arr, "rf_pins", {})
