@@ -8,11 +8,13 @@
 // (sel), the observed nets (obs, with a save / restore stack for point-to-point routes),
 // the cut nets (constant LUT outputs: no input -> output edge) and the open-work costs.
 // Every method follows the Python one it replaces step for step (same visiting order).
+// Per-net and per-mux lists are flat arrays with offsets (cache locality).
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <cstdint>
-#include <queue>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -20,26 +22,41 @@ namespace py = pybind11;
 using Edge = std::pair<int32_t, double>;
 using Code = std::pair<int32_t, int32_t>;
 
+// rows[0], rows[1], ... in one array; row i is v[off[i] .. off[i + 1])
+template <class T> struct Rows {
+    std::vector<int32_t> off{0};
+    std::vector<T> v;
+    Rows() = default;
+    explicit Rows(const std::vector<std::vector<T>>& rows) {
+        off.reserve(rows.size() + 1);
+        for (auto& r : rows) {
+            v.insert(v.end(), r.begin(), r.end());
+            off.push_back((int32_t)v.size());
+        }
+    }
+    int32_t size(int32_t i) const { return off[i + 1] - off[i]; }
+    const T* begin(int32_t i) const { return v.data() + off[i]; }
+    const T* end(int32_t i) const { return v.data() + off[i + 1]; }
+};
+
 class Router {
 public:
     Router(int32_t n, std::vector<std::vector<Edge>> fixed, std::vector<std::vector<int32_t>> fixed_pred,
            std::vector<std::vector<Code>> readers, std::vector<int32_t> net_of, std::vector<int32_t> mux_of,
            std::vector<std::vector<int32_t>> src)
-        : n_(n), fixed_(std::move(fixed)), fixed_pred_(std::move(fixed_pred)), readers_(std::move(readers)),
-          net_of_(std::move(net_of)), mux_of_(std::move(mux_of)), src_(std::move(src)) {
-        if ((int32_t)fixed_.size() != n_ || (int32_t)fixed_pred_.size() != n_ || (int32_t)readers_.size() != n_ ||
-            (int32_t)mux_of_.size() != n_)
+        : n_(n), fixed_(fixed), fixed_pred_(fixed_pred), readers_(readers), net_of_(std::move(net_of)),
+          mux_of_(std::move(mux_of)), src_(src) {
+        if ((int32_t)fixed.size() != n_ || (int32_t)fixed_pred.size() != n_ || (int32_t)readers.size() != n_ ||
+            (int32_t)mux_of_.size() != n_ || src.size() != net_of_.size())
             throw py::value_error("Router: per-net tables must have n entries");
         m_ = (int32_t)net_of_.size();
         sel_.assign(m_, -1);
         obs_.assign(n_, 0);
         cut_.assign(n_, 0);
         open_mux_.assign(m_, 0);
-        open_code_.resize(m_);
-        for (int32_t i = 0; i < m_; ++i) open_code_[i].assign(src_[i].size(), 0);
+        open_code_.assign(src_.v.size(), 0);
         seen_.assign(n_, 0);
-        dist_.assign(n_, kInf);
-        prev_.assign(n_, Prev{-1, -1, -1});
+        node_.assign(n_, Node{kInf, -1, -1, -1});
     }
 
     // ---------------------------------------------------------------- state
@@ -48,7 +65,7 @@ public:
         std::fill(obs_.begin(), obs_.end(), 0);
         std::fill(cut_.begin(), cut_.end(), 0);
         std::fill(open_mux_.begin(), open_mux_.end(), 0);
-        for (auto& c : open_code_) std::fill(c.begin(), c.end(), 0);
+        std::fill(open_code_.begin(), open_code_.end(), 0);
         saved_.clear();
         last_end_ = -1;
     }
@@ -74,9 +91,12 @@ public:
     void add_cut(int32_t v) { if (v >= 0 && v < n_) cut_[v] = 1; }
     void del_cut(int32_t v) { if (v >= 0 && v < n_) cut_[v] = 0; }
     void set_open(const std::vector<Code>& codes, const std::vector<int32_t>& muxes) {
-        for (auto& c : open_code_) std::fill(c.begin(), c.end(), 0);
+        std::fill(open_code_.begin(), open_code_.end(), 0);
         std::fill(open_mux_.begin(), open_mux_.end(), 0);
-        for (auto& [i, k] : codes) open_code_.at(i).at(k) = 1;
+        for (auto& [i, k] : codes) {
+            if (i < 0 || i >= m_ || k < 0 || k >= src_.size(i)) throw py::index_error("Router.set_open: no such code");
+            open_code_[src_.off[i] + k] = 1;
+        }
         for (int32_t i : muxes) open_mux_.at(i) = 1;
     }
     int32_t last_end() const { return last_end_; }
@@ -97,7 +117,8 @@ public:
     // route / mark. An empty list: none (the default).
     void set_loop(const std::vector<std::vector<int32_t>>& e) {
         if (!e.empty() && (int32_t)e.size() != n_) throw py::value_error("Router.set_loop: n entries");
-        loop_ = e;
+        loop_ = Rows<int32_t>(e);
+        has_loop_ = !e.empty();
     }
     // Cfg._jit (route --opt jitter=N): a per-config cost added to every free mux in route;
     // an empty list: none (the default)
@@ -111,25 +132,26 @@ public:
         if (!c.empty()) {
             if ((int32_t)c.size() != m_) throw py::value_error("Router.set_codecost: m entries");
             for (int32_t i = 0; i < m_; ++i)
-                if (c[i].size() != src_[i].size()) throw py::value_error("Router.set_codecost: fan-in entries");
+                if ((int32_t)c[i].size() != src_.size(i)) throw py::value_error("Router.set_codecost: fan-in entries");
         }
-        cc_ = c;
+        cc_ = Rows<double>(c).v;   // indexed as src_
     }
 
     // ---------------------------------------------------------------- searches
     // Cfg._mark: every predecessor of v (fixed, or the selected source of v's mux) observed
     void mark(int32_t v) {
         if (v < 0 || v >= n_) return;
-        std::vector<int32_t> stack{v};
+        auto& stack = stack_;
+        stack.assign(1, v);
         while (!stack.empty()) {
             int32_t x = stack.back();
             stack.pop_back();
             if (!cut_[x])
-                for (int32_t p : fixed_pred_[x])
-                    if (!obs_[p]) { obs_[p] = 1; stack.push_back(p); }
+                for (const int32_t* p = fixed_pred_.begin(x); p != fixed_pred_.end(x); ++p)
+                    if (!obs_[*p]) { obs_[*p] = 1; stack.push_back(*p); }
             int32_t i = mux_of_[x];
             if (i >= 0 && sel_[i] >= 0) {
-                int32_t p = src_[i][sel_[i]];
+                int32_t p = src_.begin(i)[sel_[i]];
                 if (p >= 0 && !obs_[p]) { obs_[p] = 1; stack.push_back(p); }
             }
         }
@@ -141,27 +163,28 @@ public:
         ++epoch_;
         seen_[a] = epoch_;
         int64_t nseen = 1;
-        std::vector<int32_t> stack{a};
+        auto& stack = stack_;
+        stack.assign(1, a);
         while (!stack.empty()) {
             int32_t v = stack.back();
             stack.pop_back();
             if (v == b) return true;
             if (cap && nseen > cap) return false;
-            for (auto& [t, c] : fixed_[v]) {
-                (void)c;
+            for (const Edge* e = fixed_.begin(v); e != fixed_.end(v); ++e) {
+                int32_t t = e->first;
                 if (cut_[t] || seen_[t] == epoch_) continue;
                 seen_[t] = epoch_; ++nseen; stack.push_back(t);
             }
-            for (auto& [i, k] : readers_[v]) {
-                if (sel_[i] != k) continue;
-                int32_t t = net_of_[i];
+            for (const Code* r = readers_.begin(v); r != readers_.end(v); ++r) {
+                if (sel_[r->first] != r->second) continue;
+                int32_t t = net_of_[r->first];
                 if (seen_[t] == epoch_) continue;
                 seen_[t] = epoch_; ++nseen; stack.push_back(t);
             }
-            if (!loop_.empty())
-                for (int32_t t : loop_[v]) {
-                    if (seen_[t] == epoch_) continue;
-                    seen_[t] = epoch_; ++nseen; stack.push_back(t);
+            if (has_loop_)
+                for (const int32_t* t = loop_.begin(v); t != loop_.end(v); ++t) {
+                    if (seen_[*t] == epoch_) continue;
+                    seen_[*t] = epoch_; ++nseen; stack.push_back(*t);
                 }
         }
         return false;
@@ -173,13 +196,14 @@ public:
         if (a < 0 || a >= n_) return out;
         ++epoch_;
         seen_[a] = epoch_;
-        std::vector<int32_t> stack{a};
-        prev_[a].node = -1;
+        auto& stack = stack_;
+        stack.assign(1, a);
+        node_[a].node = -1;
         while (!stack.empty()) {
             int32_t v = stack.back();
             stack.pop_back();
             if (v == b) {
-                for (int32_t x = v; x >= 0; x = prev_[x].node) {
+                for (int32_t x = v; x >= 0; x = node_[x].node) {
                     int32_t i = mux_of_[x];
                     if (i >= 0 && sel_[i] >= 0) out.push_back(i);
                     if (x == a) break;
@@ -188,11 +212,12 @@ public:
             }
             auto visit = [&](int32_t t) {
                 if (seen_[t] == epoch_) return;
-                seen_[t] = epoch_; prev_[t].node = v; stack.push_back(t);
+                seen_[t] = epoch_; node_[t].node = v; stack.push_back(t);
             };
-            for (auto& [t, c] : fixed_[v]) { (void)c; if (!cut_[t]) visit(t); }
-            for (auto& [i, k] : readers_[v]) if (sel_[i] == k) visit(net_of_[i]);
-            if (!loop_.empty()) for (int32_t t : loop_[v]) visit(t);
+            for (const Edge* e = fixed_.begin(v); e != fixed_.end(v); ++e) if (!cut_[e->first]) visit(e->first);
+            for (const Code* r = readers_.begin(v); r != readers_.end(v); ++r)
+                if (sel_[r->first] == r->second) visit(net_of_[r->first]);
+            if (has_loop_) for (const int32_t* t = loop_.begin(v); t != loop_.end(v); ++t) visit(*t);
         }
         return out;
     }
@@ -203,41 +228,44 @@ public:
     py::object route(int32_t start, const std::vector<Code>& banned_list, int64_t cap, bool wires_only, bool use_open,
                      bool cutfix) {
         if (start < 0 || start >= n_) return py::none();
-        for (int32_t v : touched_) { dist_[v] = kInf; prev_[v] = Prev{-1, -1, -1}; }
+        for (int32_t v : touched_) node_[v] = Node{kInf, -1, -1, -1};
         touched_.clear();
-        std::vector<char> banned_mux;   // banned is tiny: linear scan per mux
-        using QE = std::pair<double, int32_t>;
-        std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
-        dist_[start] = 0.0; touched_.push_back(start);
-        pq.push({0.0, start});
+        auto& pq = pq_;   // a binary heap, least (distance, net) first (std::priority_queue's steps)
+        const std::greater<QE> after;
+        pq.clear();
+        node_[start].dist = 0.0; touched_.push_back(start);
+        pq.push_back({0.0, start});
         int64_t pops = 0;
         while (!pq.empty()) {
-            auto [d, v] = pq.top();
-            pq.pop();
-            if (d > dist_[v]) continue;
+            auto [d, v] = pq.front();
+            std::pop_heap(pq.begin(), pq.end(), after);
+            pq.pop_back();
+            if (d > node_[v].dist) continue;
             ++pops;
             if (cap && pops > cap) return py::none();
             if (v != start && obs_[v]) {
                 last_end_ = v;
                 py::list path;
                 std::vector<Code> rev;
-                for (int32_t x = v; x != start; x = prev_[x].node)
-                    if (prev_[x].mux >= 0) rev.push_back({prev_[x].mux, prev_[x].k});
+                for (int32_t x = v; x != start; x = node_[x].node)
+                    if (node_[x].mux >= 0) rev.push_back({node_[x].mux, node_[x].k});
                 for (auto it = rev.rbegin(); it != rev.rend(); ++it) path.append(py::make_tuple(it->first, it->second));
                 return std::move(path);
             }
             auto relax = [&](int32_t t, double c, int32_t mux, int32_t k) {
                 double nd = d + c;
-                if (nd < dist_[t]) {
-                    if (dist_[t] == kInf) touched_.push_back(t);
-                    dist_[t] = nd;
-                    prev_[t] = Prev{v, mux, k};
-                    pq.push({nd, t});
+                Node& x = node_[t];
+                if (nd < x.dist) {
+                    if (x.dist == kInf) touched_.push_back(t);
+                    x = Node{nd, v, mux, k};
+                    pq.push_back({nd, t});
+                    std::push_heap(pq.begin(), pq.end(), after);
                 }
             };
-            for (auto& [t, c] : fixed_[v])
-                if (!(wires_only && c > 0) && !(cutfix && cut_[t])) relax(t, c, -1, -1);
-            for (auto& [i, k] : readers_[v]) {
+            for (const Edge* e = fixed_.begin(v); e != fixed_.end(v); ++e)
+                if (!(wires_only && e->second > 0) && !(cutfix && cut_[e->first])) relax(e->first, e->second, -1, -1);
+            for (const Code* r = readers_.begin(v); r != readers_.end(v); ++r) {
+                const int32_t i = r->first, k = r->second;
                 bool is_banned = false;
                 for (auto& bk : banned_list) if (bk.first == i && bk.second == k) { is_banned = true; break; }
                 if (is_banned) continue;
@@ -245,10 +273,10 @@ public:
                     if (sel_[i] == k) relax(net_of_[i], 0.0, -1, -1);
                 } else {
                     double c = 1.0;
-                    if (use_open && open_code_[i][k]) c = 0.4;
+                    if (use_open && open_code_[src_.off[i] + k]) c = 0.4;
                     else if (use_open && open_mux_[i]) c = 4.0;
                     if (!jit_.empty()) c += jit_[i];
-                    if (!cc_.empty()) c += cc_[i][k];
+                    if (!cc_.empty()) c += cc_[src_.off[i] + k];
                     relax(net_of_[i], c, i, k);
                 }
             }
@@ -257,26 +285,28 @@ public:
     }
 
 private:
-    struct Prev { int32_t node, mux, k; };
+    struct Node { double dist; int32_t node, mux, k; };   // route: distance and predecessor
+    using QE = std::pair<double, int32_t>;
     static constexpr double kInf = 1e18;
     int32_t n_, m_;
-    std::vector<std::vector<Edge>> fixed_;
-    std::vector<std::vector<int32_t>> fixed_pred_;
-    std::vector<std::vector<Code>> readers_;
+    Rows<Edge> fixed_;
+    Rows<int32_t> fixed_pred_;
+    Rows<Code> readers_;
     std::vector<int32_t> net_of_, mux_of_;
-    std::vector<std::vector<int32_t>> src_;
-    std::vector<std::vector<int32_t>> loop_;
+    Rows<int32_t> src_;
+    Rows<int32_t> loop_;
+    bool has_loop_ = false;
     std::vector<double> jit_;
-    std::vector<std::vector<double>> cc_;
+    std::vector<double> cc_;
     std::vector<int32_t> sel_;
     std::vector<char> obs_, cut_, open_mux_;
-    std::vector<std::vector<char>> open_code_;
+    std::vector<char> open_code_;   // indexed as src_
     std::vector<std::vector<char>> saved_;
     std::vector<uint32_t> seen_;
     uint32_t epoch_ = 0;
-    std::vector<double> dist_;
-    std::vector<Prev> prev_;
-    std::vector<int32_t> touched_;
+    std::vector<Node> node_;
+    std::vector<int32_t> touched_, stack_;
+    std::vector<QE> pq_;
     int32_t last_end_ = -1;
 };
 
