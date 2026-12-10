@@ -6,10 +6,17 @@
 // sim/graph.tarjan (roots in index order, successors in list order) and returns the first
 // strongly connected component that is a loop (more than one node, or a self loop), so
 // the Python and native paths pick the same loop and make the same move.
+//
+// next_move() also picks the mux to move: of the muxes whose output is in that loop, whose
+// selected input is in it too and which have codes left, the one with the smallest rank (the
+// caller ranks by (fan-in, tile name, mux name), the order break_loops takes its min over).
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <utility>
 #include <vector>
 
 namespace py = pybind11;
@@ -55,65 +62,152 @@ public:
     }
 
     // first loop SCC in Tarjan emission order, empty if the graph is loop-free
-    std::vector<int32_t> first_cycle() const {
-        std::vector<int32_t> index(n_, -1), low(n_, 0);
-        std::vector<char> on(n_, 0);
-        std::vector<int32_t> stack;
-        struct Frame { int32_t v; size_t it; };
-        std::vector<Frame> work;
+    std::vector<int32_t> first_cycle() {
+        std::vector<int32_t> comp;
+        find_loop(comp);
+        return comp;
+    }
+
+    // The muxes a loop-repair move can take (model/fabric.break_loops): mux m drives node[m], has
+    // fan[m] codes, rank[m] (distinct), the input nodes src[off[m]..off[m+1]) (-1: a constant or
+    // a net outside the graph), the selected code sel[m] (-1: none) and moves[m] moves so far.
+    void set_muxes(const std::vector<int32_t>& node, const std::vector<int32_t>& fan,
+                   const std::vector<int32_t>& rank, const std::vector<int32_t>& off,
+                   const std::vector<int32_t>& src, const std::vector<int32_t>& sel,
+                   const std::vector<int32_t>& moves) {
+        size_t m = node.size();
+        if (fan.size() != m || rank.size() != m || sel.size() != m || moves.size() != m ||
+            off.size() != m + 1 || off[0] != 0 || (size_t)off[m] != src.size())
+            throw py::value_error("LoopGraph.set_muxes: array sizes differ");
+        for (size_t i = 0; i < m; ++i) {
+            if (node[i] < 0 || node[i] >= n_) throw py::value_error("LoopGraph.set_muxes: node out of range");
+            if (off[i + 1] < off[i]) throw py::value_error("LoopGraph.set_muxes: offsets not ascending");
+        }
+        for (int32_t s : src)
+            if (s < -1 || s >= n_) throw py::value_error("LoopGraph.set_muxes: input out of range");
+        mux_node_ = node; mux_fan_ = fan; mux_rank_ = rank; mux_off_ = off; mux_src_ = src;
+        mux_sel_ = sel; mux_moves_ = moves;
+        head_.assign(n_, -1);
+        next_.assign(m, -1);
+        for (size_t i = 0; i < m; ++i) {
+            next_[i] = head_[node[i]];
+            head_[node[i]] = (int32_t)i;
+        }
+    }
+
+    // after a move: mux m now selects code sel and has moved `moves` times
+    void set_mux(int32_t m, int32_t sel, int32_t moves) {
+        if (m < 0 || (size_t)m >= mux_node_.size()) throw py::value_error("LoopGraph.set_mux: mux out of range");
+        mux_sel_[m] = sel;
+        mux_moves_[m] = moves;
+    }
+
+    // (mux, size of the first loop): the mux to move, -1 if the loop has none; size 0 if there is
+    // no loop. Same loop as first_cycle(), then the candidate of the smallest rank.
+    std::pair<int32_t, int32_t> next_move() {
+        std::vector<int32_t> comp;
+        if (!find_loop(comp)) return {-1, 0};
+        if (mark_.size() != (size_t)n_) { mark_.assign(n_, 0); mepoch_ = 0; }
+        if (++mepoch_ == 0) { std::fill(mark_.begin(), mark_.end(), 0); mepoch_ = 1; }
+        for (int32_t v : comp) mark_[v] = mepoch_;
+        int32_t best = -1, best_rank = std::numeric_limits<int32_t>::max();
+        for (int32_t v : comp) {
+            if ((size_t)v >= head_.size()) break;   // no muxes registered
+            for (int32_t m = head_[v]; m >= 0; m = next_[m]) {
+                if (mux_moves_[m] >= mux_fan_[m] - 1) continue;
+                int32_t k = mux_sel_[m], lo = mux_off_[m];
+                if (k < 0 || k >= mux_off_[m + 1] - lo) continue;
+                int32_t s = mux_src_[lo + k];
+                if (s < 0 || mark_[s] != mepoch_) continue;
+                if (mux_rank_[m] < best_rank) { best_rank = mux_rank_[m]; best = m; }
+            }
+        }
+        return {best, (int32_t)comp.size()};
+    }
+
+private:
+    struct Frame { int32_t v; size_t it; };
+
+    // Tarjan with roots in index order; true and the first loop SCC in `out` if there is one.
+    // The per-node state is stamped with an epoch, so a call touches only the nodes it visits.
+    bool find_loop(std::vector<int32_t>& out) {
+        if (tstamp_.size() != (size_t)n_) {
+            tstamp_.assign(n_, 0); tidx_.assign(n_, 0); tlow_.assign(n_, 0); ton_.assign(n_, 0);
+            tepoch_ = 0;
+        }
+        if (++tepoch_ == 0) { std::fill(tstamp_.begin(), tstamp_.end(), 0); tepoch_ = 1; }
+        stack_.clear();
+        work_.clear();
         int32_t counter = 0;
         for (int32_t root = 0; root < n_; ++root) {
-            if (index[root] >= 0) continue;
-            work.push_back({root, 0});
-            index[root] = low[root] = counter++;
-            stack.push_back(root);
-            on[root] = 1;
-            while (!work.empty()) {
-                Frame& f = work.back();
+            if (tstamp_[root] == tepoch_) continue;
+            work_.push_back({root, 0});
+            tstamp_[root] = tepoch_;
+            tidx_[root] = tlow_[root] = counter++;
+            stack_.push_back(root);
+            ton_[root] = 1;
+            while (!work_.empty()) {
+                Frame& f = work_.back();
                 int32_t v = f.v;
                 const auto& sv = succ_[v];
                 bool advanced = false;
                 while (f.it < sv.size()) {
                     int32_t w = sv[f.it++];
-                    if (index[w] < 0) {
-                        index[w] = low[w] = counter++;
-                        stack.push_back(w);
-                        on[w] = 1;
-                        work.push_back({w, 0});   // f may dangle after this: not used again
+                    if (tstamp_[w] != tepoch_) {
+                        tstamp_[w] = tepoch_;
+                        tidx_[w] = tlow_[w] = counter++;
+                        stack_.push_back(w);
+                        ton_[w] = 1;
+                        work_.push_back({w, 0});   // f may dangle after this: not used again
                         advanced = true;
                         break;
                     }
-                    if (on[w] && index[w] < low[v]) low[v] = index[w];
+                    if (ton_[w] && tidx_[w] < tlow_[v]) tlow_[v] = tidx_[w];
                 }
                 if (advanced) continue;
-                work.pop_back();
-                if (!work.empty()) {
-                    int32_t u = work.back().v;
-                    if (low[v] < low[u]) low[u] = low[v];
+                work_.pop_back();
+                if (!work_.empty()) {
+                    int32_t u = work_.back().v;
+                    if (tlow_[v] < tlow_[u]) tlow_[u] = tlow_[v];
                 }
-                if (low[v] == index[v]) {
-                    std::vector<int32_t> comp;
+                if (tlow_[v] == tidx_[v]) {
+                    if (stack_.back() == v) {   // a single node: a loop only if it depends on itself
+                        stack_.pop_back();
+                        ton_[v] = 0;
+                        for (int32_t w : succ_[v])
+                            if (w == v) { out.assign(1, v); return true; }
+                        continue;
+                    }
+                    out.clear();
                     while (true) {
-                        int32_t w = stack.back();
-                        stack.pop_back();
-                        on[w] = 0;
-                        comp.push_back(w);
+                        int32_t w = stack_.back();
+                        stack_.pop_back();
+                        ton_[w] = 0;
+                        out.push_back(w);
                         if (w == v) break;
                     }
-                    if (comp.size() > 1) return comp;
-                    for (int32_t w : succ_[v])
-                        if (w == v) return comp;
+                    return true;
                 }
             }
         }
-        return {};
+        return false;
     }
 
-private:
     std::vector<std::vector<int32_t>> succ_;
     int32_t n_ = 0;
     std::vector<uint32_t> seen_;
     uint32_t epoch_ = 0;
+    // find_loop state
+    std::vector<uint32_t> tstamp_;
+    std::vector<int32_t> tidx_, tlow_, stack_;
+    std::vector<char> ton_;
+    std::vector<Frame> work_;
+    uint32_t tepoch_ = 0;
+    // loop-repair candidates
+    std::vector<int32_t> mux_node_, mux_fan_, mux_rank_, mux_off_, mux_src_, mux_sel_, mux_moves_;
+    std::vector<int32_t> head_, next_;
+    std::vector<uint32_t> mark_;
+    uint32_t mepoch_ = 0;
 };
 
 void init_router(py::module_& m);
@@ -127,5 +221,8 @@ PYBIND11_MODULE(_native, m) {
         .def("first_cycle", &LoopGraph::first_cycle)
         .def("reaches_self", &LoopGraph::reaches_self)
         .def("get_succ", &LoopGraph::get_succ)
+        .def("set_muxes", &LoopGraph::set_muxes)
+        .def("set_mux", &LoopGraph::set_mux)
+        .def("next_move", &LoopGraph::next_move)
         .def("__len__", &LoopGraph::size);
 }

@@ -3,7 +3,7 @@
 uses them) finds the same first loop as a full rebuild (fabric.cycles), on the demo with
 v3 config 0 and random mux moves.
 
-  python3 tests/patterns/test_loop_graph.py [--moves 25]
+  python3 tests/patterns/test_loop_graph.py [--moves 25] [--flips 300]
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from common import SETS, demo_work  # noqa: E402
 
 def main() -> None:
     moves = int(sys.argv[sys.argv.index("--moves") + 1]) if "--moves" in sys.argv else 25
+    flips = int(sys.argv[sys.argv.index("--flips") + 1]) if "--flips" in sys.argv else 300
     from fabtest import native, spec
     from fabtest.model.fabric import _deps
     from fabtest.model.generic import GenericFabric
@@ -53,10 +54,41 @@ def main() -> None:
         src = None if s.kind == "const" else idx.get(ff.canon(t, s.net))
         for lg in impl.values():
             lg.set_succ(idx[ff.canon(t, m.net)], [] if src is None else [src])
+    # break_loops on this config: the native next_move, the Python twin and (FABTEST_LOOP_CHECK=1,
+    # per move) the min over the loop's tuples pick the same muxes, so the logs and selects are equal
+    import os
+    for _ in range(flips):   # more random moves, for more loops to repair
+        t, o = rnd.choice(muxes)
+        sels[t][o] = rnd.randrange(ff.MT(t)[o].fan_in)
+    start = {t: dict(s) for t, s in sels.items()}
+    made = {"python": graph.LoopGraph}
+    if native.load() is not None:
+        made["native"] = native.load().LoopGraph
+    orig, results = graph.loop_graph, {}
+    try:
+        for name, cls in made.items():
+            graph.loop_graph = cls
+            if name == "native":
+                os.environ["FABTEST_LOOP_CHECK"] = "1"
+            else:
+                os.environ.pop("FABTEST_LOOP_CHECK", None)
+            cur = {t: dict(s) for t, s in start.items()}
+            results[name] = (ff.break_loops(cur, max_moves=4000), cur)
+    finally:
+        graph.loop_graph = orig
+    repaired = len(next(iter(results.values()))[0])
+    if not repaired:
+        fails.append("break_loops: no loop to repair in the start config")
+    ref = next(iter(results.values()))
+    for name, got in results.items():
+        if got != ref:
+            fails.append(f"break_loops {name}: moves or selects differ from {next(iter(results))}")
+        if ff.cycles(got[1]):
+            fails.append(f"break_loops {name}: loops left")
     for f in fails[:10]:
         print("  FAIL " + f)
     print(f"test_loop_graph: {'pass' if not fails else 'FAIL'} ({moves} moves, {loops} with a loop, "
-          f"{', '.join(impl)})")
+          f"{repaired} repair moves, {', '.join(impl)})")
     sys.exit(1 if fails else 0)
 
 

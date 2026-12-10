@@ -253,11 +253,19 @@ class Array:
         names = sorted(d)
         idx = {n: j for j, n in enumerate(names)}
         lg = loop_graph([[idx[p] for p in d[n] if p in idx] for n in names])
-        # mux output net index -> [(fan_in, tile name, mux, tile, index, input net indices)]; an
-        # input's index is None for a constant or a net outside the graph (never in a loop)
-        by_net: dict = {}
+        # The muxes a move can take, with their input net indices (None, here -1: a constant or a
+        # net outside the graph, never in a loop). LoopGraph.next_move runs the loop search and
+        # picks the movable mux of the smallest rank in the first loop (rank: the order of the min
+        # over (fan-in, tile name, mux name), so the same mux as the min over the loop's tuples).
+        # FABTEST_LOOP_CHECK=1 also takes that min here, per move, and stops if the two differ.
+        import os
+        check = os.environ.get("FABTEST_LOOP_CHECK") == "1"
+        rank = self._mux_rank()
+        by_net: dict = {}   # check only: mux output net index -> [(fan_in, tile name, mux, tile, index, inputs)]
+        info, node_l, fan_l, rank_l, sel_l, src_l, off_l = [], [], [], [], [], [], [0]
         for t in self.tiles:
             tn = self.tn(t)
+            st = sels[t]
             for o in self.real(t):
                 if (t, o) in pinned:
                     continue
@@ -265,17 +273,32 @@ class Array:
                 j = idx.get(self.canon(t, m.net))
                 if j is not None:
                     src = [None if s.kind == "const" else idx.get(self.canon(t, s.net)) for s in m.inputs]
-                    by_net.setdefault(j, []).append((m.fan_in, tn, o, t, j, src))
+                    info.append((t, o, j))
+                    node_l.append(j)
+                    fan_l.append(m.fan_in)
+                    rank_l.append(rank[(t, o)])
+                    sel_l.append(st.get(o, -1))
+                    src_l.extend(-1 if x is None else x for x in src)
+                    off_l.append(len(src_l))
+                    if check:
+                        by_net.setdefault(j, []).append((m.fan_in, tn, o, t, j, src))
+        lg.set_muxes(node_l, fan_l, rank_l, off_l, src_l, sel_l, [0] * len(info))
         for _ in range(max_moves):
-            comp = set(lg.first_cycle())
-            if not comp:
+            mid, ncomp = lg.next_move()
+            if not ncomp:
                 return log
-            # only the loop's own muxes; min() over unique tuples, so the scan order does not matter
-            cand = [(fan, tn, o, t, j) for jj in comp for fan, tn, o, t, j, src in by_net.get(jj, ())
-                    if src[sels[t][o]] in comp and moves.get((t, o), 0) < fan - 1]
-            if not cand:
-                raise SystemExit(f"array loop {sorted(names[j] for j in comp)[:6]} has no movable mux")
-            _, _, o, t, j = min(cand)
+            if check:
+                comp = set(lg.first_cycle())
+                cand = [(fan, tn, o, t, j) for jj in comp for fan, tn, o, t, j, src in by_net.get(jj, ())
+                        if src[sels[t][o]] in comp and moves.get((t, o), 0) < fan - 1]
+                want = min(cand)[2:] if cand else None   # (mux, tile, index)
+                got = (info[mid][1], info[mid][0], info[mid][2]) if mid >= 0 else None
+                if want != got or len(comp) != ncomp:
+                    raise SystemExit(f"break_loops: LoopGraph.next_move gives {got} ({ncomp} nets), "
+                                     f"the min over the loop gives {want} ({len(comp)} nets)")
+            if mid < 0:
+                raise SystemExit(f"array loop {sorted(names[j] for j in lg.first_cycle())[:6]} has no movable mux")
+            t, o, j = info[mid]
             old = sels[t][o]
             m = self.MT(t)[o]
             fan = m.fan_in
@@ -285,11 +308,21 @@ class Array:
                 moves[(t, o)] = moves.get((t, o), 0) + 1
             sels[t][o] = k
             moves[(t, o)] = moves.get((t, o), 0) + 1
+            lg.set_mux(mid, k, moves[(t, o)])
             s = m.inputs[k]
             src = None if s.kind == "const" else idx.get(self.canon(t, s.net))
             lg.set_succ(j, [] if src is None else [src])
-            log.append((self.tn(t), o, old, sels[t][o], len(comp)))
+            log.append((self.tn(t), o, old, sels[t][o], ncomp))
         raise SystemExit("array loop breaking did not converge")
+
+    def _mux_rank(self) -> dict:
+        """(tile, mux) -> position in the order of (fan-in, tile name, mux name), over every real
+        mux of the array; (tile name, mux name) is unique, so the order is total. Built once."""
+        r = self.__dict__.get("_bl_rank")
+        if r is None:
+            keys = sorted((self.MT(t)[o].fan_in, self.tn(t), o, t) for t in self.tiles for o in self.real(t))
+            r = self._bl_rank = {(k[3], k[2]): i for i, k in enumerate(keys)}
+        return r
 
     # ------------------------------------------------------------ stimulus
 
