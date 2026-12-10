@@ -6,6 +6,9 @@
 // sim/graph.tarjan (roots in index order, successors in list order) and returns the first
 // strongly connected component that is a loop (more than one node, or a self loop), so
 // the Python and native paths pick the same loop and make the same move.
+// After one node of that loop changes (a repair move), the search is not run from the start:
+// all it did before it reached that node did not read the node's successors, so it goes back
+// to that point and continues (find_loop), with the same result as a new search.
 //
 // next_move() also picks the mux to move: of the muxes whose output is in that loop, whose
 // selected input is in it too and which have codes left, the one with the smallest rank (the
@@ -35,6 +38,8 @@ public:
         for (int32_t w : s)
             if (w < 0 || w >= n_) throw py::value_error("LoopGraph.set_succ: successor out of range");
         succ_[v] = s;
+        if (dirty_ == -1) dirty_ = v;
+        else if (dirty_ != v) dirty_ = -2;   // two nodes changed: the next search starts over
     }
 
     int32_t size() const { return n_; }
@@ -127,25 +132,67 @@ public:
 
 private:
     struct Frame { int32_t v; size_t it; };
+    struct Low { int32_t time, node, old; };   // a lowered low-link; time: nodes found by then
 
-    // Tarjan with roots in index order; true and the first loop SCC in `out` if there is one.
-    // The per-node state is stamped with an epoch, so a call touches only the nodes it visits.
-    bool find_loop(std::vector<int32_t>& out) {
+    void discover(int32_t w, int32_t parent, size_t pit) {
+        tstamp_[w] = tepoch_;
+        tidx_[w] = tlow_[w] = (int32_t)order_.size();
+        order_.push_back(w);
+        parent_[w] = parent;
+        pit_[w] = pit;
+        stack_.push_back(w);
+        ton_[w] = 1;
+        work_.push_back({w, 0});
+    }
+
+    void lower(int32_t v, int32_t to) {
+        if (to < tlow_[v]) {
+            lows_.push_back({(int32_t)order_.size(), v, tlow_[v]});
+            tlow_[v] = to;
+        }
+    }
+
+    void start() {
         if (tstamp_.size() != (size_t)n_) {
             tstamp_.assign(n_, 0); tidx_.assign(n_, 0); tlow_.assign(n_, 0); ton_.assign(n_, 0);
+            parent_.assign(n_, -1); pit_.assign(n_, 0);
             tepoch_ = 0;
         }
         if (++tepoch_ == 0) { std::fill(tstamp_.begin(), tstamp_.end(), 0); tepoch_ = 1; }
         stack_.clear();
         work_.clear();
-        int32_t counter = 0;
-        for (int32_t root = 0; root < n_; ++root) {
-            if (tstamp_[root] == tepoch_) continue;
-            work_.push_back({root, 0});
-            tstamp_[root] = tepoch_;
-            tidx_[root] = tlow_[root] = counter++;
-            stack_.push_back(root);
-            ton_[root] = 1;
+        order_.clear();
+        lows_.clear();
+        root_ = -1;
+    }
+
+    // Back to the moment the last search found node j of the loop it returned (j's successors
+    // are read only from then on). The loop's nodes found before j go back on the stack.
+    void back_to(int32_t j) {
+        const int32_t t = tidx_[j];
+        for (size_t c = t; c < order_.size(); ++c) { tstamp_[order_[c]] = 0; ton_[order_[c]] = 0; }
+        order_.resize(t);
+        while (!lows_.empty() && lows_.back().time > t) {
+            tlow_[lows_.back().node] = lows_.back().old;
+            lows_.pop_back();
+        }
+        for (auto it = loop_.rbegin(); it != loop_.rend(); ++it)   // loop_: newest first
+            if (tidx_[*it] < t) { stack_.push_back(*it); ton_[*it] = 1; }
+        work_.clear();
+        for (int32_t x = j; parent_[x] >= 0; x = parent_[x]) work_.push_back({parent_[x], pit_[x]});
+        std::reverse(work_.begin(), work_.end());
+        root_ = work_.empty() ? j : work_.front().v;
+        discover(j, parent_[j], pit_[j]);
+    }
+
+    // Tarjan with roots in index order; true and the first loop SCC in `out` if there is one.
+    // The per-node state is stamped with an epoch, so a call touches only the nodes it visits.
+    bool find_loop(std::vector<int32_t>& out) {
+        if (dirty_ >= 0 && std::find(loop_.begin(), loop_.end(), dirty_) != loop_.end()) back_to(dirty_);
+        else start();
+        dirty_ = -1;
+        loop_.clear();
+        while (true) {
             while (!work_.empty()) {
                 Frame& f = work_.back();
                 int32_t v = f.v;
@@ -154,43 +201,38 @@ private:
                 while (f.it < sv.size()) {
                     int32_t w = sv[f.it++];
                     if (tstamp_[w] != tepoch_) {
-                        tstamp_[w] = tepoch_;
-                        tidx_[w] = tlow_[w] = counter++;
-                        stack_.push_back(w);
-                        ton_[w] = 1;
-                        work_.push_back({w, 0});   // f may dangle after this: not used again
+                        discover(w, v, f.it);   // f may dangle after this: not used again
                         advanced = true;
                         break;
                     }
-                    if (ton_[w] && tidx_[w] < tlow_[v]) tlow_[v] = tidx_[w];
+                    if (ton_[w]) lower(v, tidx_[w]);
                 }
                 if (advanced) continue;
                 work_.pop_back();
-                if (!work_.empty()) {
-                    int32_t u = work_.back().v;
-                    if (tlow_[v] < tlow_[u]) tlow_[u] = tlow_[v];
-                }
+                if (!work_.empty()) lower(work_.back().v, tlow_[v]);
                 if (tlow_[v] == tidx_[v]) {
                     if (stack_.back() == v) {   // a single node: a loop only if it depends on itself
                         stack_.pop_back();
                         ton_[v] = 0;
                         for (int32_t w : succ_[v])
-                            if (w == v) { out.assign(1, v); return true; }
+                            if (w == v) { loop_.assign(1, v); out = loop_; return true; }
                         continue;
                     }
-                    out.clear();
                     while (true) {
                         int32_t w = stack_.back();
                         stack_.pop_back();
                         ton_[w] = 0;
-                        out.push_back(w);
+                        loop_.push_back(w);
                         if (w == v) break;
                     }
+                    out = loop_;
                     return true;
                 }
             }
+            do { ++root_; } while (root_ < n_ && tstamp_[root_] == tepoch_);
+            if (root_ >= n_) return false;   // loop_ is empty: the next search starts over
+            discover(root_, -1, 0);
         }
-        return false;
     }
 
     std::vector<std::vector<int32_t>> succ_;
@@ -203,6 +245,13 @@ private:
     std::vector<char> ton_;
     std::vector<Frame> work_;
     uint32_t tepoch_ = 0;
+    // to resume it: nodes in the order found, each node's DFS parent and the parent's position
+    // after the edge to it, the lowered low-links, the loop returned, the node changed since
+    // (-1: none, -2: several)
+    std::vector<int32_t> order_, parent_, loop_;
+    std::vector<size_t> pit_;
+    std::vector<Low> lows_;
+    int32_t root_ = -1, dirty_ = -1;
     // loop-repair candidates
     std::vector<int32_t> mux_node_, mux_fan_, mux_rank_, mux_off_, mux_src_, mux_sel_, mux_moves_;
     std::vector<int32_t> head_, next_;

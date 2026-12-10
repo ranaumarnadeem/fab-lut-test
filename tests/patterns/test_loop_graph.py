@@ -16,8 +16,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import SETS, demo_work  # noqa: E402
 
 
+def resumed_search(trials: int = 2000) -> list:
+    """Small random graphs, one node of the loop changed at a time (what a repair move does,
+    where the native search resumes), sometimes another node: the same loop as the Python twin,
+    which always searches from the start, in the same order."""
+    from fabtest import native
+    from fabtest.sim import graph
+    if native.load() is None:
+        return []
+    rnd = random.Random(11)
+    for trial in range(trials):
+        n = rnd.randrange(2, 24)
+
+        def some():
+            return [rnd.randrange(n) for _ in range(rnd.choice((0, 1, 1, 1, 2, 2, 3)))]
+        succ = [some() for _ in range(n)]
+        py, nat = graph.LoopGraph(succ), native.load().LoopGraph(succ)
+        for step in range(40):
+            want, got = py.first_cycle(), nat.first_cycle()
+            if got != want:
+                return [f"resumed search, trial {trial} step {step}: {got}, from the start {want}"]
+            inside = want and rnd.random() < 0.85
+            for _ in range(1 if rnd.random() < 0.9 else 2):
+                v = rnd.choice(want) if inside else rnd.randrange(n)
+                s = some()
+                py.set_succ(v, s)
+                nat.set_succ(v, s)
+    return []
+
+
 def main() -> None:
-    moves = int(sys.argv[sys.argv.index("--moves") + 1]) if "--moves" in sys.argv else 25
+    moves =int(sys.argv[sys.argv.index("--moves") + 1]) if "--moves" in sys.argv else 25
     flips = int(sys.argv[sys.argv.index("--flips") + 1]) if "--flips" in sys.argv else 300
     from fabtest import native, spec
     from fabtest.model.fabric import _deps
@@ -37,7 +66,7 @@ def main() -> None:
         impl["native"] = native.load().LoopGraph(succ)
     muxes = [(t, o) for t in ff.tiles for o in ff.real(t)]
     rnd = random.Random(5)
-    fails, loops = [], 0
+    fails, loops = resumed_search(), 0
     for step in range(moves + 1):
         full = ff.cycles(sels)
         want = full[0] if full else set()
