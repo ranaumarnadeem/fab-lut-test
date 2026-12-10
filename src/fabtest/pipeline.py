@@ -123,6 +123,20 @@ def pass_opts(data: dict) -> dict:
             "chains": data.get("chains") or 2, "opts": {}}
 
 
+def _config_set_text(configs: list, rest: dict, texts: dict) -> str:
+    """json.dumps({"configs": configs, **rest}, indent=0), the text of each config made once and
+    kept in texts: a config is not changed once it is chosen (route_all), and indent=0 text is
+    the same at any depth. rest is not empty."""
+    parts = []
+    for c in configs:
+        hit = texts.get(id(c))
+        if hit is None:
+            hit = texts[id(c)] = (c, json.dumps(c, indent=0))
+        parts.append(hit[1])
+    body = "[\n" + ",\n".join(parts) + "\n]" if parts else "[]"
+    return '{\n"configs": ' + body + ",\n" + json.dumps(rest, indent=0)[2:]
+
+
 def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool = False, ff=None,
           sr_pulse: bool = False, mem_init: bool = False, opts: dict | None = None,
           inherit: bool = False) -> Path:
@@ -159,10 +173,13 @@ def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool 
         popts["opts"] = dict(fr.OPTS)
     t0 = time.time()
 
+    texts: dict = {}
+
     def save(cs, lg, total, left):   # chains: of the last pass (passes: every pass)
-        atomic_write_text(out, json.dumps({"configs": prior + cs, "log": plog + lg, "chains": chains,
-                                           "passes": ppass + [{"configs": len(cs), "chains": chains, **popts}],
-                                           "items": {"total": total, "shown": total - left}}, indent=0))
+        rest = {"log": plog + lg, "chains": chains,
+                "passes": ppass + [{"configs": len(cs), "chains": chains, **popts}],
+                "items": {"total": total, "shown": total - left}}
+        atomic_write_text(out, _config_set_text(prior + cs, rest, texts))
     configs, open_work, total, log, _ = fr.route_all(ff, n_configs, prior=prior or None,
                                                      seed=lambda cfg, b: fr.backbone(cfg, b),
                                                      idx0=len(prior) + int(fr.opt("idx0")), checkpoint=save)
