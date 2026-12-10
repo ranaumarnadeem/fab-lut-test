@@ -837,7 +837,7 @@ const_radius = 2        # a pinned pin takes an existing constant this many tile
 sample = 2000
 seed = 1
 chunk = 2000
-jobs = 4
+jobs = 8                # threads / worker processes (default: 8, the CPU count if lower)
 [bels]
 opaque = []             # BEL or macro modules modelled as X sources (not tested)
 [vectors]
