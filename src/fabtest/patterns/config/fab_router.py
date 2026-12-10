@@ -770,9 +770,9 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
                                             **({"len": opt("vtail_len")} if opt("vtail_len") else {})}
     if getattr(cfg, "rf_proto", None):   # rfproto=1: the protocol pads' values through the pulse
         rf_proto_ini(g.arr, cfg, sels)   # after "__vec": base_vectors reads the marker
-    if g.arr.cycles(sels):
-        moves = g.arr.break_loops(sels, max_moves=getattr(g.arr, "loop_max_moves", 2000),
-                                  pinned=getattr(cfg, "pinned", frozenset()))
+    moves = g.arr.break_loops(sels, max_moves=getattr(g.arr, "loop_max_moves", 2000),
+                              pinned=getattr(cfg, "pinned", frozenset()))
+    if moves:   # break_loops finds the loops itself: no move if there is none
         print(f"    (array check: {len(moves)} loop moves)", flush=True)
     if opt("xpulse"):   # --opt xpulse: second SR pulse with the fewest X outputs (lutmodes, includes dspxfix)
         lutmodes.reg_xpulse(g.arr, sels, bias)

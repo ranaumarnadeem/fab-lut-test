@@ -192,12 +192,24 @@ def t_stale(fails: list) -> None:
             fails.append(f"stale chunks (drop): {old.get('drop')} / {new.get('drop')} -> {got}, want {want}")
 
 
+def t_config_text(fails: list) -> None:
+    from fabtest import pipeline
+    cfgs = [{}, {"X1Y1": {}}, {"X1Y1": {"o": 3, "__ci": ["A", "H"], "__rst_at": [0, 5]}, "X0Y2": {"é\n\"": 1.5}},
+            {"X2Y2": {"__lut": {"A": {"tt": 65535}, "B": True}, "__ini": {"p": []}}}]
+    texts: dict = {}
+    for n in (0, 1, 2, 4, 4):   # a growing set with one cache, as route's checkpoints
+        rest = {"log": [{"gain": n}][:n], "chains": 2, "passes": [{"configs": n, "opts": {}}],
+                "items": {"total": 3, "shown": n}}
+        if pipeline._config_set_text(cfgs[:n], rest, texts) != json.dumps({"configs": cfgs[:n], **rest}, indent=0):
+            fails.append(f"configs.json text: {n} configs differ from json.dumps")
+
+
 def main() -> None:
     fails: list = []
     shutil.rmtree(BASE, ignore_errors=True)
     BASE.mkdir(parents=True)
     w = demo_work()
-    for t in (t_atomic, t_built, t_suite, t_cli, t_stale):
+    for t in (t_atomic, t_built, t_suite, t_cli, t_stale, t_config_text):
         t(fails)
     t_runs(fails, w)
     for f in fails:

@@ -563,7 +563,8 @@ def dsp_xfix(arr, sels: dict, bias: int, margin: int = 1) -> int | None:
                     last[0] = k
                     if k >= len(vecs) - tail:
                         late.add(key)
-        fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr)
+        fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr,
+                            reads=[n for ns in qn.values() for n in ns])
         return last[0], late, len(vecs)
 
     last, late, nv = run()
@@ -639,7 +640,7 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
             if best_n is not None and (n[0] > best_n or (n[0] == best_n and rank[v] > rank[best])):
                 raise _Lost   # the count only grows: this candidate cannot win any more
         try:
-            fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr)
+            fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr, reads=arr.border_out)
         except _Lost:
             continue
         if best_n is None or (n[0], rank[v]) < (best_n, rank[best]):

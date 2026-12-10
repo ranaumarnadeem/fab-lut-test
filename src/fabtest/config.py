@@ -12,7 +12,7 @@
   sample = 2000           # 0: every fault
   seed = 1
   chunk = 2000
-  jobs = 4
+  jobs = 8                # threads / worker processes (default: 8, the CPU count if lower)
   [bels]
   opaque = []             # BEL or macro modules modelled as X sources (not tested)
   [vectors]
@@ -49,7 +49,7 @@ DEMO_TILES = 158
 DEFAULTS = {
     "route": {"max_pop": 3000, "max_reach": 10000, "loop_max_moves": 20000,
               "bram_max_pop": 60000, "const_radius": 2},
-    "faultsim": {"sample": 2000, "seed": 1, "chunk": 2000, "jobs": 4},
+    "faultsim": {"sample": 2000, "seed": 1, "chunk": 2000, "jobs": min(8, os.cpu_count() or 4)},
     "bels": {"opaque": []},
     "vectors": {"random": 54},
     "report": {"exclude": []},

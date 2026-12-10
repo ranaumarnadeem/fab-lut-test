@@ -253,11 +253,19 @@ class Array:
         names = sorted(d)
         idx = {n: j for j, n in enumerate(names)}
         lg = loop_graph([[idx[p] for p in d[n] if p in idx] for n in names])
-        # mux output net index -> [(fan_in, tile name, mux, tile, index, input net indices)]; an
-        # input's index is None for a constant or a net outside the graph (never in a loop)
-        by_net: dict = {}
+        # The muxes a move can take, with their input net indices (None, here -1: a constant or a
+        # net outside the graph, never in a loop). LoopGraph.next_move runs the loop search and
+        # picks the movable mux of the smallest rank in the first loop (rank: the order of the min
+        # over (fan-in, tile name, mux name), so the same mux as the min over the loop's tuples).
+        # FABTEST_LOOP_CHECK=1 also takes that min here, per move, and stops if the two differ.
+        import os
+        check = os.environ.get("FABTEST_LOOP_CHECK") == "1"
+        rank = self._mux_rank()
+        by_net: dict = {}   # check only: mux output net index -> [(fan_in, tile name, mux, tile, index, inputs)]
+        info, node_l, fan_l, rank_l, sel_l, src_l, off_l = [], [], [], [], [], [], [0]
         for t in self.tiles:
             tn = self.tn(t)
+            st = sels[t]
             for o in self.real(t):
                 if (t, o) in pinned:
                     continue
@@ -265,17 +273,32 @@ class Array:
                 j = idx.get(self.canon(t, m.net))
                 if j is not None:
                     src = [None if s.kind == "const" else idx.get(self.canon(t, s.net)) for s in m.inputs]
-                    by_net.setdefault(j, []).append((m.fan_in, tn, o, t, j, src))
+                    info.append((t, o, j))
+                    node_l.append(j)
+                    fan_l.append(m.fan_in)
+                    rank_l.append(rank[(t, o)])
+                    sel_l.append(st.get(o, -1))
+                    src_l.extend(-1 if x is None else x for x in src)
+                    off_l.append(len(src_l))
+                    if check:
+                        by_net.setdefault(j, []).append((m.fan_in, tn, o, t, j, src))
+        lg.set_muxes(node_l, fan_l, rank_l, off_l, src_l, sel_l, [0] * len(info))
         for _ in range(max_moves):
-            comp = set(lg.first_cycle())
-            if not comp:
+            mid, ncomp = lg.next_move()
+            if not ncomp:
                 return log
-            # only the loop's own muxes; min() over unique tuples, so the scan order does not matter
-            cand = [(fan, tn, o, t, j) for jj in comp for fan, tn, o, t, j, src in by_net.get(jj, ())
-                    if src[sels[t][o]] in comp and moves.get((t, o), 0) < fan - 1]
-            if not cand:
-                raise SystemExit(f"array loop {sorted(names[j] for j in comp)[:6]} has no movable mux")
-            _, _, o, t, j = min(cand)
+            if check:
+                comp = set(lg.first_cycle())
+                cand = [(fan, tn, o, t, j) for jj in comp for fan, tn, o, t, j, src in by_net.get(jj, ())
+                        if src[sels[t][o]] in comp and moves.get((t, o), 0) < fan - 1]
+                want = min(cand)[2:] if cand else None   # (mux, tile, index)
+                got = (info[mid][1], info[mid][0], info[mid][2]) if mid >= 0 else None
+                if want != got or len(comp) != ncomp:
+                    raise SystemExit(f"break_loops: LoopGraph.next_move gives {got} ({ncomp} nets), "
+                                     f"the min over the loop gives {want} ({len(comp)} nets)")
+            if mid < 0:
+                raise SystemExit(f"array loop {sorted(names[j] for j in lg.first_cycle())[:6]} has no movable mux")
+            t, o, j = info[mid]
             old = sels[t][o]
             m = self.MT(t)[o]
             fan = m.fan_in
@@ -285,11 +308,21 @@ class Array:
                 moves[(t, o)] = moves.get((t, o), 0) + 1
             sels[t][o] = k
             moves[(t, o)] = moves.get((t, o), 0) + 1
+            lg.set_mux(mid, k, moves[(t, o)])
             s = m.inputs[k]
             src = None if s.kind == "const" else idx.get(self.canon(t, s.net))
             lg.set_succ(j, [] if src is None else [src])
-            log.append((self.tn(t), o, old, sels[t][o], len(comp)))
+            log.append((self.tn(t), o, old, sels[t][o], ncomp))
         raise SystemExit("array loop breaking did not converge")
+
+    def _mux_rank(self) -> dict:
+        """(tile, mux) -> position in the order of (fan-in, tile name, mux name), over every real
+        mux of the array; (tile name, mux name) is unique, so the order is total. Built once."""
+        r = self.__dict__.get("_bl_rank")
+        if r is None:
+            keys = sorted((self.MT(t)[o].fan_in, self.tn(t), o, t) for t in self.tiles for o in self.real(t))
+            r = self._bl_rank = {(k[3], k[2]): i for i, k in enumerate(keys)}
+        return r
 
     # ------------------------------------------------------------ stimulus
 
@@ -451,16 +484,48 @@ def _lut3(tt: int, ins: list[tuple[int, int]]) -> tuple[int, int]:
 _SEQ_GEN: dict = {}
 
 
-def _seq_gen(ops: list, unknown: set, flop_of: dict):
+def _drop_copies(ops: list, need: set, preset: set) -> list:
+    """ops without the wire copies ("b") nobody reads outside the step: the ops that read such a
+    copy read its source instead. A copy stays when its net is in need or is read by a callback
+    (F, M), when it overwrites a preset net, or when its source is not set yet."""
+    called = {p for _n, op, a in ops if op in ("F", "M") for p in a[0]}
+    pos = {n: i for i, (n, _, _) in enumerate(ops)}
+    root: dict = {}
+
+    def r(p):
+        return root.get(p, p)
+    out = []
+    for i, (n, op, a) in enumerate(ops):
+        if op == "b" and n not in preset and (pos[a] < i if a in pos else a in preset):
+            root[n] = r(a)
+            if n in need or n in called:
+                out.append((n, op, root[n]))
+            continue
+        if op in ("b", "n"):
+            a = r(a)
+        elif op in ("x", "m", "s"):
+            a = [r(p) for p in a]
+        elif op == "l":
+            a = ([r(p) for p in a[0]], a[1])
+        out.append((n, op, a))
+    return out
+
+
+def _seq_gen(ops: list, unknown: set, flop_of: dict, need: set | None = None, preset: set = frozenset()):
     """seq_expected's combinational step as one generated function (the same operations in the
     same order as the interpreted loop, without its per-op dispatch); cached by the ops.
+    need: the nets read outside the step; the wire copies of other nets are left out
+    (_drop_copies; preset: the nets set before the step). None: every net.
     Returns (function, constants) or None for an op it does not know."""
     import hashlib
     import pickle
-    key = hashlib.sha1(pickle.dumps((ops, sorted(unknown)), protocol=4)).hexdigest()
+    part = None if need is None else (sorted(need), sorted(preset))
+    key = hashlib.sha1(pickle.dumps((ops, sorted(unknown), part), protocol=4)).hexdigest()
     hit = _SEQ_GEN.get(key)
     if hit is not None:
         return hit
+    if need is not None:
+        ops = _drop_copies(ops, need, preset)
     K: list = []
 
     def k(x):
@@ -511,7 +576,8 @@ def _seq_gen(ops: list, unknown: set, flop_of: dict):
 
 
 def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
-                 luts: dict | None = None, partial: bool = False, trace=None) -> tuple[list[int], list[str]]:
+                 luts: dict | None = None, partial: bool = False, trace=None,
+                 reads=None) -> tuple[list[int], list[str]]:
     """Clocked array: per vector inputs, UserCLK rising edge, sample.
     luts: tile -> LUT -> (truth table, I0 from Ci, FF, reset value); default
     (from plan, the clocked SR / EN configs): XOR, I0 = I[0], registered,
@@ -521,7 +587,10 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     expected strings): a vector is sampled once every flop of a registered
     LUT is defined. partial: every vector with a defined border output is
     sampled, X outputs as "x" (not compared). trace (partial only, diagnostics: sim/xdiag.py):
-    called per vector k as trace(k, values before the edge, values sampled after it)."""
+    called per vector k as trace(k, values before the edge, values sampled after it). reads:
+    the nets trace reads; with it (or without trace) the values hold only the nets read, the
+    other wire copies are not made. FABTEST_SEQ_GEN: "full" makes every copy, "0" interprets,
+    "check" compares each step with the interpreted one."""
     if luts is None:
         luts = {t: {x: (sc.cell.XOR_TT, 0, 1, plan[t][x][2]) for x in sc.LUTS} for t in arr.lut_tiles}
     ops = arr.ops(sels, luts)
@@ -651,8 +720,6 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
         k, i = a[1]
         return ireg[(k, i)] if (k, i) in ireg else bst[k]["q"][i]
 
-    gen = _seq_gen(ops, unknown, flop_of) if gen_mode != "0" else None
-
     def comb(inp: int):
         if gen is None:
             return comb_ref(inp)
@@ -663,8 +730,10 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
         v["GND"] = (0, 1)
         v["XU"] = (1, 1)
         gen[0](v, gen[1], {}, q, comb_F, comb_M, comb_Q, _lut3)
-        if gen_mode == "check" and v != comb_ref(inp):
-            raise SystemExit("fabtest: generated seq_expected step differs from the interpreted one")
+        if gen_mode == "check":
+            ref = comb_ref(inp)
+            if any(ref.get(n) != val for n, val in v.items()) or any((n in ref) != (n in v) for n in need or ref):
+                raise SystemExit("fabtest: generated seq_expected step differs from the interpreted one")
         return v
 
     rf = getattr(arr, "rf_pins", {})
@@ -788,6 +857,26 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             st["oreg"] = oreg_next
             st["q"] = st["oreg"] if c5 else rd_muxed(st, rdc)
 
+    # per flop (in q's order): table, reset value, index nets, SR net, EN net
+    flops = []
+    for t, x in q:
+        tt, i0ci, _ff, rv = luts[t][x]
+        flops.append((tt, rv, lut_index_nets(arr, t, x, i0ci), arr.canon(t, f"L{x}_SR"), arr.canon(t, f"L{x}_EN")))
+
+    # the nets read between the steps (below): only their wire copies are made
+    need = None
+    if gen_mode != "full" and (trace is None or reads is not None):
+        need = set(arr.border_out) | set(reads or ()) | set(oreg)
+        for _tt, _rv, idx, srn, enn in flops:
+            need.update(idx, (srn, enn))
+        for p in rf.values():
+            need.update(p["W"], p["D"], (p["en"],))
+        for p in br.values():
+            need.update(p["C"], p["wr_data"], p["wr_addr"], p["rd_addr"])
+        for _mode, p in dmode.values():
+            need.update(p["A"], p["B"], p["C"], (p["clr"],))
+    gen = None if gen_mode == "0" else _seq_gen(ops, unknown, flop_of, need, {*arr.border_in, "GND", "XU"})
+
     flags, exp = [], []
     for inp in vecs:
         v = comb(inp)
@@ -806,13 +895,12 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
         if ireg:
             ireg.update(i_next)
         nq = {}
-        for (t, x), old in q.items():
-            tt, i0ci, _ff, rv = luts[t][x]
-            d = _lut3(tt, [v[n] for n in lut_index_nets(arr, t, x, i0ci)])
-            sh, sl = v[arr.canon(t, f"L{x}_SR")]
+        for (key, old), (tt, rv, idx, srn, enn) in zip(q.items(), flops):
+            d = _lut3(tt, [v[n] for n in idx])
+            sh, sl = v[srn]
             load = (1, 1) if sh and sl else ((rv, 1 - rv) if sh else d)
-            eh, el = v[arr.canon(t, f"L{x}_EN")]
-            nq[(t, x)] = (1, 1) if eh and el else (load if eh else old)
+            eh, el = v[enn]
+            nq[key] = (1, 1) if eh and el else (load if eh else old)
         q = nq
         if partial:
             pre, v = v, comb(inp)
@@ -830,7 +918,6 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             if any(v[n][0] and v[n][1] for n in arr.border_out):
                 raise RuntimeError("defined flops but X at a border output")
             exp.append("".join(str(v[n][0]) for n in arr.border_out))
-    arr._seq_last = v   # dual-rail values of the last sample (diagnostics)
     return flags, exp
 
 
