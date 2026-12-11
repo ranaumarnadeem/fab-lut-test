@@ -9,9 +9,11 @@ whole net (stem).
 Skipped: constant bits, nets with no sink (unused wrapper input bits such as
 FrameData[8]), and any net listed with --exclude (e.g. UserCLK).
 
-Branch faults: on a netlist from synth/insbuf_branches.py every fanout branch
-is its own net `<stem>__br<k>`; those nets are typed "branch", the rest
-"stem". On a plain netlist all faults are stems.
+Branch faults: on a netlist where every fanout branch is its own net
+`<stem>__br<k>` (fabtest synth does not make these), those nets are typed
+"branch", the rest "stem". On a plain netlist all faults are stems.
+
+Every fault label (path, polarity) is unique: two nets with one label stop the run.
 """
 import argparse
 import csv
@@ -189,6 +191,13 @@ def main() -> None:
                 "pin": e["sinks"][0] if ftype == "branch" else "",
             })
 
+    seen: dict[str, int] = {}
+    for r in rows:
+        if r["polarity"] == 0:
+            seen[r["net"]] = seen.get(r["net"], 0) + 1
+    dup = sorted(n for n, k in seen.items() if k > 1)
+    if dup:
+        raise SystemExit(f"{len(dup)} fault labels name more than one net, e.g. {dup[:5]}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     fields = ["id", "path", "polarity", "type", "net", "force_ref", "driver", "fanout", "pin"]
     with args.out.open("w", newline="") as f:

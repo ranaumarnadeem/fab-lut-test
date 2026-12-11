@@ -181,6 +181,11 @@ def build(spec, work: Path, force: bool = False) -> Path:
     if r.returncode != 0:
         raise SystemExit(f"fabtest cfgtest: yosys failed:\n{(out / 'cfg_top.log').read_text()[-3000:]}")
     (out / "netlist.v").unlink(missing_ok=True)
+    d = json.loads((out / "netlist.json").read_text())   # the same net names and bytes every run
+    synth.rename_auto(d["modules"]["cfg_top"])
+    synth.canonical(d["modules"]["cfg_top"], work)
+    atomic_write_json(out / "netlist.json", d)
+    del d
     allf = out / "faults_all.csv"
     r = subprocess.run([sys.executable, str(HERE.parents[1] / "patterns" / "faults" / "gen_faults.py"),
                         str(out / "netlist.json"), "--out", str(allf)], capture_output=True, text=True)

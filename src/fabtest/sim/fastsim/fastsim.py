@@ -120,7 +120,10 @@ class Netlist:
         for b, e in bits.items():
             if not isinstance(b, int) or b > maxbit:
                 continue
-            self.net_bit[e["names"][0][0]] = b
+            label = e["names"][0][0]
+            if self.net_bit.get(label, b) != b:
+                raise SystemExit(f"fastsim: {path}: the net name {label} names bits {self.net_bit[label]} and {b}")
+            self.net_bit[label] = b
             for a in e.get("aliases", []):
                 self.net_bit.setdefault(a, b)
         self.consts: dict[str, int] = {}

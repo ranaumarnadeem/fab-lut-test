@@ -248,9 +248,76 @@ def _wrapper(spec, out: Path, have_src: set[str]) -> str | None:
     return str(path)
 
 
+# Nets the tile scripts name n<k> (`rename -enumerate`) and the yosys-internal names left with
+# a `$` (some carry a source path). Yosys numbers these nets in no fixed order from run to run,
+# while the cells keep their names.
+AUTO = re.compile(r"(^|\.)n\d+$|\$")
+
+
+def rename_auto(m: dict) -> int:
+    """Name each auto net after the cell output that drives it, <cell>_<port>, so the same
+    circuit gets the same net names, and so the same fault list, from every synthesis. An auto
+    name on a bit no cell drives (a constant, a port, an X source) is dropped."""
+    drv = {}
+    for cn, c in m["cells"].items():
+        for p, d in c.get("port_directions", {}).items():
+            if d == "output":
+                sig = c["connections"][p]
+                for k, b in enumerate(sig):
+                    if isinstance(b, int):
+                        drv[b] = f"{cn}_{p}" + (f"_{k}" if len(sig) > 1 else "")
+    out = {n: v for n, v in m["netnames"].items() if not AUTO.search(n)}
+    named = {b for v in out.values() for b in v["bits"]}
+    n = 0
+    for name, v in m["netnames"].items():
+        if not AUTO.search(name):
+            continue
+        for b in v["bits"]:
+            if not isinstance(b, int) or b not in drv or b in named:
+                continue
+            if drv[b] in out:
+                raise SystemExit(f"fabtest synth: {name}: the net name {drv[b]} is taken")
+            out[drv[b]] = {"hide_name": 0, "bits": [b], "attributes": v.get("attributes", {})}
+            named.add(b)
+            n += 1
+    m["netnames"] = out
+    return n
+
+
+def canonical(m: dict, work: Path) -> None:
+    """A fixed byte form of a flattened module: cells and net names sorted, the bits numbered
+    in that order, source paths relative to the work dir and to the tool checkout. A
+    re-synthesis of the same circuit, from any work dir, then writes the same netlist.json
+    (and keeps the results stored with its content hash)."""
+    work = Path(work).resolve()
+    pre = [str(work) + "/", os.path.relpath(work, ROOT) + "/", str(ROOT) + "/"]
+
+    def rel(attrs: dict) -> None:
+        s = attrs.get("src")
+        if s:
+            for p in pre:
+                s = s.replace(p, "")
+            attrs["src"] = s
+    rel(m.get("attributes", {}))
+    remap: dict[int, int] = {}
+
+    def num(bits: list) -> list:
+        return [remap.setdefault(b, len(remap) + 2) if isinstance(b, int) else b for b in bits]
+    for p in m["ports"].values():
+        p["bits"] = num(p["bits"])
+    m["netnames"] = {n: m["netnames"][n] for n in sorted(m["netnames"])}
+    for v in m["netnames"].values():
+        v["bits"] = num(v["bits"])
+        rel(v.get("attributes", {}))
+    m["cells"] = {n: m["cells"][n] for n in sorted(m["cells"])}
+    for c in m["cells"].values():
+        c["connections"] = {p: num(s) for p, s in c["connections"].items()}
+        rel(c.get("attributes", {}))
+
+
 def _fix_names(m: dict, macros: list) -> tuple[int, int]:
-    """xgen cells and undriven read nets -> input XSRC[] (X sources, no faults); one name
-    per net bit."""
+    """xgen cells and undriven read nets -> input XSRC[] (X sources, no faults); auto nets
+    named by their driver; one name per net bit."""
     x = [c for c, v in m["cells"].items() if v["type"] == "xgen"]
     xbits = [m["cells"][c]["connections"]["y"][0] for c in x]
     for c in x:
@@ -270,6 +337,7 @@ def _fix_names(m: dict, macros: list) -> tuple[int, int]:
         m["netnames"]["XSRC"] = {"hide_name": 0, "bits": old + xbits, "attributes": {}}
     m["netnames"] = {re.sub(r"^eFPGA_inst\.", "", n): v for n, v in m["netnames"].items()}
     m["cells"] = {re.sub(r"^eFPGA_inst\.", "", n): v for n, v in m["cells"].items()}
+    rename_auto(m)
     drv = {}
     for cn, c in m["cells"].items():
         for p, d in c.get("port_directions", {}).items():
@@ -390,6 +458,7 @@ def build(spec, work: Path, jobs: int = 4, force: bool = False) -> Path:
     d = json.loads((out / "raw.json").read_text())
     m = d["modules"][top]
     nx, gone = _fix_names(m, spec.d["top"]["macros"])
+    canonical(m, work)
     d["modules"] = {top: m}
     write_netlist(out, d)
     (out / "raw.json").unlink()
