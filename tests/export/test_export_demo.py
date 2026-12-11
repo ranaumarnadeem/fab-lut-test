@@ -61,6 +61,10 @@ def main() -> None:
                 want = words[t][f] if t in words and f < len(words[t]) else 0
                 if v != want:
                     fails.append(f"{name}: X{X}Y{y} frame {f}: {v:08x} != {want:08x}")
+        m = json.loads((out / "manifest.json").read_text())
+        clocks = m["configs"][name]["load_clocks"]
+        if clocks != len(bs) // 4 + ex.LOAD_IDLE * len(got) or m["load"]["words_per_frame"] != ff.R - 1:
+            fails.append(f"{name}: load clocks")
         hx = (out / "bitstreams" / f"{name}.hex").read_text().split()
         if bytes(int(h, 16) for h in hx[:len(bs)]) != bs or any(h != "0" for h in hx[len(bs):]):
             fails.append(f"{name}: .hex")

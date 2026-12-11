@@ -18,9 +18,11 @@ results/<fabric>/<run>/export/
   plan.csv               configs in set-cover order with cumulative coverage and load time
   manifest.json          pins, files, word counts, load times, configs left out
 
-The tester sequence per config: reset (resetn low), the .bin words on SelfWriteData with
-SelfWriteStrobe (ConfigFSM ignores words until the sync word), then per vector: inputs at
-the falling CLK edge, one rising edge, compare at the next falling edge.
+The tester sequence per config: reset (resetn low), the .bin words on SelfWriteData, one
+per CLK cycle with SelfWriteStrobe high (ConfigFSM ignores words until the sync word), and
+LOAD_IDLE cycles without a strobe after every frame (load_protocol; also in manifest.json
+and the .vec header), then per vector: inputs at the falling CLK edge, one rising edge,
+compare at the next falling edge.
 """
 from __future__ import annotations
 
@@ -39,8 +41,8 @@ from fabtest.util import atomic_write_text  # noqa: E402
 
 HEADER = "00AAFF01000000010000000000000000FAB0FAB1"
 HEX_BYTES = 16384
-CLK_HZ = 50e6        # parallel port: one word per clock
-TB_CLKS_PER_WORD = 5  # the demo testbench: 2 idle, strobe, 2 idle
+CLK_HZ = 50e6        # parallel port: one word per clock, plus the pauses of load_protocol
+LOAD_IDLE = 3        # clocks without a strobe after each frame, as cfgtest's parallel load
 UART_BAUD = 115200
 
 
@@ -74,6 +76,22 @@ def bitstream(ff, spec, words: dict, order: list[int] | None) -> bytes:
     a = arch(spec)
     body = frame_words(ff, words, order) + [1 << a["desync"]]
     return bytes.fromhex(a["header"]) + b"".join(w.to_bytes(4, "big") for w in body)
+
+
+def load_protocol(ff, spec) -> dict:
+    """How a tester loads a .bin through SelfWriteData. After a frame's last row word
+    ConfigFSM raises its frame strobe for two clocks. The next address word changes the
+    frame address, so it has to wait until the strobe is over; with no pause the frame
+    goes to the next frame's address."""
+    return {"header_words": len(bytes.fromhex(arch(spec)["header"])) // 4,
+            "words_per_frame": ff.R - 1,      # the address word and the rows R-2 .. 1
+            "idle_clocks_after_frame": LOAD_IDLE}
+
+
+def load_clocks(words: int, p: dict) -> int:
+    """CLK cycles to load a bitstream of `words` words (header, frames, desync)."""
+    frames = (words - p["header_words"] - 1) // p["words_per_frame"]
+    return words + p["idle_clocks_after_frame"] * frames
 
 
 def parse_bitstream(ff, data: bytes, header_len: int = 20) -> dict:
@@ -155,8 +173,11 @@ def vector_table(st, spec) -> tuple[list, list, list]:
     return ins, outs, table
 
 
-def write_vectors(path: Path, name: str, ins, outs, table) -> None:
+def write_vectors(path: Path, name: str, ins, outs, table, load: dict) -> None:
     L = [f"# fabtest test vectors, config {name}: after the bitstream load, per vector V <inputs> <expected>",
+         f"# load: {name}.bin on SelfWriteData, one word per CLK cycle with SelfWriteStrobe high; after the",
+         f"# {load['header_words']} header words, {load['idle_clocks_after_frame']} cycles with SelfWriteStrobe "
+         f"low after every {load['words_per_frame']} words (one frame)",
          "# inputs applied at the falling CLK edge, one rising edge, outputs compared at the next falling",
          "# edge; x = not compared",
          "INPUTS " + " ".join(ins), "OUTPUTS " + " ".join(outs)]
@@ -335,6 +356,7 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
                 "inputs": inputs_key(run, only, canonical, ports, work), "configs": {}, "left_out": []}
     runs = []
     ins = outs = None
+    load = manifest["load"] = load_protocol(ff, spec)
     stims = {c: rf.build_stim(ff, data, c) for c in idx}
     if kept is None:   # no fault simulation of these configs: check them here
         nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
@@ -361,14 +383,14 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
                                     "raise MAX_BITBYTES in FABulous's Test/makehex.py and testbench to load them there")
             print(f"  note: {manifest['hex_note']}", flush=True)
         ins, outs, table = vector_table(st, spec)
-        write_vectors(out / "vectors" / name, name, ins, outs, table)
+        write_vectors(out / "vectors" / name, name, ins, outs, table, load)
         nw = len(bs) // 4
+        clocks = load_clocks(nw, load)
         manifest["configs"][name] = {
             "bin": f"bitstreams/{name}.bin", "hex": f"bitstreams/{name}.hex", "vec": f"vectors/{name}.vec",
-            "bytes": len(bs), "words": nw, "vectors": len(table),
+            "bytes": len(bs), "words": nw, "load_clocks": clocks, "vectors": len(table),
             "checked_outputs": sum(o.count("0") + o.count("1") for _, o in table),
-            "load_s": {"parallel_50MHz": nw / CLK_HZ, "tb_5clk_per_word_50MHz": nw * TB_CLKS_PER_WORD / CLK_HZ,
-                       f"uart_{UART_BAUD}": len(bs) * 10 / UART_BAUD},
+            "load_s": {"parallel_50MHz": clocks / CLK_HZ, f"uart_{UART_BAUD}": len(bs) * 10 / UART_BAUD},
             "vectors_s_50MHz": len(table) / CLK_HZ}
         runs.append((name, len(bs), len(table)))
         print(f"  {name}: {len(bs)} bytes, {len(table)} vectors", flush=True)
@@ -384,7 +406,9 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
         print(f"  port test: {pt[1]} cycles, then the vectors of {fin}", flush=True)
     if ins is not None:
         manifest["pins"] = {"inputs": ins, "outputs": outs}
-        (out / "tb" / "fabtest_tb.v").write_text(testbench(spec, ins, outs))
+        (out / "tb" / "fabtest_tb.v").write_text(testbench(spec, ins, outs, extra={
+            "@HDR@": str(load["header_words"]), "@FRAME@": str(load["words_per_frame"]),
+            "@IDLE@": str(load["idle_clocks_after_frame"])}))
         shutil.copy(TB / "sram_sim.v", out / "tb" / "sram_sim.v")
         # timescale.v before every file: FABulous RTL has no `timescale (and BEL files end
         # with `resetall); the switch-matrix delays of MultiplexerStyle generic
