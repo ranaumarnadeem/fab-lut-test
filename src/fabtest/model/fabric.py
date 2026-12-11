@@ -235,9 +235,11 @@ class Array:
             elif op == "m":
                 x, y, z = v[a[0]], v[a[1]], v[a[2]]
                 v[n] = (x & y) | (x & z) | (y & z)
-            else:
+            elif op == "s":
                 x, y, s = v[a[0]], v[a[1]], v[a[2]]
                 v[n] = (s & y) | (~s & F & x)
+            else:   # REVIEW M4: never evaluated as a mux
+                raise ValueError(f"fabric model: op {op!r} of {n} unknown")
         return v
 
     def break_loops(self, sels: dict, max_moves: int = 2000, luts: dict | None = None,
@@ -430,9 +432,11 @@ def grade_chunk(arr: Array, sels: dict, only: list, ops=None) -> dict:
         elif op == "m":
             x, y, z = v[a[0]], v[a[1]], v[a[2]]
             r = (x & y) | (x & z) | (y & z)
-        else:
+        elif op == "s":
             x, y, s = v[a[0]], v[a[1]], v[a[2]]
             r = (s & y) | (~s & ALL & x)
+        else:   # REVIEW M4: never evaluated as a mux
+            raise ValueError(f"fabric model: op {op!r} of {n} unknown")
         if n in flip:
             r ^= flip[n]
         v[n] = r
@@ -694,10 +698,12 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             elif op == "m":
                 (h1, l1), (h2, l2), (h3, l3) = (v[p] for p in a)
                 v[n] = ((h1 & h2) | (h1 & h3) | (h2 & h3), (l1 & l2) | (l1 & l3) | (l2 & l3))
-            else:
+            elif op == "s":
                 (ha, la), (hb, lb), (hs, ls) = (v[p] for p in a)
                 # X select: X (at least as pessimistic as the gates)
                 v[n] = (1, 1) if hs and ls else ((hs & hb) | (ls & ha), (hs & lb) | (ls & la))
+            else:   # REVIEW M4: never evaluated as a mux
+                raise ValueError(f"fabric model: op {op!r} of {n} unknown")
         return v
 
     def comb_F(v, a):

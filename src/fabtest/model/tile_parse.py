@@ -141,13 +141,20 @@ def parse_tile(tile_dir: Path, name: str) -> Tile:
     if hi - lo != nbits:
         raise SystemExit(f"switch matrix config slice {lo}..{hi - 1} != {nbits} bits")
 
+    return Tile(name, cm, muxes, lo, port_net, tin, tout, bel_config_bits(tv))
+
+
+def bel_config_bits(tv: str) -> dict:
+    """BEL instance -> (first, last) tile config bit, from each instance's own body (a BEL
+    without ConfigBits has none; a whole-file search took the next BEL's: REVIEW M7)."""
     bels = {}
-    for btype, bname, hi_, lo_ in re.findall(
-            r"(\w+) (Inst_\w+) \(.*?\.ConfigBits\(ConfigBits\[(\d+)-1:(\d+)\]\)", tv, re.S):
+    for btype, bname, body in re.findall(r"(\w+) (Inst_\w+) \((.*?)\);", tv, re.S):
         if "switch_matrix" in btype or "ConfigMem" in btype:
             continue
-        bels[bname] = (int(lo_), int(hi_) - 1)
-    return Tile(name, cm, muxes, lo, port_net, tin, tout, bels)
+        cb = re.search(r"\.ConfigBits\(ConfigBits\[(\d+)-1:(\d+)\]\)", body)
+        if cb:
+            bels[bname] = (int(cb.group(2)), int(cb.group(1)) - 1)
+    return bels
 
 
 # ---------------------------------------------------------------- routing

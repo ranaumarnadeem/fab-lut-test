@@ -59,11 +59,12 @@ def bels_of(gt, spec_type: dict) -> list[Bel]:
     out = []
     for b in spec_type["bels"]:
         inst = f"Inst_{b['prefix']}{b['name']}"
-        known = set(b["inputs"]) | set(b["outputs"])
+        known = set(b["inputs"]) | set(b["outputs"])   # prefixed names (RF_W_en)
+        pre = b["prefix"]
 
-        def pin(p):   # tile_model names a 1-bit pin <p>0 (W_en -> W_en0)
+        def pin(p):   # tile_model names a 1-bit pin <p>0 (W_en -> W_en0); REVIEW M2: with the prefix
             p = p.split(".", 1)[1]
-            return p[:-1] if p not in known and p.endswith("0") and p[:-1] in known else p
+            return p[:-1] if pre + p not in known and p.endswith("0") and pre + p[:-1] in known else p
         pi = {pin(p): n for n, p in gt.bel_in.items() if p.split(".", 1)[0] == inst}
         po = {pin(p): n for n, p in gt.bel_out.items() if p.split(".", 1)[0] == inst}
         out.append(Bel(b["prefix"], b["module"], inst, pi, po, b.get("features", []), list(b["outputs"])))

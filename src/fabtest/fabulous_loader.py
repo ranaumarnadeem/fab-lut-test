@@ -52,6 +52,9 @@ def main() -> None:
         types[name] = {"dir": str(Path(t.tileDir).parent), "bels": [_bel(b) for b in t.bels],
                        "config_bits": int(t.globalConfigBits), "supertile_part": bool(t.partOfSuperTile)}
     supertiles = {}
+    own = sorted(name for name, st in fab.superTileDic.items() if getattr(st, "bels", None))
+    if own:   # BELs of the supertile itself (not of its sub-tiles) are not modelled (REVIEW M5)
+        raise SystemExit(f"fabtest: unsupported fabric: supertiles with BELs of their own: {own}")
     for name, st in fab.superTileDic.items():
         supertiles[name] = {"dir": str(Path(st.tileDir).parent),
                             "map": [[(t.name if t is not None else None) for t in row] for row in st.tileMap]}

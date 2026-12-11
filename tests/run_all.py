@@ -38,6 +38,7 @@ QUICK = {
     "sat": [T / "sat" / "test_untestable.py"],
     "oracle": [T / "sim" / "test_kernel_oracle.py"],
     "powerup": [T / "sim" / "test_powerup.py"],
+    "guards": [T / "model" / "test_model_guards.py"],
 }
 FULL = {
     "r1": [T / "patterns" / "regress_demo.py", "--level", "R1"],

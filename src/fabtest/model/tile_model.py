@@ -93,7 +93,9 @@ class TileType:
                 return sm_model.Source(p, n, "bel_output", self.bel_out[n])
             if n in jump:
                 return sm_model.Source(p, n, "jump")
-            raise SystemExit(f"{name}: switch-matrix input {p} ({n}): unknown source")
+            raise SystemExit(f"{name}: switch-matrix input {p} ({n}): unknown source (not a tile input, a "
+                             f"BEL output or a jump wire; a BEL whose source file is outside {name}'s "
+                             f"directory has no known outputs)")
         self.muxes: dict[str, sm_model.SMMux] = {}
         for o, m in muxes.items():
             net = port_net[o]
