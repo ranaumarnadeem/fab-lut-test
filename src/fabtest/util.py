@@ -28,6 +28,18 @@ _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
 
 
+def pm95(k: int, n: int) -> float:
+    """Half-width of the 95% Wilson interval of k in n (the larger side), as a fraction: not 0
+    at 0% or 100%, and honest on small groups, where the normal (Wald) interval is not."""
+    if n <= 0:
+        return 0.0
+    z, p = 1.96, k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * (p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5 / d
+    return max(p - (c - h), (c + h) - p)
+
+
 def _tmp(path: Path) -> Path:
     return path.with_name(f".{path.name}.tmp{os.getpid()}-{threading.get_ident()}")
 

@@ -27,13 +27,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "src"))
-from fabtest.paths import DEMO  # noqa: E402
+from fabtest.paths import DEMO, ext_tool  # noqa: E402
 ROOT = HERE.parents[1]
 SKIP = shutil.ignore_patterns(".git", "Test", "user_design", "__pycache__", "*.json", "bitStreamSpec.*", "*.vcd", "*.fst")
 
 
 def fabulous() -> str:
-    for c in (os.environ.get("FABULOUS"), "/home/user/ext/venv/bin/FABulous", shutil.which("FABulous")):
+    for c in (os.environ.get("FABULOUS"), ext_tool("FABulous"), shutil.which("FABulous")):
         if c and Path(c).exists():
             return c
     raise SystemExit("make.py: FABulous not found (set FABULOUS=...)")

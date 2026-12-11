@@ -37,7 +37,6 @@ import argparse
 import csv
 import hashlib
 import json
-import os
 import random
 import sys
 import time
@@ -109,7 +108,7 @@ def main() -> int:
         raise SystemExit("belsim: --out is the base run")
     meta = json.loads((base / "faultsim" / "sample.json").read_text())
     now = {"netlist": synth.netlist_key(work), "kernel": fastsim.kernel_key(),
-           "osc": os.environ.get("FASTSIM_OSC", "kill"), "stim": stimuli.code_key(),
+           "osc": fastsim.osc_mode(), "stim": stimuli.code_key(),
            "vectors": spec.cfg["vectors"]["random"], "limit_factor": pipeline.LIMIT_FACTOR}
     bad = {k: (meta.get(k), v) for k, v in now.items() if k in meta and meta[k] != v}
     proof = None

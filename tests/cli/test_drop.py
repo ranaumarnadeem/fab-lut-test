@@ -6,7 +6,7 @@
 1. Unit: pipeline._stale and _appends (a strict prefix of cfg_shas in drop mode is an
    append, anything else stays as before) and _prior_cols with more than 99 configs
    (names FF100..).
-2. On a local work dir (default the F1 work dir of the main checkout; SKIP without it):
+2. On a local work dir (default this checkout's F1 work dir; SKIP without it):
    the first --configs configs of its run b0_mi24 (or of the first run that has them),
    2,000 sampled faults: full mode and drop mode detect the same set of faults (a fault
    is D in drop mode iff it is D in some column of full mode, and every simulated drop
@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import ROOT, TEST_RUNS  # noqa: E402
 
 OUT = TEST_RUNS / "drop"
-F1 = Path("/home/potato/fab-lut-test/build/fabtest/F1-8c25bb49")
+F1 = next(iter(sorted((ROOT / "build" / "fabtest").glob("F1-*"))), ROOT / "build" / "fabtest" / "F1")
 
 
 def unit(fails: list) -> None:

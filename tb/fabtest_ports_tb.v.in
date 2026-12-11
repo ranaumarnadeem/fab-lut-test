@@ -21,11 +21,23 @@ reg [NO - 1:0] e, m;
 wire [NO - 1:0] obs = @OBS@;
 integer i, np, nv, bad, xbad, pbad;
 reg [1023:0] portf, vecf;
+// watchdog: a replay whose simulated time runs past the port test and the vectors fails
+// (exit status 1); a zero-delay loop never advances time: run_icarus.sh's wall-clock limit
+reg go = 1'b0;
+real tmax;
+initial begin
+    wait (go);
+    #(tmax);
+    $display("FAIL timeout after %0t ps", $time);
+    $fatal(1, "fabtest_ports_tb: timeout");
+end
 initial begin
     if (!$value$plusargs("ports=%s", portf)) $fatal(1, "+ports= missing");
     if (!$value$plusargs("np=%d", np)) $fatal(1, "+np= missing");
     if (!$value$plusargs("vec=%s", vecf)) $fatal(1, "+vec= missing");
     if (!$value$plusargs("nv=%d", nv)) $fatal(1, "+nv= missing");
+    tmax = (2.0 * np + 2.0 * nv + 2000.0) * 1000000.0;   // clocks (1 us each) and a margin
+    go = 1'b1;
     $readmemb(portf, pv);
     $readmemb(vecf, vec);
     pbad = 0;
@@ -65,7 +77,10 @@ initial begin
         end
     end
     if (pbad == 0 && bad == 0 && xbad == 0) $display("PASS %0d port cycles, %0d vectors", np, nv);
-    else $display("FAIL %0d port mismatches, %0d vector mismatches, %0d with X", pbad, bad, xbad);
+    else begin
+        $display("FAIL %0d port mismatches, %0d vector mismatches, %0d with X", pbad, bad, xbad);
+        $fatal(1, "fabtest_ports_tb: mismatches");   // exit status 1
+    end
     $finish;
 end
 endmodule

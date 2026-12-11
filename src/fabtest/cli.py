@@ -105,7 +105,8 @@ def cmd_info(a) -> None:
 def cmd_synth(a) -> None:
     from fabtest import spec, synth
     w = _work(a.work)
-    synth.build(spec.load(w), w, a.jobs, a.force)
+    s = spec.load(w)
+    synth.build(s, w, _jobs(a, s), a.force)
 
 
 def _run(a, w: Path, create: bool = False) -> Path:
@@ -217,7 +218,7 @@ def cmd_compact(a) -> None:
     fg = bool(opts.get("fgrade"))
     if fg and a.by != "items":
         raise SystemExit("fabtest compact: --opt fgrade needs --by items")
-    pipeline.compact(s, w, _run(a, w), a.target, a.configs, a.to, a.by, _jobs(a, s), fgrade=fg)
+    pipeline.compact(s, w, _run(a, w), a.target, a.configs, a.to, a.by, _jobs(a, s), fgrade=fg, force=a.force)
 
 
 def cmd_xreport(a) -> None:
@@ -237,7 +238,8 @@ def cmd_pack(a) -> None:
     w = _work(a.work)
     s = spec.load(w)
     pipeline.pack(s, w, _run(a, w), a.configs, a.to, a.time, a.types.split(",") if a.types else None, _jobs(a, s),
-                  a.solver, tuple(k for k in a.kinds.split(",") if k), opts=opts, weights=a.weights, order=a.order)
+                  a.solver, tuple(k for k in a.kinds.split(",") if k), opts=opts, weights=a.weights, order=a.order,
+                  force=a.force)
 
 
 def cmd_tail(a) -> None:
@@ -316,7 +318,7 @@ def main(argv=None) -> None:
     p.add_argument("--bels", action="store_true")
     p = sub.add_parser("synth", help="gate-level netlist and fault list")
     p.add_argument("work")
-    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--jobs", type=int, help="yosys processes (default: fabtest.toml)")
     p.add_argument("--force", action="store_true", help="also when up to date")
     p = sub.add_parser("route", help="routed test configs (LUT chain backbone)")
     p.add_argument("work")
@@ -376,6 +378,7 @@ def main(argv=None) -> None:
     p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
                    help="fgrade=1 (with --by items): the items of the route --opt fgrade grade")
     p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
+    p.add_argument("--force", action="store_true", help="replace an earlier compaction of the run")
     p = sub.add_parser("pack", help="more configs for the undetected faults: fault-targeted bin packing")
     p.add_argument("work")
     p.add_argument("--run", help="run name (default: the latest run)")
@@ -396,6 +399,7 @@ def main(argv=None) -> None:
     p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
                    help="experiment option (repeatable; fab_router.OPTS), as fabtest route --opt")
     p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
+    p.add_argument("--force", action="store_true", help="replace an earlier packing of the run")
     p = sub.add_parser("tail", help="more configs in rounds, each simulated with dropping before the next")
     p.add_argument("work")
     p.add_argument("--run", help="run name (default: the latest run); its fault simulation in drop mode")

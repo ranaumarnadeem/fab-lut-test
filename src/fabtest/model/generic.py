@@ -28,7 +28,9 @@ class GenericFabric(fullfabric.FullFabric):
             if want and typ != want:
                 raise SystemExit(f"fabtest: tile type {typ} is a {want} but named otherwise (not supported yet)")
             if typ in ("LUT4AB", "W_IO") and k["kind"] == "generic":
-                raise SystemExit(f"fabtest: {typ} {k['why']} (not supported yet)")
+                why = k["why"] or ("its BELs are not the standard set (" +
+                                   ", ".join(sorted(f"{p}{m}" for p, m, _ in k["plugins"])) + ")")
+                raise SystemExit(f"fabtest: {typ}: {why} (not supported yet)")
         self._macros_on = macros
         super().__init__(n_rand=n_rand, bram=macros and bool(spec.d["top"]["macros"]), spec=spec)
         self.unmodelled = self._unmodelled()
@@ -51,6 +53,8 @@ class GenericFabric(fullfabric.FullFabric):
             for plug, b in self.bels(self.types[t]):
                 p = plug.pins(self, t, b)
                 if p is not None and plug.name == "regfile32x4":
+                    if t in out:   # the memory model and the router key a RegFile by its tile (M3)
+                        raise SystemExit(f"fabtest: tile {self.tn(t)}: two RegFile BELs in one tile are not supported")
                     out[t] = p
         return out
 
@@ -65,7 +69,8 @@ class GenericFabric(fullfabric.FullFabric):
         typ = self.types[t]
         for b in self.spec.types[typ]["bels"]:
             if loc in b["ext_in"] or loc in b["ext_out"]:
-                plug = belreg.for_module(b["module"])
+                # a pass BEL forced opaque ([bels] opaque) passes nothing (REVIEW M1)
+                plug = belreg.for_module(b["module"], self.spec.d.get("opaque", ()))
                 if not hasattr(plug, "fabric_side"):
                     raise KeyError(loc)
                 return self.canon(t, plug.fabric_side(b, loc))
@@ -198,8 +203,9 @@ class GenericFabric(fullfabric.FullFabric):
         for typ in sorted(set(self.types.values())):
             ts = [t for t in self.tiles if self.types[t] == typ]
             for plug, b in self.bels(typ):
-                ops = self.bel_ops(ts[0]) if ts else {}
-                miss = [n for q, n in b.pins_out.items() if b.prefix + q in b.internal_out and n not in ops]
+                inner = [n for q, n in b.pins_out.items() if b.prefix + q in b.internal_out]
+                # every tile of the type: ops can differ per tile (a RAM_IO at a BlockRAM; REVIEW M9)
+                miss = max((sum(1 for n in inner if n not in self.bel_ops(t)) for t in ts), default=len(inner))
                 if miss:
-                    out.setdefault(typ, []).append((b.inst, plug.name, len(miss)))
+                    out.setdefault(typ, []).append((b.inst, plug.name, miss))
         return out

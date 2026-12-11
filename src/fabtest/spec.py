@@ -59,11 +59,17 @@ def instances(text: str) -> list[tuple[str, str, dict[str, str]]]:
 
 
 def _bits(expr: str, widths: dict[str, int]) -> list[str]:
-    """`bus[hi:lo]`, `bus[i]` or `name` -> bit names, LSB first."""
+    """`bus[hi:lo]`, `bus[i]` or `name` -> bit names, LSB first; a constant or an empty
+    connection: no bits. An ascending slice or a concatenation stops the run (REVIEW M10:
+    they were dropped without a word)."""
     m = re.fullmatch(r"(\w+)\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]", expr)
     if m:
         hi, lo = int(m.group(2)), int(m.group(3))
+        if hi < lo:
+            raise SystemExit(f"fabtest: eFPGA_top: ascending slice {expr!r} not supported")
         return [f"{m.group(1)}[{k}]" for k in range(lo, hi + 1)]
+    if "{" in expr:
+        raise SystemExit(f"fabtest: eFPGA_top: concatenation {expr!r} not supported")
     m = re.fullmatch(r"(\w+)\s*\[\s*(\d+)\s*\]", expr)
     if m:
         return [f"{m.group(1)}[{m.group(2)}]"]

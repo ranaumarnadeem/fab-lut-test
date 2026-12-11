@@ -55,11 +55,24 @@ def _ports(text: str, mod: str, params: dict | None = None) -> dict[str, tuple[s
         if hi:
             for k, v in params.items():
                 hi = hi.replace(k, str(v))
-            w = eval(hi, {}, {}) - int(lo) + 1   # only integer arithmetic from the header
+            w = eval(hi, {"__builtins__": {}}, {}) - int(lo) + 1   # integer arithmetic only (REVIEW M10)
         else:
             w = 1
         out[n] = (d, w)
     return out
+
+
+_KEYWORDS = {"module", "input", "output", "inout", "wire", "reg", "assign", "always", "initial", "if", "else",
+             "case", "function", "task", "localparam", "parameter", "genvar", "generate", "begin", "end",
+             "for", "integer", "endmodule"}
+
+
+def _other_instances(text: str) -> list[tuple[str, str]]:
+    """(module type, instance) of the instances that are not tiles (Tile_*): the model
+    leaves them out, so a supertile with any is refused (REVIEW M5)."""
+    text = re.sub(r"`ifdef EMULATION.*?`endif", "", _strip(text), flags=re.S)
+    return [(t, i) for t, i in re.findall(r"(?:^|;|\))\s*(\w+)\s+(?:#\s*\(.*?\)\s*)?(\w+)\s*\(", text, re.S)
+            if t not in _KEYWORDS and i not in _KEYWORDS and not i.startswith("Tile_")]
 
 
 def _instances(text: str) -> list[tuple[str, str, dict[str, str]]]:
@@ -111,6 +124,10 @@ class FullFabric(fabric.Array):
                 # supertile: its port <p> is the eFPGA expression; inside, sub-tiles connect
                 # to the supertile's ports or internal wires (e.g. top2bot) by name
                 inner = _instances(self.super_text[typ])
+                extra = _other_instances(self.super_text[typ])
+                if extra:
+                    raise SystemExit(f"fabtest: supertile {typ}: instances other than tiles are not "
+                                     f"modelled: {extra[:4]}")
                 for styp, sinst, scn in inner:
                     dx, dy = map(int, re.match(r"Tile_X(\d+)Y(\d+)_", sinst).groups())
                     t = (X + dx - 1, Y + dy)

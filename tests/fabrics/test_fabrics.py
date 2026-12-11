@@ -40,7 +40,7 @@ def compact_ok(s, w: Path, run_dir: Path) -> str:
     simulating again."""
     import json
     from fabtest import pipeline
-    pipeline.compact(s, w, run_dir, max_configs=2, name=run_dir.name + "_c")
+    pipeline.compact(s, w, run_dir, max_configs=2, name=run_dir.name + "_c", force=True)
     c = run_dir.parent / (run_dir.name + "_c")
     m = json.loads((c / "compact.json").read_text())
     want = 100 * m["curve"][m["picked"] - 1][2] / m["faults"]
@@ -55,7 +55,7 @@ def pack_ok(s, w: Path, run_dir: Path) -> str:
     the new config simulated) and detects at least what the run did, with routes packed."""
     import json
     from fabtest import pipeline
-    out = pipeline.pack(s, w, run_dir, 1, name=run_dir.name + "_p", time_limit=20, jobs=2)
+    out = pipeline.pack(s, w, run_dir, 1, name=run_dir.name + "_p", time_limit=20, jobs=2, force=True)
     m = json.loads((out / "pack.json").read_text())
     n = len(json.loads((run_dir / "configs.json").read_text())["configs"])
     meta = json.loads((out / "faultsim" / "sample.json").read_text())
@@ -68,7 +68,7 @@ def pack_ok(s, w: Path, run_dir: Path) -> str:
     # carry / EN-SR targets: the new config passes the fault-free check (carry-mode LUTs and
     # freed EN / SR modelled as the gates run them)
     out = pipeline.pack(s, w, run_dir, 1, name=run_dir.name + "_pk", time_limit=20, jobs=2,
-                        kinds=("mux", "carry", "ensr"))
+                        kinds=("mux", "carry", "ensr"), force=True)
     if json.loads((out / "faultsim" / "configs.json").read_text())["left_out"]:
         return f"carry / EN-SR config fails the fault-free check ({json.loads((out / 'pack.json').read_text())})"
     return ""

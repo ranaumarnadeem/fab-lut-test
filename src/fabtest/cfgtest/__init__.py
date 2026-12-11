@@ -174,7 +174,7 @@ def build(spec, work: Path, force: bool = False) -> Path:
     (out / "cfg_bits.json").write_text(json.dumps(bits))
     srcs = sources(spec, top)
     print(f"fabtest cfgtest: {len(bits)} config bits; {', '.join(p.name for p in srcs)}", flush=True)
-    s = synth.TEMPLATE.read_text().replace("@TOP@", "cfg_top").replace("@SOURCES@", " ".join(map(str, srcs)))
+    s = synth.TEMPLATE.read_text().replace("@TOP@", "cfg_top").replace("@SOURCES@", " ".join(map(synth.q, srcs)))
     s = s.replace("@TAGS@", "").replace("@CHECK@", "").replace("@OUT@", str(out / "netlist"))
     s = "\n".join(ASYNC2SYNC + "\n" + synth.PATCH[1] if ln.startswith(synth.PATCH[0]) else ln
                   for ln in s.split("\n"))
