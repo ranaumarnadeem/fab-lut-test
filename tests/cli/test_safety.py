@@ -145,7 +145,9 @@ def t_runs(fails: list, w: Path) -> None:
     if not refused(pipeline.compact, None, w, src, name="src") or not (src / "faultsim" / "chunk_0000.csv").exists():
         fails.append("compact --to the run itself: refused")
     pipeline.compact(None, w, src)
-    pipeline.compact(None, w, src)   # again: overwrites its own earlier compaction
+    if not refused(pipeline.compact, None, w, src):   # again: its own earlier compaction is kept ...
+        fails.append("compact: an earlier compaction of the run is replaced without --force")
+    pipeline.compact(None, w, src, force=True)        # ... unless --force
     if not (base / "src_c2" / "configs.json").exists():
         fails.append("compact: the default run name, twice")
 

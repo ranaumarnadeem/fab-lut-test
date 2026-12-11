@@ -54,7 +54,12 @@ def lib_path() -> Path:
     cc = os.environ.get("CC", "gcc")
 
     def build(tmp: Path) -> None:
-        subprocess.run([cc, *CFLAGS, "-o", str(tmp), str(SRC)], check=True)
+        try:
+            r = subprocess.run([cc, *CFLAGS, "-o", str(tmp), str(SRC)], capture_output=True, text=True)
+        except FileNotFoundError:
+            raise SystemExit(f"fastsim: no C compiler {cc!r} (install gcc, or set CC)") from None
+        if r.returncode != 0:
+            raise SystemExit(f"fastsim: {cc} could not build the kernel:\n{r.stderr[-2000:]}")
     return util.built(LIBDIR, "libfsim", ".so", [SRC.read_bytes(), cc, util.compiler_version(cc),
                                                  " ".join(CFLAGS), util.machine_key()], build)
 
@@ -79,11 +84,20 @@ def build_lib() -> ctypes.CDLL:
     return _LIB
 
 
+def osc_mode() -> str:
+    """The oscillation model: "local" (default), an oscillating lane keeps being simulated
+    with only its oscillating nets at X; FASTSIM_OSC=kill, the whole lane goes X. The same
+    default everywhere (fabtest's pipeline used to set it on import: REVIEW CLI / env flags)."""
+    m = os.environ.get("FASTSIM_OSC", "local")
+    if m not in ("local", "kill"):
+        raise SystemExit(f"fastsim: FASTSIM_OSC={m!r}: local or kill")
+    return m
+
+
 def osc_local() -> int:
-    """FASTSIM_OSC=local: an oscillating lane keeps being simulated with only its
-    oscillating nets at X (default "kill": the whole lane goes X). An argument of every
-    kernel call, so threads with different modes cannot interfere."""
-    return 1 if os.environ.get("FASTSIM_OSC", "kill") == "local" else 0
+    """1 for the local oscillation model: an argument of every kernel call, so threads with
+    different modes cannot interfere."""
+    return 1 if osc_mode() == "local" else 0
 
 
 def _in(a, dtype, shape: tuple, what: str) -> np.ndarray:

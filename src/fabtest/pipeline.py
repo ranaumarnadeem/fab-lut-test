@@ -26,7 +26,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import math
 import os
 import random
 import re
@@ -35,9 +34,8 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from fabtest.util import atomic_open, atomic_write_json, atomic_write_text
+from fabtest.util import atomic_open, atomic_write_json, atomic_write_text, pm95
 
-os.environ.setdefault("FASTSIM_OSC", "local")
 LIMIT_FACTOR = 200   # kernel steps per cell before a lane counts as a timeout (T)
 
 
@@ -90,7 +88,7 @@ def use_configs(run: Path, configs_from: Path | None) -> Path:
     if configs_from is not None:
         if dst.exists() and dst.read_bytes() != Path(configs_from).read_bytes():
             raise SystemExit(f"fabtest: {dst} holds other configs (use a new --run)")
-        shutil.copy(configs_from, dst)
+        atomic_write_text(dst, Path(configs_from).read_text())   # never a half-written copy (1.7)
     if not dst.exists():
         raise SystemExit(f"fabtest: {dst} missing (fabtest route, or --configs-from JSON)")
     return dst
@@ -246,19 +244,21 @@ def _appends(old: dict, new: dict) -> bool:
 def _inputs_meta(work: Path, run: Path, vectors: int) -> dict:
     """What a fault simulation is simulated from (sample.json): the configs, the netlist
     (content hash), the random vectors, the kernel and its mode, the stimulus / model code
-    (stimuli.code_key, the content of what stimuli._code_hash covers)."""
-    from fabtest import synth
+    (stimuli.code_key, the content of what stimuli._code_hash covers), the spec with its
+    [bels] opaque list (the model's expected values: REVIEW 1.8)."""
+    from fabtest import spec as specmod, synth
     from fabtest.sim import stimuli
     from fabtest.sim.fastsim import fastsim
+    sd = json.dumps(specmod.load(work).d, sort_keys=True).encode()
     return {"configs": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
             "netlist": synth.netlist_key(work), "vectors": vectors, "kernel": fastsim.kernel_key(),
-            "osc": os.environ.get("FASTSIM_OSC", "kill"), "limit_factor": LIMIT_FACTOR,
-            "stim": stimuli.code_key()}
+            "osc": fastsim.osc_mode(), "limit_factor": LIMIT_FACTOR,
+            "stim": stimuli.code_key(), "spec": hashlib.sha1(sd).hexdigest()[:16]}
 
 
 _INPUT_KEYS = {"configs": "other configs", "of": "another fault list", "kernel": "another fault-simulation kernel",
                "osc": "another FASTSIM_OSC mode", "limit_factor": "another step limit",
-               "stim": "other stimulus / model code"}
+               "stim": "other stimulus / model code", "spec": "another spec or [bels] opaque list"}
 
 
 def _stale(old: dict, new: dict, work: Path) -> tuple[str, str] | None:
@@ -862,7 +862,8 @@ def cover_items(sets: list, names: list[str]) -> list[tuple[str, int, int]]:
 
 
 def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_configs: int | None = None,
-            name: str | None = None, by: str = "faults", jobs: int = 4, fgrade: bool = False) -> str:
+            name: str | None = None, by: str = "faults", jobs: int = 4, fgrade: bool = False,
+            force: bool = False) -> str:
     """A run with fewer configs (greedy set cover): the fewest configs that detect target_pct %
     of what all of them detect (default 100), or the max_configs best. by="faults": over the
     run's fault simulation (a sample overfits: the configs are chosen on the faults they are
@@ -871,7 +872,7 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
     fault simulation only measures. The new run <run>_c<k> holds them in cover order, renumbered
     FF00.., with the fault simulation columns carried over (report and export work on it
     without simulating again); compact.json the whole cover curve. The new run is never the
-    run itself or another run (only an earlier compaction of this run is replaced)."""
+    run itself or another run; an earlier compaction of this run is replaced only with force."""
     fdir = run / "faultsim"
     chunks = sorted(fdir.glob("chunk_*.csv"))
     rows = _rows(fdir)
@@ -915,6 +916,9 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
         if not ours:
             raise SystemExit(f"fabtest compact: {out} exists and is not a compaction of {run.name}: "
                              "choose another --to")
+        if not force:
+            raise SystemExit(f"fabtest compact: {out} holds an earlier compaction of {run.name}: "
+                             "--force to make it again, or another --to")
         shutil.rmtree(out)   # an earlier compaction of this run: made again from the run
     (out / "faultsim").mkdir(parents=True)
     new = {"configs": [data["configs"][idx[c]] for c in pick],
@@ -965,14 +969,15 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
 
 def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = None, time_limit: float = 300,
          types: list[str] | None = None, jobs: int = 4, solver: str = "cpsat", kinds=("mux",),
-         opts: dict | None = None, weights: str | None = None, order: str = "weight") -> Path:
+         opts: dict | None = None, weights: str | None = None, order: str = "weight", force: bool = False) -> Path:
     """n_configs more configs for the faults the run's fault simulation leaves undetected
     (fault-targeted bin packing, patterns.config.pack; types: only faults of these tile types).
     The new configs take the options of the run's last pass (pass_opts: chains, SR pulse,
     mem-init, --opt), opts on top of them; the new pass entry records them.
     The new run <run>_p<k> holds the run's configs and the new ones; its fault simulation is
     the run's, with columns of the new configs added (only they are simulated). The new run is
-    never the run itself or another run (only an earlier packing of this run is replaced).
+    never the run itself or another run; an earlier packing of this run is replaced only with
+    force.
     A drop-mode fault simulation (faultsim --drop, with cfg_shas) is appended to instead:
     the new configs only on the sampled faults the run leaves undetected. weights: a
     fabtest gaps JSON (the fault dictionary: pack.fault_weights codes=); order / solver
@@ -1000,6 +1005,9 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
             ours = False
         if not ours:
             raise SystemExit(f"fabtest pack: {out} exists and is not a packing of {run.name}: choose another --to")
+        if not force:
+            raise SystemExit(f"fabtest pack: {out} holds an earlier packing of {run.name}: "
+                             "--force to make it again, or another --to")
     t0 = time.time()
     data = json.loads((run / "configs.json").read_text())
     rows = _rows(fdir)
@@ -1185,12 +1193,9 @@ def report(spec, run: Path) -> str:
     cfgs = [c for c in rows[0] if c not in ("id", "path", "polarity")]
     meta = json.loads((fdir / "sample.json").read_text())
     tot, det = Counter(), Counter()
-    per_cfg = Counter()
     for r in rows:
         k = part_of(spec, r["path"])
         d = any(r[c] == "D" for c in cfgs)
-        for c in cfgs:
-            per_cfg[c] += r[c] == "D"
         for kk in (k, "all"):
             tot[kk] += 1
             det[kk] += d
@@ -1213,8 +1218,7 @@ def report(spec, run: Path) -> str:
         if every:   # every fault simulated: exact
             L.append(f"  {k:20s} {tot[k]:8d} faults:  {100 * p:6.2f}%{tail}")
             continue
-        ci = 1.96 * math.sqrt(p * (1 - p) / tot[k])
-        L.append(f"  {k:20s} {tot[k]:8d} sampled: {100 * p:6.2f}% +- {100 * ci:.2f}{tail}")
+        L.append(f"  {k:20s} {tot[k]:8d} sampled: {100 * p:6.2f}% +- {100 * pm95(det[k], tot[k]):.2f}{tail}")
     exc = spec.cfg.get("report", {}).get("exclude") or []
     if exc and work_of(run) is not None:   # [report] exclude: the memories out of the test scope
         from fabtest import memscope
@@ -1223,8 +1227,7 @@ def report(spec, run: Path) -> str:
         k = sum(any(r[c] == "D" for c in cfgs) for r in keep)
         p = k / max(len(keep), 1)
         left = Counter(ex.values())
-        acc = f"{100 * p:6.2f}%" if every else \
-            f"{100 * p:6.2f}% +- {100 * 1.96 * math.sqrt(p * (1 - p) / max(len(keep), 1)):.2f}"
+        acc = f"{100 * p:6.2f}%" if every else f"{100 * p:6.2f}% +- {100 * pm95(k, len(keep)):.2f}"
         L.append(f"  {'fabric w/o memories':20s} {len(keep):8d} {'faults: ' if every else 'sampled:'} {acc}"
                  f"   (left out: {', '.join(f'{m} {n}' for m, n in sorted(left.items()))})")
     if unt is not None:
@@ -1241,6 +1244,17 @@ def report(spec, run: Path) -> str:
                 (w is None or synth.netlist_ok(w, m.get("netlist"))) and m.get("kernel") == fastsim.kernel_key():
             L.append(f"  clock network: {m['detected']} of {m['faults']} faults detected in every one of "
                      f"{m['states']} random power-up states ({m['configs']} configs; fabtest clockcheck)")
+    pj = run / "powerup.json"
+    if pj.exists():   # fabtest powerup, when it belongs to this run as it is
+        m = json.loads(pj.read_text())
+        w = work_of(run)
+        from fabtest.sim.fastsim import fastsim
+        if m.get("configs_sha") == hashlib.sha1((run / "configs.json").read_bytes()).hexdigest() and \
+                (w is None or synth.netlist_ok(w, m.get("netlist"))) and m.get("kernel") == fastsim.kernel_key():
+            d = m["verdicts"].get("detected", 0)
+            L.append(f"  power-up check: {d} of {m['sample']} sampled X-only faults (of {m['x_only']}) detected "
+                     f"for every power-up state: estimated {100 * m['estimated_coverage']:.2f}% "
+                     f"(fabtest powerup)")
     op = opaque_bels(spec)
     if op:
         L.append("  opaque, outputs X and faults not tested: " + ", ".join(op))
@@ -1281,9 +1295,13 @@ def powerup(spec, work: Path, run: Path, sample: int = 400, seed: int = 2, max_u
     from collections import Counter as _C
     cnt = _C(r["verdict"] for r in v.values())
     p = cnt["detected"] / len(fl) if fl else 0.0
-    ci = 1.96 * math.sqrt(p * (1 - p) / len(fl)) if fl else 0.0
+    ci = pm95(cnt["detected"], len(fl))
+    from fabtest import synth
     atomic_write_text(run / "powerup.json", json.dumps(
         {"sample": len(fl), "x_only": len(xo), "faults": n, "detected_strict": det, "verdicts": dict(cnt),
+         "estimated_coverage": (det + p * len(xo)) / n if n else 0.0,
+         "configs_sha": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
+         "netlist": synth.netlist_key(work), "kernel": fastsim.kernel_key(),
          "faults_decided": [{"id": fl[k]["id"], "path": fl[k]["path"], "polarity": fl[k]["polarity"], **r}
                             for k, r in v.items()]}, indent=0))
     return (f"fabtest powerup: {len(fl)} of {len(xo)} X-only faults sampled, {dict(cnt)}, {time.time() - t0:.0f} s\n"

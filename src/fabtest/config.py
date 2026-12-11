@@ -105,18 +105,25 @@ _WARNED: set = set()
 
 
 def _check_source(work: Path) -> None:
-    """Warn (once per work dir) when the project's fabtest.toml differs from the work dir's
-    copy: a step run on its own would silently use the old settings."""
+    """The project's fabtest.toml, when it changed since `fabtest init`, replaces the work
+    dir's copy (said once per work dir): every step, not only `fabtest run`, uses the
+    project's settings (REVIEW: settings read from a stale copy)."""
     try:
         proj = Path(json.loads((work / "source.json").read_text())["project"])
     except (OSError, ValueError, KeyError):
         return
-    if not proj.is_dir() or str(work) in _WARNED:
+    if not proj.is_dir() or file_hash(proj) == file_hash(work / "project"):
         return
-    if file_hash(proj) != file_hash(work / "project"):
+    src, dst = proj / NAME, Path(work) / "project" / NAME
+    if src.exists():
+        _read(src)   # a broken file stops here, before it replaces the copy
+        from fabtest.util import atomic_write_text
+        atomic_write_text(dst, src.read_text())
+    else:
+        dst.unlink(missing_ok=True)
+    if str(work) not in _WARNED:
         _WARNED.add(str(work))
-        print(f"fabtest: warning: {proj / NAME} changed since `fabtest init`; this step uses the work "
-              f"dir's copy (`fabtest init {proj}` or `fabtest run` takes the new settings)", file=sys.stderr)
+        print(f"fabtest: {src} changed since `fabtest init`: the work dir takes the new settings", file=sys.stderr)
 
 
 def file_hash(proj: Path) -> str:
