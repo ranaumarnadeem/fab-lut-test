@@ -319,7 +319,7 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
                 "passes": passes + [{"configs": len(new), "chains": fr.CHAINS, "tail": mr,
                                      **({"sr_pulse": 1} if fr.SR_PULSE else {}),
                                      **({"mem_init": 1} if fr.MEM_INIT else {}),
-                                     **({"opts": dict(fr.OPTS)} if fr.OPTS else {}),
+                                     "opts": fr.effective_opts(),
                                      **({"pick": j} if pick > 1 else {})}]}
         atomic_write_text(out / "configs.json", json.dumps(data, indent=0))
         pipeline.faultsim(spec, work, out, m["n"], m["seed"], m["chunk"], jobs, drop=True, ff=arr, nl=nl)

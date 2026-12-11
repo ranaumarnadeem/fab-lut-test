@@ -117,13 +117,21 @@ MEM_INIT_N = 8
 #             role pads, all 8 words written in the init vectors, then the 7 vectors of
 #             br_proto_roles after the pulse; the role pads are shared with rfproto's role map
 OPTS: dict = {}
+# options on unless --opt KEY=0: loopedges passed the keep rule on the demo, 96 configs, seed-2
+# sample (2026-12-12: z +4.3, no part falls, build time 1665 s against 1775 s)
+DEFAULTS: dict = {"loopedges": 1}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
 
 
 def opt(key: str, default=0):
-    """Route option key (OPTS, --opt), default when not given."""
-    return OPTS.get(key, default)
+    """Route option key (OPTS, --opt), else DEFAULTS, else default."""
+    return OPTS.get(key, DEFAULTS.get(key, default))
+
+
+def effective_opts() -> dict:
+    """The options a route uses (DEFAULTS with OPTS on top), as recorded with each pass."""
+    return {**DEFAULTS, **OPTS}
 
 
 def _uncapped() -> bool:
