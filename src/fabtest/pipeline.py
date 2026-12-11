@@ -106,7 +106,7 @@ def apply_caps(ff, spec) -> None:
     from fabtest.patterns.config import fab_router as fr
     c = spec.cfg["route"]
     ff.route_max_pop, ff.route_max_reach, ff.loop_max_moves = c["max_pop"], c["max_reach"], c["loop_max_moves"]
-    fr.BRAM_MAX_POP, fr.CONST_RADIUS = c["bram_max_pop"], c["const_radius"]
+    fr.BRAM_MAX_POP, fr.CONST_RADIUS, fr.BACK_MAX_POP = c["bram_max_pop"], c["const_radius"], c["back_max_pop"]
 
 
 def pass_opts(data: dict) -> dict:
@@ -137,19 +137,36 @@ def _config_set_text(configs: list, rest: dict, texts: dict) -> str:
     return '{\n"configs": ' + body + ",\n" + json.dumps(rest, indent=0)[2:]
 
 
+STATE = "route_state.json"   # next to configs.json: route_all's search state after its configs
+
+
+def _route_state(run: Path) -> dict | None:
+    """run/route_state.json when it belongs to run/configs.json as it is (written with it at
+    every checkpoint), else None."""
+    try:
+        st = json.loads((run / STATE).read_text())
+    except (OSError, ValueError):
+        return None
+    return st if st.get("configs_sha") == hashlib.sha1((run / "configs.json").read_bytes()).hexdigest() else None
+
+
 def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool = False, ff=None,
           sr_pulse: bool = False, mem_init: bool = False, opts: dict | None = None,
-          inherit: bool = False) -> Path:
+          inherit: bool = False, resume: bool = False) -> Path:
     """Route n_configs configs into run/configs.json (extend: after the run's configs). opts:
     experiment options (--opt, fab_router.OPTS), recorded in the new pass entry when given.
     extend with inherit (route --extend without --sr-pulse / --mem-init / --opt): those of
-    the run's last pass (pass_opts); chains None: the last pass's (2 for a new run)."""
+    the run's last pass (pass_opts); chains None: the last pass's (2 for a new run).
+    run/route_state.json keeps the router's search state with every checkpoint: an extend
+    goes on from it as one continuous run would (REVIEW R4); without it (configs from
+    compact, pack or an older fabtest) the new configs start from a fresh state. resume: the
+    new configs continue the last pass (an interrupted fabtest run), in the same entry."""
     from fabtest.patterns.config import fab_router as fr
     out = run / "configs.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     ff = ff or model(spec)
     apply_caps(ff, spec)
-    prior, plog, ppass = [], [], []
+    prior, plog, ppass, state0, base = [], [], [], None, 0
     if extend and out.exists():
         d = json.loads(out.read_text())
         prior, plog = d["configs"], d["log"]
@@ -159,6 +176,12 @@ def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool 
             sr_pulse, mem_init, opts = bool(po["sr_pulse"]), bool(po["mem_init"]), po["opts"]
         if chains is None:
             chains = po["chains"]
+        state0 = _route_state(run)
+        if state0 is None:
+            print(f"fabtest route: no search state for {out} ({STATE}): the new configs start afresh")
+        if resume:
+            base = ppass[-1]["configs"]
+            ppass = ppass[:-1]
     chains = 2 if chains is None else chains
     fr.CHAINS = chains
     fr.OPTS = dict(opts or {})
@@ -171,20 +194,27 @@ def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool 
         popts["mem_init"] = 1
     if fr.OPTS:
         popts["opts"] = dict(fr.OPTS)
+    if fr.BIDIR != 2:   # FABTEST_BIDIR other than the default: recorded with the pass (R8)
+        popts["bidir"] = fr.BIDIR
     t0 = time.time()
 
     texts: dict = {}
 
-    def save(cs, lg, total, left):   # chains: of the last pass (passes: every pass)
+    def save(cs, lg, total, left, state, done=False):   # chains: of the last pass (passes: every pass)
         rest = {"log": plog + lg, "chains": chains,
-                "passes": ppass + [{"configs": len(cs), "chains": chains, **popts}],
+                "passes": ppass + [{"configs": base + len(cs), "chains": chains, **popts}],
                 "items": {"total": total, "shown": total - left}}
-        atomic_write_text(out, _config_set_text(prior + cs, rest, texts))
-    configs, open_work, total, log, _ = fr.route_all(ff, n_configs, prior=prior or None,
-                                                     seed=lambda cfg, b: fr.backbone(cfg, b),
-                                                     idx0=len(prior) + int(fr.opt("idx0")), checkpoint=save)
+        text = _config_set_text(prior + cs, rest, texts)
+        (run / STATE).unlink(missing_ok=True)   # never a state that belongs to an older file
+        atomic_write_text(out, text)
+        atomic_write_json(run / STATE, {"configs_sha": hashlib.sha1(text.encode()).hexdigest(),
+                                         "pass_done": done, **state})
+    configs, open_work, total, log, hist = fr.route_all(ff, n_configs, prior=prior or None,
+                                                        seed=lambda cfg, b: fr.backbone(cfg, b),
+                                                        idx0=len(prior) + int(fr.opt("idx0")), checkpoint=save,
+                                                        state0=state0)
     done = total - sum(len(v) for v in open_work.values())
-    save(configs, log, total, total - done)
+    save(configs, log, total, total - done, fr.route_state(ff, hist), done=True)
     print(f"fabtest route: {len(prior) + len(configs)} configs, {done} of {total} items "
           f"({100 * done / total:.2f}%), {time.time() - t0:.0f} s -> {out}")
     return out
@@ -1276,24 +1306,48 @@ def suite_passes(suite: dict, n_configs: int | None) -> list:
     return out
 
 
+def router_key() -> str:
+    """What routing depends on in the code: the router, its native part, the fabric models
+    and the routing environment flags (part of the run recipe: a router change re-routes)."""
+    from fabtest.patterns.config import fab_router as fr
+    src = Path(__file__).resolve().parent
+    h = hashlib.sha1(f"bidir={fr.BIDIR}".encode())
+    for f in sorted([*(src / "patterns" / "config").glob("*.py"), *(src / "native").glob("*.[ch]pp"),
+                     *(src / "native").glob("*.py"), *(src / "model").glob("*.py")]):
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()[:16]
+
+
 def route_suite(spec, run: Path, passes: list, force: bool = False) -> Path:
     """Every pass of a suite, each on top of the passes before it; configs.json then gets
-    the recipe (passes, route caps, spec), so `fabtest run` can tell it is complete.
-    route_pending.json marks routing that `fabtest run` started: configs.json without a
-    recipe is then an interrupted run (routed again, the partial set kept as
+    the recipe (passes, route caps, spec, router code), so `fabtest run` can tell it is
+    complete. route_pending.json marks routing that `fabtest run` started: configs.json
+    without a recipe is then an interrupted run: routing goes on from its last checkpoint
+    (route_state.json), or, without one, starts again (the partial set kept as
     configs.partial.json). Other configs (another recipe, or made by fabtest route,
     --configs-from or compact) are refused; force: moved to configs.<time>.json."""
     from fabtest import config
     out = run / "configs.json"
     pending = run / "route_pending.json"
-    recipe = {"passes": passes, "route": spec.cfg["route"], "spec": config.sha(spec.d)}
+    recipe = {"passes": passes, "route": spec.cfg["route"], "spec": config.sha(spec.d),
+              "router": router_key()}
+    start, left = 0, 0   # passes already routed; configs left in the last of them
     if out.exists():
         d = json.loads(out.read_text())
         if d.get("recipe") == recipe:
             print(f"fabtest route: {out} is up to date")
             return out
         interrupted = d.get("recipe") is None and pending.exists() and json.loads(pending.read_text()) == recipe
-        if interrupted:
+        st, done = _route_state(run), d.get("passes") or []
+        if interrupted and st is not None and 0 < len(done) <= len(passes) and \
+                all(e.get("chains") == p["chains"] for e, p in zip(done, passes)):
+            # the search state of the last checkpoint: go on as the run would have (R4, 1.7)
+            start = len(done)
+            left = 0 if st.get("pass_done") else max(0, passes[start - 1]["configs"] - done[-1]["configs"])
+            print(f"fabtest route: {out} is an interrupted fabtest run: going on after its "
+                  f"{len(d['configs'])} configs (pass {start} of {len(passes)})")
+        elif interrupted:
             print(f"fabtest route: {out} is incomplete (an interrupted fabtest run), routing again; "
                   f"the partial set is kept as configs.partial.json")
             out.replace(run / "configs.partial.json")
@@ -1307,8 +1361,10 @@ def route_suite(spec, run: Path, passes: list, force: bool = False) -> Path:
             print(f"fabtest route: the run's configs moved to {dest} (--force)")
     atomic_write_json(pending, recipe)
     ff = model(spec)
-    for i, p in enumerate(passes):
-        route(spec, run, p["configs"], p["chains"], extend=i > 0, ff=ff)
+    if left:
+        route(spec, run, left, passes[start - 1]["chains"], extend=True, ff=ff, resume=True)
+    for i in range(start, len(passes)):
+        route(spec, run, passes[i]["configs"], passes[i]["chains"], extend=i > 0, ff=ff)
     d = json.loads(out.read_text())
     d["recipe"] = recipe
     atomic_write_text(out, json.dumps(d, indent=0))

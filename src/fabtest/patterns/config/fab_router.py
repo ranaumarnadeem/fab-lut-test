@@ -35,25 +35,33 @@ for _x in sc.LUTS:
     BELDEPS.update(sc.lut_deps(_x))
 BELDEPS.update(sc.mux8_deps(0, 0))
 _ARR = None   # the array of the current Graph (tile types: fabric.Array.MT)
+
+
+def _env_int(name: str, default: int) -> int:
+    v = os.environ.get(name, str(default)).strip()
+    try:
+        return int(v or 0)
+    except ValueError:
+        raise SystemExit(f"fabtest: {name}={v!r}: give a number") from None
 # FABTEST_BIDIR=1: bidirectional cover: besides routing the mux output forward to an
 # observed net, the selected input is routed backward to a net that carries a pad-driven
 # (varying) signal when it does not already (drive_input). FABTEST_BIDIR=2 also: a second
 # input of the mux (rotated per config) driven by another signal, so the two take opposite
 # values in some vector (select / decode faults); the selected input avoids the signals of
 # the mux's other inputs; backward paths prefer open codes, as forward routes do
-BIDIR = int(os.environ.get("FABTEST_BIDIR", "2") or 0)
+BIDIR = _env_int("FABTEST_BIDIR", 2)
 # FABTEST_SRP=1 (fabtest route --sr-pulse): the SR of the LUT flops from a pad that is 1 in the
 # first vector only (stimuli.config_vectors), routed to J_SR of every LUT4AB tile it reaches
 # (wires only, a tree from the pad): the chain flops are defined from the first clock, and
 # the SR muxes, the J_SR path and both reset values are tested. The reset pad rotates over
 # the border inputs per config and drives no test route.
-SR_PULSE = int(os.environ.get("FABTEST_SRP", "0") or 0)
+SR_PULSE = _env_int("FABTEST_SRP", 0)
 # FABTEST_MEMINIT=1 (fabtest route --mem-init, with the SR pulse): the first MEM_INIT_N vectors
 # count through each BlockRAM's pads (write address bit 0, even and odd data bits: the half /
 # byte selects), so every half / byte of both words a config uses is written before the
 # chains read it; the SR pulse comes at the last of them and clears the X the chains took
 # meanwhile. A pad has one such role per config (later BlockRAMs take other pads).
-MEM_INIT = int(os.environ.get("FABTEST_MEMINIT", "0") or 0)
+MEM_INIT = _env_int("FABTEST_MEMINIT", 0)
 MEM_INIT_N = 8
 # fabtest route / pack --opt KEY[=VAL] (pipeline.route / pack set it per call): experiment
 # options, every one off when not given; read through opt(). What the fault simulation must
@@ -61,6 +69,9 @@ MEM_INIT_N = 8
 #   idx0=N    bias offset of the new configs (pipeline.route; neutral replicates: multiples of 1152)
 #   cutfix=1  Cfg.route / native Router::route do not enter cut nets (constant LUT outputs, cut
 #             carry nodes), as succ / reaches / path_muxes already do (REVIEW item 1.6)
+#   bidirfix=1 drive_input (BIDIR 2): a path's nets after a LUT carry that LUT's signal (as
+#             _ctrl roots them), and the paired, unselected input's path takes no open codes
+#             (nothing observes it) (REVIEW item R5)
 #   meminit=2 (with --mem-init) init length by the write width each BlockRAM got (32 / 16 / 8
 #             bit: 2 / 4 / 8 vectors) and the SR pulse at the end of the longest init, one
 #             vector later with the output register (C5: it holds the read of the vector
@@ -119,7 +130,7 @@ def _uncapped() -> bool:
     """observe.py: reaches without the max_reach cap (loopedges unless loopcap, or uncap)."""
     return bool((opt("loopedges") and not opt("loopcap")) or opt("uncap"))
 
-BACK_MAX_POP = 4000   # backward search cap (nets popped)
+BACK_MAX_POP = 4000   # backward search cap (nets popped); [route] back_max_pop, scaled by tile count
 BIDIR_STATS = defaultdict(int)   # drive_input: already driven / routed / failed
 CBITS_PATTERN = [0x0F, 0xF0, 0x33, 0xCC, 0x55, 0xAA]   # W_IO Config_access bits per config
 
@@ -714,20 +725,22 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
                     key=lambda k: (not open_work.get((*i, k)), nov(i, k), g.src(i, k) in u, (k + bias) % fan))
         if not ks:   # every input unknown (its output is tainted): X whatever the code, left at 0
             continue
-        ok = next((k for k in ks if cfg.assign(i, k)), None)
+        ok = next((k for k in ks if cfg.assign(i, k)), None)   # (a failed assign changes nothing)
         if ok is not None:
             u.add(g.src(i, ok))
-            continue
-        if any(cfg.assign(i, k) for k in ks):
             continue
         tries += 1
         if tries > 20000:
             raise SystemExit(f"{i}: loop repair did not converge")
-        k = ks[0] if tries <= 5000 else ks[(tries // 2) % len(ks)]
-        on_loop = [x for x in cfg.path_muxes(g.net_of[i], g.src(i, k)) if x != i
-                   and MM(x).model != "direct" and x not in getattr(cfg, "pinned", ())]
-        if not on_loop:
-            raise SystemExit(f"{i}: every input closes a loop")
+        # the first code (rotated past 5000 tries) whose loop has a mux that can be freed
+        r0 = 0 if tries <= 5000 else (tries // 2) % len(ks)
+        for k in ks[r0:] + ks[:r0]:
+            on_loop = [x for x in cfg.path_muxes(g.net_of[i], g.src(i, k)) if x != i
+                       and MM(x).model != "direct" and x not in getattr(cfg, "pinned", ())]
+            if on_loop:
+                break
+        else:
+            raise SystemExit(f"{i}: every input closes a loop through fixed muxes only")
         # past 5000 tries two muxes keep freeing each other (every input of one loops
         # through the other): take the other inputs and the other muxes of the loop in turn
         victim = on_loop[0] if tries <= 5000 else on_loop[(tries // 50) % len(on_loop)]
@@ -836,7 +849,8 @@ def _drive_pair(cfg, i, k, s) -> None:
         if x in ctrl and root.get(x) != r:
             BIDIR_STATS["pair already"] += 1
             return
-        if x not in ctrl and drive_input(cfg, x, avoid={r}):
+        # bidirfix: mux i does not select x, so its path is not observed: no open codes (R5)
+        if x not in ctrl and drive_input(cfg, x, avoid={r}, take_open=not opt("bidirfix")):
             BIDIR_STATS["pair routed"] += 1
             return
     BIDIR_STATS["pair failed"] += 1
@@ -853,12 +867,14 @@ def _fixed_pred_cost(g) -> dict:
     return fp
 
 
-def drive_input(cfg, net: str, avoid=frozenset()) -> bool:
+def drive_input(cfg, net: str, avoid=frozenset(), take_open: bool = True) -> bool:
     """Route backward from net to a net with a pad-driven signal (_ctrl) through free muxes,
     wires and non-constant LUTs (Dijkstra; a free mux costs 1, a LUT 2; BIDIR 2: 0.4 on an
-    open code, 4 on another code of a mux with open codes); the muxes of the path get their
-    codes. avoid: signals (_ctrl roots) not to end on. True if net is driven by a signal
-    not in avoid (already, or by the new path)."""
+    open code, 4 on another code of a mux with open codes; take_open False, a path nothing
+    observes: 4 on every code of a mux with open codes); the muxes of the path get their
+    codes. The path's nets carry the signal it starts from (--opt bidirfix: a LUT output on
+    it a new one, as _ctrl roots them). avoid: signals (_ctrl roots) not to end on. True if
+    net is driven by a signal not in avoid (already, or by the new path)."""
     g = cfg.g
     ctrl = _ctrl(cfg)
     root = cfg.__dict__["_root"]
@@ -891,49 +907,55 @@ def drive_input(cfg, net: str, avoid=frozenset()) -> bool:
         for a, c in () if n in lutcut else fpc.get(n, ()):   # a cut I0a / I0b: no edge into it
             if c > 0 and n in const:
                 continue   # a constant LUT: its inputs do not drive its output
-            cand.append((a, c, None))
+            cand.append((a, c, None, c > 0))   # c > 0: a LUT, its output a signal of its own
         i = g.mux_of.get(n)
         if i is not None and MM(i).model != "direct":
             if i in cfg.sel:
                 s0 = g.src(i, cfg.sel[i])
                 if s0 is not None:
-                    cand.append((s0, 0.0, None))
+                    cand.append((s0, 0.0, None, False))
             else:
                 for k in range(MM(i).fan_in):
                     if g.forbidden(i, k):
                         continue
                     s0 = g.src(i, k)
                     if s0 is not None:
-                        c = 1.0 if not ow else 0.4 if ow.get((*i, k)) else 4.0 if i in om else 1.0
+                        if not ow:
+                            c = 1.0
+                        elif not take_open:
+                            c = 4.0 if i in om else 1.0
+                        else:
+                            c = 0.4 if ow.get((*i, k)) else 4.0 if i in om else 1.0
                         if jb:   # observe.py jitback: the route jitter on backward paths too
                             c += jb[g.pos[i]]
-                        cand.append((s0, c, (i, k)))
-        for a, c, step in cand:
+                        cand.append((s0, c, (i, k), False))
+        for a, c, step, lut in cand:
             nd = d + c
             if nd < dist.get(a, 1e18):
                 dist[a] = nd
-                prev[a] = (n, step)
+                prev[a] = (n, step, lut)
                 heapq.heappush(pq, (nd, a))
     if end is None:
         BIDIR_STATS["failed"] += 1
         return False
-    steps, path, n = [], [], end
+    steps, edges, n = [], [], end   # edges: (driver, driven, a LUT between), from end to net
     while n != net:
-        nn, step = prev[n]
+        nn, step, lut = prev[n]
         if step is not None:
             steps.append(step)
-        path.append(n)
+        edges.append((n, nn, lut))
         n = nn
-    path.append(net)
     before = set(cfg.sel)
     for i, k in steps:
         if not cfg.assign(i, k):
             _undo(cfg, before)
             BIDIR_STATS["failed"] += 1
             return False
-    ctrl.update(path)
-    for n in path:
-        root[n] = root[end]
+    r = root[end]
+    for a, b, lut in edges:   # bidirfix: roots as _ctrl gives them, a LUT output a new signal (R5)
+        r = b if lut and opt("bidirfix") else r
+        ctrl.add(b)
+        root[b] = r
     BIDIR_STATS["routed"] += 1
     return True
 
@@ -1437,7 +1459,23 @@ def link_pins(cfg: Cfg, t, x) -> list:
     return [j for j in range(4) if j or x not in cfg.lut_ci.get(t, ())]
 
 
+def const_code(i, name: str) -> int | None:
+    """The code of mux i whose input is the constant `name` (GND / VCC), or None."""
+    return next((k for k, s_ in enumerate(MM(i).inputs) if s_.kind == "const" and s_.port.startswith(name)),
+                None)
+
+
 def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
+    """_backbone, with the route cap restored whatever happens inside (it swaps in the far
+    cap for the RegFile / BlockRAM routes: REVIEW R7)."""
+    cap = cfg.g.max_pop
+    try:
+        return _backbone(cfg, bias, ci)
+    finally:
+        cfg.g.max_pop = cap
+
+
+def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     """Observation backbone: per row, the LUTs of the row linked into one chain
     (each LUT output routed into an input of the next LUT, from the east tile to
     the west tile, LA..LH within a tile, rotated by bias), the chain end routed
@@ -1470,8 +1508,10 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     br = getattr(arr, "bram_pins", {})
     for t in arr.lut_tiles:   # registered use (chain suite): EN = VCC, SR = GND
         for x in sc.LUTS:
-            cfg.assign((t, f"L{x}_SR"), 0)
-            cfg.assign((t, f"L{x}_EN"), 0)
+            for pin, c in (("SR", "GND"), ("EN", "VCC")):
+                k = const_code((t, f"L{x}_{pin}"), c)
+                if k is not None:   # (no such input: left to the fill, REVIEW R7)
+                    cfg.assign((t, f"L{x}_{pin}"), k)
     if OPTS:   # --opt carry: X stoppers and carry-mode LUTs (lutmodes, T2 carry graph only)
         lutmodes.carry_setup(cfg, bias)
     sel0 = set(cfg.sel)
@@ -1572,10 +1612,13 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         cap_c = cfg.g.max_pop
         if opt("rfinit") >= 2:   # C bits and address constants with the far cap (F4: C4 failed, a WE pad)
             cfg.g.max_pop = BRAM_MAX_POP
+        before_c, nb_c = set(cfg.sel), {v: len(cfg.consts[v]) for v in (0, 1)}
         cval = [int(bool(want[j_]) and route_const(cfg, 1, [bp["C"][j_]], near, bias + k)) for j_ in range(6)]
         if not all(gnd(n) for j_, n in enumerate(bp["C"]) if not cval[j_]):
             fails += 1
             cfg.g.max_pop = cap_c
+            _undo(cfg, before_c)   # the C routes made so far would be pinned for nothing (R7)
+            _drop_consts(cfg, nb_c)
             continue
         links += 6
         we_pad = not cval[4]
@@ -1720,6 +1763,8 @@ def backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                     fails += 1
             end = arr.canon(seg[-1][0], f"L{seg[-1][1]}_O")
             ok = route_to(cfg, end, {pads[si % len(pads)]}) if pads and CHAINS > 1 else route_net(cfg, end)
+            if not ok and pads and CHAINS > 1:   # the pad is taken (more chains than pads): any
+                ok = route_net(cfg, end)         # observed net, else the whole chain is unobserved
             if not ok:
                 fails += 1
     n_const = sum(len(c) for c in cfg.lut_const.values())
@@ -1848,12 +1893,25 @@ def _take(open_work: dict, key, items, seen: dict) -> int:
     return got
 
 
+def route_state(arr: fabric.Array, hist: dict) -> dict:
+    """The search state route_all needs to go on after its configs (JSON): the per-mux
+    count of configs that left the mux's open codes unshown."""
+    return {"hist": {f"{arr.tn(t)}|{o}": v for (t, o), v in sorted(hist.items()) if v}}
+
+
 def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
               hist0: dict | None = None, prior: list | None = None, seed=None, idx0: int = 0,
-              checkpoint=None):
+              checkpoint=None, state0: dict | None = None):
     """prior: configs already chosen (selects per tile name): their shown items
     are removed first and the new configs only add to them (--extend). idx0: index
-    of the first new config (fill decorrelation, frame order)."""
+    of the first new config (fill decorrelation, frame order). state0: the search state
+    after the prior configs, as a checkpoint gave it: with it an extended run goes on as
+    the run it extends would have (REVIEW R4; run state of the observe.py options, such
+    as novel, is not kept). checkpoint(configs, log, total, left, state): after every
+    config kept."""
+    if state0:
+        tn = {arr.tn(t): t for t in arr.tiles}
+        hist0 = {(tn[k.split("|")[0]], k.split("|")[1]): v for k, v in state0.get("hist", {}).items()}
     g = Graph(arr)
     if opt("loopedges"):   # observe.py: loop-only edges of the BEL ops (REVIEW 1.5)
         from fabtest.patterns.config import observe
@@ -1873,6 +1931,9 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
         print(f"  {len(prior)} prior configs: {sum(len(v) for v in open_work.values())} of {total} items open",
               flush=True)
     configs, log, stall = [], [], 0
+
+    def state() -> dict:   # (stall is 0 at every checkpoint; the n-detect counts follow from prior)
+        return route_state(arr, hist)
     while len(configs) < max_configs and any(open_work.values()):
         t0 = time.time()
         scores = None
@@ -1910,5 +1971,5 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
                     **({"rlog": g.last_rlog} if opt("rlog") else {}),
                     **({"bestof": scores} if scores is not None else {})})
         if checkpoint is not None:
-            checkpoint(configs, log, total, left)
+            checkpoint(configs, log, total, left, state())
     return configs, open_work, total, log, hist

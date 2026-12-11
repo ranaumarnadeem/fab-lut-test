@@ -7,6 +7,7 @@
   max_reach = 10000       # incremental loop check (exact check once per config)
   loop_max_moves = 20000  # mux moves to break the loops of a config
   bram_max_pop = 60000    # routes from the pads to a BlockRAM column
+  back_max_pop = 4000     # backward routes from a mux input to a pad-driven signal
   const_radius = 2        # a pinned pin takes an existing constant this many tiles away
   [faultsim]
   sample = 2000           # 0: every fault
@@ -48,13 +49,13 @@ from pathlib import Path
 DEMO_TILES = 158
 DEFAULTS = {
     "route": {"max_pop": 3000, "max_reach": 10000, "loop_max_moves": 20000,
-              "bram_max_pop": 60000, "const_radius": 2},
+              "bram_max_pop": 60000, "back_max_pop": 4000, "const_radius": 2},
     "faultsim": {"sample": 2000, "seed": 1, "chunk": 2000, "jobs": min(8, os.cpu_count() or 4)},
     "bels": {"opaque": []},
     "vectors": {"random": 54},
     "report": {"exclude": []},
 }
-SCALED = ("max_pop", "max_reach", "loop_max_moves", "bram_max_pop")
+SCALED = ("max_pop", "max_reach", "loop_max_moves", "bram_max_pop", "back_max_pop")
 SUITES = Path(__file__).resolve().parent / "suites"
 NAME = "fabtest.toml"
 
