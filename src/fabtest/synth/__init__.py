@@ -277,7 +277,9 @@ def rename_auto(m: dict) -> int:
                 continue
             if drv[b] in out:
                 raise SystemExit(f"fabtest synth: {name}: the net name {drv[b]} is taken")
-            out[drv[b]] = {"hide_name": 0, "bits": [b], "attributes": v.get("attributes", {})}
+            # hdlname holds the old name: it goes too
+            attrs = {k: a for k, a in v.get("attributes", {}).items() if k != "hdlname"}
+            out[drv[b]] = {"hide_name": 0, "bits": [b], "attributes": attrs}
             named.add(b)
             n += 1
     m["netnames"] = out
