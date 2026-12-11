@@ -14,30 +14,33 @@ selects. Here that logic is simulated on its own:
                     test holds resetn low over clock edges), faults.csv (cfg_mem left out)
   results/<fabric>/<run>/cfgtest/
     matrix.csv      every fault: status in CFG (CM after every full load, ComActive,
-                    ReceiveLED), PINS (the two status pins every 16 clocks, as a tester sees
-                    them), powerup (D: detected for every power-up value of the config bits
-                    the faulty load never writes), any (strict) and best (with powerup)
+                    ReceiveLED), PINS (the two status pins every 16 clocks of the port test,
+                    as a tester sees them), powerup (D: detected for every power-up value of
+                    the config bits the faulty load never possibly writes), any (strict) and
+                    best (with powerup)
     report.txt      coverage per source module, the sequence and what the fault-free
                     netlist did with it
     inputs.json     what the run was made from (fabtest run skips an unchanged one)
 
 The test, as the exported test program runs it:
-  fill     test configs of the run loaded in full through SelfWriteData (one word per
-           clock, 3 idle clocks after a frame), each checked by its own fabric vectors on
-           silicon (here: every CM bit after the load)
+  fill     test configs of the run, each loaded as the tester loads its .bin: reset, then
+           the words of export.load_stream (the header, every column in the config's frame
+           order, LOAD_IDLE clocks after a frame, desync) through SelfWriteData; each checked
+           by its own fabric vectors on silicon (here: every CM bit after the load, which
+           assumes every config bit is observed: an upper bound, REVIEW E2)
   ports    reset, then the final test config through SelfWriteData with the port frames
            inverted, then those frames with their true data through bitbang, the UART in
            binary and the UART in hex; then the final config's fabric vectors (here: every
            CM bit at the end). The fabric pads are not driven during the sequence.
 Only the config bits after a full load and at the end are compared (a tester sees the
 config only through the fabric test of a complete config); the status pins every 16
-clocks. A port the fault-free netlist does not deliver (FABulous's config_UART hex mode
+clocks of the port test. A port the fault-free netlist does not deliver (FABulous's config_UART hex mode
 never completes a byte) is reported; its frames are still sent, with data other than the
 memory holds, and must not arrive (a fault that makes that port write is seen).
 
-Power-up: a config bit the faulty run never writes keeps its power-up value p; when the
-fault-free value of that bit is 0 after one load and 1 after another, the fault is seen
-for either p. The fill configs make most bits take both values (6 routed configs: 89%
+Power-up: a config bit the faulty run never possibly writes (its latch enable never 1 or X)
+keeps its power-up value p; when the fault-free value of that bit is 0 after one load and 1
+after another, the fault is seen for either p. The fill configs make most bits take both values (6 routed configs: 89%
 on the demo).
 """
 from __future__ import annotations
@@ -223,19 +226,18 @@ def uart_params(spec) -> tuple[int, int]:
     return int(rate.group(1)) if rate else 217, int(tmo.group(1)) if tmo else 16665
 
 
-def config_frames(ff, data: dict, c: int) -> dict:
-    """(column X, frame) -> {row y: word} of config c (the words export writes)."""
+def config_frames(ff, data: dict, c: int) -> tuple[dict, list[int]]:
+    """(column X, frame) -> {row y: word} of config c and its frame order: what the export
+    writes into its .bin (export.frames_of, the fault-simulated frame order)."""
+    from fabtest import export
     from fabtest.sim import stimuli as rf
-    sels, _, luts = rf.config_setup(ff, data, c)
-    fr: dict = {}
-    for t, w in ff.frame_words(sels, rf.lut_bits(luts)).items():
-        for f in range(ff.frames):
-            fr.setdefault((t[0] + 1, f), {})[t[1]] = w[f] if f < len(w) else 0
-    return fr
+    sels, order, luts = rf.config_setup(ff, data, c)
+    return export.frames_of(ff, ff.frame_words(sels, rf.lut_bits(luts))), order
 
 
 def frame_stream(frames: dict, rows: int) -> list:
-    """Sync, per frame the address word and the rows (rows .. 1), None: idle after a frame."""
+    """Sync, per frame the address word and the rows (rows .. 1), None: idle after a frame.
+    The port tests' short loads (bitbang, UART); the parallel loads are export.load_stream."""
     w = [SYNC]
     for (x, f), col in sorted(frames.items()):
         w.append((x << 27) | (1 << f))
@@ -271,9 +273,10 @@ class Stim:
         return {f"SelfWriteData[{k}]": (w >> k) & 1 for k in range(32)}
 
     def parallel(self, words: list):
+        from fabtest.export import LOAD_IDLE
         for w in words:
             if w is None:
-                self.clock(3, SelfWriteStrobe=0)
+                self.clock(LOAD_IDLE, SelfWriteStrobe=0)
             else:
                 self.clock(1, SelfWriteStrobe=1, **self.data(w))
         self.clock(4, SelfWriteStrobe=0, **self.data(0))
@@ -371,13 +374,17 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, every_cycle
         st.mark()
         expected.append("".join(str(cm[k]) if k in cm else "x" for k in range(len(bits))) + "xx")
 
-    for c in pl["fill"]:
-        fr = config_frames(ff, data, c)
-        st.parallel(frame_stream(fr, rows_n))
+    from fabtest import export
+    for k, c in enumerate(pl["fill"]):   # as the tester loads a config: reset, the .bin words
+        fr, order = config_frames(ff, data, c)
+        if k:
+            st.clock(3, resetn=0)
+            st.clock(3, resetn=1)
+        st.parallel(export.load_stream(ff, spec, fr, order))
         written(fr)
         snap()
         seq.append((f"fill FF{c:02d}", len(fr)))
-    fin = config_frames(ff, data, pl["final"])
+    fin, fin_order = config_frames(ff, data, pl["final"])
     allp = list(ports) + [p for p in PORTS if p[0] in unused]
     pf = port_frames(bits, sorted(allp, key=lambda p: [q[0] for q in PORTS].index(p[0])))
     inv = {k: {y: ~w & 0xFFFFFFFF for y, w in fin[k].items()} for p, _ in ports for k in pf[p]}
@@ -385,7 +392,7 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, every_cycle
     st.clock(3, resetn=0)
     st.clock(3, resetn=1)
     pre = {k: inv.get(k, col) for k, col in fin.items()}
-    st.parallel(frame_stream(pre, rows_n))
+    st.parallel(export.load_stream(ff, spec, pre, fin_order))
     written(pre)
     seq.append((f"final FF{pl['final']:02d}, port frames inverted", len(pre)))
     for name, _ in ports:
@@ -409,6 +416,7 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, every_cycle
     cfg = fastsim.Stim("CFG", ins, rows, np.array(st.sample, dtype=np.uint8), outs, expected)
     ps = np.zeros(len(rows), dtype=np.uint8)
     ps[2 * PINS_EVERY - 1::2 * PINS_EVERY] = 1
+    ps[:st.ports_start] = 0   # the tester sees the status pins in the port test only (REVIEW E2)
     out = [cfg, fastsim.Stim("PINS", ins, rows, ps, ["ComActive", "ReceiveLED"], None)]
     if every_cycle:
         g = np.zeros(len(rows), dtype=np.uint8)
@@ -443,8 +451,9 @@ def delivered(spec, ff, data: dict, pl: dict, bits: list, nl):
 
 def powerup_detected(nl, netlist: Path, cfg_stim, faults: list[dict], jobs: int = 4) -> set[str]:
     """Fault ids (of the X-only faults given) detected for every power-up value: some config
-    bit the faulty run never writes has the fault-free value 0 at one CM sample and 1 at
-    another."""
+    bit the faulty run never possibly writes (its latch enable never 1 or X) has the
+    fault-free value 0 at one CM sample and 1 at another. A latch whose enable was X may
+    have been written: it does not count (REVIEW 1.3)."""
     from concurrent.futures import ThreadPoolExecutor
     from fabtest.sim.fastsim import powerup as pu_mod
     exp = cfg_stim.expected
@@ -457,14 +466,14 @@ def powerup_detected(nl, netlist: Path, cfg_stim, faults: list[dict], jobs: int 
     hit = set()
 
     def one(part):
-        res, _, wr, _, _ = pu.run("CFG", [(nl.net_bit[f["net"]], int(f["polarity"]), {}) for f in part])
+        res, *_, pw = pu.run("CFG", [(nl.net_bit[f["net"]], int(f["polarity"]), {}) for f in part])
         got = []
         for j, f in enumerate(part):
             lane = j + 1
             if res[lane] & 4:
                 continue   # oscillates: no verdict
-            w_ = pu.lane_bit(wr, lane)
-            if len(idx) and (w_[idx] == 0).any():
+            p_ = pu.lane_bit(pw, lane)
+            if len(idx) and (p_[idx] == 0).any():
                 got.append(f["id"])
         return got
     parts = [faults[b:b + pu_mod.LANES] for b in range(0, len(faults), pu_mod.LANES)]
@@ -580,7 +589,8 @@ def run(spec, work: Path, run_dir: Path, configs: list[int] | None = None, jobs:
           f"{steps} steps; fault-free load = the intended config bits"
           + (f" (left out, not delivered by the netlist: {', '.join(left)})" if left else ""), flush=True)
     fl = list(csv.DictReader((d / "faults.csv").open()))
-    names, stat = fastsim.run_faults("cfgtest", stims, fl, jobs, nl=nl, quiet=True)
+    # the step limit of the fault-free check and the power-up runs (REVIEW K9)
+    names, stat = fastsim.run_faults("cfgtest", stims, fl, jobs, nl=nl, quiet=True, limit_factor=200)
 
     def any_(s):
         v = set(s.values())

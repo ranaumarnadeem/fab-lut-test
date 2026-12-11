@@ -14,6 +14,12 @@
  * their fixed point). Lanes that do not settle (a loop that oscillates under
  * the fault) are reported as timeouts and set to X.
  *
+ * Flops update as Verilog non-blocking assignments: a flop's new value is
+ * held back until no event is left, then every flop takes its new value at
+ * once, so a flop never samples another flop's value from the same edge. A
+ * flop whose clock is X may see an edge at any of its evaluations (an X clock
+ * can toggle unseen): it keeps Q where Q = D and goes X elsewhere.
+ *
  * Time line as in the testbenches: inputs 0 and settle (t = 0); faults
  * applied and settle (t = 1 ns); then per step: apply inputs, settle,
  * compare the sampled outputs with lane 0.
@@ -23,6 +29,7 @@
 #include <string.h>
 
 enum { C_AND = 0, C_OR = 1, C_NOT = 2, C_BUF = 3, C_LATCH = 4, C_DFF = 5 };
+enum { MAXW = 16 };
 
 typedef uint64_t u64;
 
@@ -33,31 +40,27 @@ typedef struct {
     const int *dff_slot;                         /* cell -> dff index or -1 */
     u64 *H, *L;                                  /* n_nets * W */
     u64 *CQH, *CQL;                              /* n_dff * W : previous clock value */
+    u64 *PH, *PL;                                /* n_dff * W : new value not yet applied */
+    char *ispend;                                /* n_dff : a new value is held back */
+    int *pend, npend;                            /* cells with a held-back value */
     int *fidx;                                   /* net -> fault mask slot or -1 */
     u64 *M0, *M1;                                /* slot * W */
     /* event queue (rank buckets) */
     int hn, *inq, *bhead, *bnext, minr, nr;
     u64 *bmap;
     u64 *dead;                                   /* lanes given up (oscillation): kept X */
-    /* power-up enumeration (run_config_x): definitely-written tracking */
+    /* power-up enumeration: written tracking (after the deposits, as the testbench) */
     const int *st_slot;                          /* cell -> storage slot or -1 (NULL: off) */
     u64 *wr;                                     /* n_store * W: lanes definitely written */
-    int track;                                   /* tracking on (after the deposits, as the testbench) */
-    /* local oscillation model (osc_local): only the nets that keep changing go X */
+    u64 *pw;                                     /* n_store * W: lanes possibly written (or NULL) */
+    int track;
+    /* local oscillation model: only the nets that keep changing go X */
+    int osc_local;
     u64 *oscx;                                   /* n_nets * W: lanes held at X (sticky) */
     u64 *netchg;                                 /* n_nets * W: lanes changed in the check round */
     int *touched, ntouched, rec;                 /* nets with netchg bits, recording on */
     u64 *osc;                                    /* W: lanes that oscillated (reported as T) */
 } Sim;
-
-/* 0: an oscillating lane is given up (X on every net); 1: only its oscillating
- * nets are held at X, the rest of the lane keeps being simulated. */
-static int osc_local = 0;
-void set_osc_local(int v) { osc_local = v; }
-
-/* debugging: if set, run_impl copies the final H / L of every net (W = 1) */
-static u64 *dump_h = NULL, *dump_l = NULL;
-void set_dump(u64 *h, u64 *l) { dump_h = h; dump_l = l; }
 
 /* Event queue: one bucket per topological rank, a bitmap of non-empty
  * buckets, and the lowest possibly non-empty rank. Push and pop are O(1)
@@ -127,9 +130,23 @@ static inline void keep_or_x(u64 qh, u64 ql, u64 dh, u64 dl, u64 *rh, u64 *rl) {
     *rl = (ql & eq) | ~eq;
 }
 
+/* the flops' held-back values take effect together (non-blocking update); returns 1 when
+ * that queued events */
+static int flush(Sim *s, u64 *chg) {
+    int n = s->npend, W = s->W;
+    if (!n) return 0;
+    s->npend = 0;
+    for (int k = 0; k < n; k++) {
+        int ci = s->pend[k], j = s->dff_slot[ci];
+        s->ispend[j] = 0;
+        if (set_net(s, s->out[ci], s->PH + (size_t)j * W, s->PL + (size_t)j * W, chg)) push_readers(s, s->out[ci]);
+    }
+    return s->hn > 0;
+}
+
 static void eval_cell(Sim *s, int ci, u64 *chg) {
     int W = s->W, t = s->type[ci];
-    u64 nh[16], nl[16];          /* W <= 16 */
+    u64 nh[MAXW], nl[MAXW];
     const u64 *AH = s->H + (size_t)s->a[ci] * W, *AL = s->L + (size_t)s->a[ci] * W;
     switch (t) {
     case C_AND: {
@@ -149,26 +166,33 @@ static void eval_cell(Sim *s, int ci, u64 *chg) {
     case C_LATCH: {   /* a = E, b = D, out = Q */
         const u64 *DH = s->H + (size_t)s->b[ci] * W, *DL = s->L + (size_t)s->b[ci] * W;
         const u64 *QH = s->H + (size_t)s->out[ci] * W, *QL = s->L + (size_t)s->out[ci] * W;
+        int slot = s->track ? s->st_slot[ci] : -1;
         for (int w = 0; w < W; w++) {
             u64 e1 = AH[w] & ~AL[w], e0 = AL[w] & ~AH[w], ex = AH[w] & AL[w];
             u64 kh, kl; keep_or_x(QH[w], QL[w], DH[w], DL[w], &kh, &kl);
             nh[w] = (e1 & DH[w]) | (e0 & QH[w]) | (ex & kh);
             nl[w] = (e1 & DL[w]) | (e0 & QL[w]) | (ex & kl);
-            if (s->track && s->st_slot[ci] >= 0) s->wr[(size_t)s->st_slot[ci] * W + w] |= e1;
+            if (slot >= 0) {
+                s->wr[(size_t)slot * W + w] |= e1;
+                if (s->pw) s->pw[(size_t)slot * W + w] |= ~e0;
+            }
         }
         break; }
-    case C_DFF: {     /* a = C, b = E, c = D, out = Q */
-        int k = s->dff_slot[ci];
+    case C_DFF: {     /* a = C, b = E, c = D, out = Q: the new value is held back (flush) */
+        int k = s->dff_slot[ci], slot = s->track ? s->st_slot[ci] : -1;
         const u64 *EH = s->H + (size_t)s->b[ci] * W, *EL = s->L + (size_t)s->b[ci] * W;
         const u64 *DH = s->H + (size_t)s->c[ci] * W, *DL = s->L + (size_t)s->c[ci] * W;
-        const u64 *QH = s->H + (size_t)s->out[ci] * W, *QL = s->L + (size_t)s->out[ci] * W;
+        u64 *AQH = s->H + (size_t)s->out[ci] * W, *AQL = s->L + (size_t)s->out[ci] * W;
+        u64 *PH = s->PH + (size_t)k * W, *PL = s->PL + (size_t)k * W;
+        const u64 *QH = s->ispend[k] ? PH : AQH, *QL = s->ispend[k] ? PL : AQL;
         u64 *CQH = s->CQH + (size_t)k * W, *CQL = s->CQL + (size_t)k * W;
+        int diff = 0;
         for (int w = 0; w < W; w++) {
             u64 c1 = AH[w] & ~AL[w], cx = AH[w] & AL[w];
             u64 q0 = CQL[w] & ~CQH[w], qx = CQH[w] & CQL[w];
             u64 cchg = (AH[w] ^ CQH[w]) | (AL[w] ^ CQL[w]);   /* a clock event happened */
             u64 defpos = cchg & q0 & c1;
-            u64 posspos = cchg & ((qx & c1) | (q0 & cx));
+            u64 posspos = (cchg & qx & c1) | cx;              /* X clock: may toggle unseen */
             u64 e1 = EH[w] & ~EL[w], e0 = EL[w] & ~EH[w];
             u64 kh, kl; keep_or_x(QH[w], QL[w], DH[w], DL[w], &kh, &kl);
             u64 take = defpos & e1;
@@ -176,42 +200,50 @@ static void eval_cell(Sim *s, int ci, u64 *chg) {
             u64 hold = ~(take | kox);
             nh[w] = (take & DH[w]) | (kox & kh) | (hold & QH[w]);
             nl[w] = (take & DL[w]) | (kox & kl) | (hold & QL[w]);
+            diff |= (nh[w] != AQH[w]) | (nl[w] != AQL[w]);
             CQH[w] = AH[w]; CQL[w] = AL[w];
-            if (s->track && s->st_slot[ci] >= 0) s->wr[(size_t)s->st_slot[ci] * W + w] |= take;
+            if (slot >= 0) {
+                s->wr[(size_t)slot * W + w] |= take;
+                if (s->pw) s->pw[(size_t)slot * W + w] |= take | kox;
+            }
         }
-        break; }
+        if (diff || s->ispend[k]) {
+            memcpy(PH, nh, (size_t)W * 8); memcpy(PL, nl, (size_t)W * 8);
+            if (!s->ispend[k]) { s->ispend[k] = 1; s->pend[s->npend++] = ci; }
+        }
+        return; }
     default:
         return;
     }
     if (set_net(s, s->out[ci], nh, nl, chg)) push_readers(s, s->out[ci]);
 }
 
-/* settle: returns 0 when every lane settled. Lanes that keep changing past
- * the limit are added to `dead` and set to X on every net. */
+/* settle: until no event and no held-back flop value is left. Lanes that keep changing
+ * past the limit are added to `dead` and set to X on every net. */
 static void settle(Sim *s, u64 *dead, long limit) {
     int W = s->W;
-    u64 chg[16];
+    u64 chg[MAXW];
     long pops = 0;
     int strikes = 0;   /* rounds in which the fault-free lane still changed */
-    while (s->hn) {
+    while (s->hn || flush(s, NULL)) {
         int ci = hpop(s);
         if (pops < limit) { eval_cell(s, ci, NULL); pops++; continue; }
         /* past the limit: watch which lanes still change for one more round */
         memset(chg, 0, sizeof chg);
         long extra = 0;
         eval_cell(s, ci, chg);
-        while (s->hn && extra < 4L * s->n_cells) { eval_cell(s, hpop(s), chg); extra++; }
-        if (!s->hn) return;   /* it did settle after all */
-        if (osc_local) {
+        while ((s->hn || flush(s, chg)) && extra < 4L * s->n_cells) { eval_cell(s, hpop(s), chg); extra++; }
+        if (!s->hn && !s->npend) return;   /* it did settle after all */
+        if (s->osc_local) {
             /* record which nets still change, per lane, in one more round */
-            for (int k = 0; k < s->ntouched; k++) memset(s->netchg + (size_t)s->touched[k] * W, 0, W * 8);
+            for (int k = 0; k < s->ntouched; k++) memset(s->netchg + (size_t)s->touched[k] * W, 0, (size_t)W * 8);
             s->ntouched = 0;
             s->rec = 1;
             long extra2 = 0;
-            u64 c2[16]; memset(c2, 0, sizeof c2);
-            while (s->hn && extra2 < 4L * s->n_cells) { eval_cell(s, hpop(s), c2); extra2++; }
+            u64 c2[MAXW]; memset(c2, 0, sizeof c2);
+            while ((s->hn || flush(s, c2)) && extra2 < 4L * s->n_cells) { eval_cell(s, hpop(s), c2); extra2++; }
             s->rec = 0;
-            if (!s->hn) return;
+            if (!s->hn && !s->npend) return;
             if (c2[0] & 1) {
                 /* local mode needs more rounds for the faulty lanes to calm down
                  * (only their oscillating nets go X): allow the fault-free lane 10 */
@@ -219,7 +251,7 @@ static void settle(Sim *s, u64 *dead, long limit) {
             }
             for (int k = 0; k < s->ntouched; k++) {
                 int n = s->touched[k];
-                u64 *nc = s->netchg + (size_t)n * W, h[16], l[16];
+                u64 *nc = s->netchg + (size_t)n * W, h[MAXW], l[MAXW];
                 int any = 0;
                 for (int w = 0; w < W; w++) {
                     u64 m = nc[w] & ~(w == 0 ? (u64)1 : 0);
@@ -253,112 +285,89 @@ static void settle(Sim *s, u64 *dead, long limit) {
     }
 }
 
+static void sim_free(Sim *s) {
+    free(s->H); free(s->L); free(s->CQH); free(s->CQL); free(s->PH); free(s->PL);
+    free(s->ispend); free(s->pend); free(s->fidx); free(s->M0); free(s->M1);
+    free(s->inq); free(s->bhead); free(s->bnext); free(s->bmap);
+    free(s->oscx); free(s->netchg); free(s->touched);
+}
+
 /* One config (stimulus) for one batch of faults.
  *  in_nets[n_in]: input port nets; stim[n_steps * n_in] 0/1 bytes; sample[n_steps]
  *  out_nets[n_out]; fault lanes: lane k (1 .. n_faults) on fnet[k-1] with fpol[k-1]
- *  res[lane]: bit0 D, bit1 X seen at an output, bit2 timeout; golden written to
- *  gold[n_samples * n_out] (lane 0 values, 2 = X)
- * returns 0, or -1 if the fault-free lane oscillated.
- */
-static int run_impl(int n_nets, int n_cells, int W,
-               const int *type, const int *a, const int *b, const int *c, const int *out,
-               const int *rank, const int *rd_off, const int *rd_idx, const int *dff_slot, int n_dff,
-               const int *const_net, const int *const_val, int n_const,
-               int n_in, const int *in_nets, int n_steps, const unsigned char *stim,
-               const unsigned char *sample, int n_out, const int *out_nets,
-               int n_faults, const int *fnet, const int *fpol,
-               unsigned char *res, unsigned char *gold, long limit,
-               int n_init, const int *init_net, const u64 *init_h, const u64 *init_l, const u64 *init_m,
-               const int *st_slot, int n_store, const int *st_net, u64 *wr, u64 *stq_h, u64 *stq_l,
-               u64 *detmap);
-
-int run_config(int n_nets, int n_cells, int W,
-               const int *type, const int *a, const int *b, const int *c, const int *out,
-               const int *rank, const int *rd_off, const int *rd_idx, const int *dff_slot, int n_dff,
-               const int *const_net, const int *const_val, int n_const,
-               int n_in, const int *in_nets, int n_steps, const unsigned char *stim,
-               const unsigned char *sample, int n_out, const int *out_nets,
-               int n_faults, const int *fnet, const int *fpol,
-               unsigned char *res, unsigned char *gold, long limit)
-{
-    return run_impl(n_nets, n_cells, W, type, a, b, c, out, rank, rd_off, rd_idx, dff_slot, n_dff,
-                    const_net, const_val, n_const, n_in, in_nets, n_steps, stim, sample, n_out, out_nets,
-                    n_faults, fnet, fpol, res, gold, limit, 0, NULL, NULL, NULL, NULL,
-                    NULL, 0, NULL, NULL, NULL, NULL, NULL);
-}
-
-/* run_config plus power-up enumeration support:
+ *  res[lane]: bit0 D, bit1 P (X where lane 0 has a definite value), bit2 timeout;
+ *  golden written to gold[n_samples * n_out] (lane 0 values, 2 = X)
+ * Power-up support (n_init / st_slot / detmap may be 0 / NULL):
  *  init_net[n_init] (storage Q nets), init_h / init_l / init_m [n_init * W]: deposited
  *    (value h / l on the lanes of m) after the faults settle, as the testbench's
  *    +PU deposits; tracking starts after them;
  *  st_slot[n_cells] (cell -> storage slot or -1), st_net[n_store] (slot -> Q net):
- *    wr[n_store * W] lanes in which the element was definitely written (latch
- *    enable exactly 1; flop clean 0 -> 1 clock edge with enable 1), stq_h / stq_l
- *    [n_store * W] its value at the end;
+ *    wr[n_store * W] lanes in which the element was definitely written (latch enable
+ *    exactly 1; flop clean 0 -> 1 clock edge with enable 1); pw (or NULL) lanes in which
+ *    it was possibly written (latch enable not exactly 0; flop possible edge, enable not
+ *    0); stq_h / stq_l [n_store * W] its value at the end;
  *  detmap[n_out * W]: lanes with a definite mismatch against lane 0 at output o
- *    (any sample; detected lanes keep accumulating). */
-int run_config_x(int n_nets, int n_cells, int W,
-               const int *type, const int *a, const int *b, const int *c, const int *out,
-               const int *rank, const int *rd_off, const int *rd_idx, const int *dff_slot, int n_dff,
-               const int *const_net, const int *const_val, int n_const,
-               int n_in, const int *in_nets, int n_steps, const unsigned char *stim,
-               const unsigned char *sample, int n_out, const int *out_nets,
-               int n_faults, const int *fnet, const int *fpol,
-               unsigned char *res, unsigned char *gold, long limit,
-               int n_init, const int *init_net, const u64 *init_h, const u64 *init_l, const u64 *init_m,
-               const int *st_slot, int n_store, const int *st_net, u64 *wr, u64 *stq_h, u64 *stq_l,
-               u64 *detmap)
+ *    (any sample; detected lanes keep accumulating).
+ * osc_local: 0, an oscillating lane is given up (X on every net); 1, only its oscillating
+ *  nets are held at X. dump_h / dump_l (W = 1, or NULL): the final H / L of every net.
+ * returns 0; -1 if the fault-free lane oscillated; -2 out of memory; -3 bad arguments.
+ */
+int fsim_run(int n_nets, int n_cells, int W,
+             const int *type, const int *a, const int *b, const int *c, const int *out,
+             const int *rank, const int *rd_off, const int *rd_idx, const int *dff_slot, int n_dff,
+             const int *const_net, const int *const_val, int n_const,
+             int n_in, const int *in_nets, int n_steps, const unsigned char *stim,
+             const unsigned char *sample, int n_out, const int *out_nets,
+             int n_faults, const int *fnet, const int *fpol,
+             unsigned char *res, unsigned char *gold, int64_t limit,
+             int n_init, const int *init_net, const u64 *init_h, const u64 *init_l, const u64 *init_m,
+             const int *st_slot, int n_store, const int *st_net, u64 *wr, u64 *pw, u64 *stq_h, u64 *stq_l,
+             u64 *detmap, int osc_local, u64 *dump_h, u64 *dump_l)
 {
-    return run_impl(n_nets, n_cells, W, type, a, b, c, out, rank, rd_off, rd_idx, dff_slot, n_dff,
-                    const_net, const_val, n_const, n_in, in_nets, n_steps, stim, sample, n_out, out_nets,
-                    n_faults, fnet, fpol, res, gold, limit, n_init, init_net, init_h, init_l, init_m,
-                    st_slot, n_store, st_net, wr, stq_h, stq_l, detmap);
-}
-
-static int run_impl(int n_nets, int n_cells, int W,
-               const int *type, const int *a, const int *b, const int *c, const int *out,
-               const int *rank, const int *rd_off, const int *rd_idx, const int *dff_slot, int n_dff,
-               const int *const_net, const int *const_val, int n_const,
-               int n_in, const int *in_nets, int n_steps, const unsigned char *stim,
-               const unsigned char *sample, int n_out, const int *out_nets,
-               int n_faults, const int *fnet, const int *fpol,
-               unsigned char *res, unsigned char *gold, long limit,
-               int n_init, const int *init_net, const u64 *init_h, const u64 *init_l, const u64 *init_m,
-               const int *st_slot, int n_store, const int *st_net, u64 *wr, u64 *stq_h, u64 *stq_l,
-               u64 *detmap)
-{
+    if (W < 1 || W > MAXW || n_faults < 0 || n_faults > 64 * W - 1 || n_nets < 1 || n_cells < 0)
+        return -3;
     Sim s;
     memset(&s, 0, sizeof s);
     s.n_nets = n_nets; s.n_cells = n_cells; s.W = W;
     s.type = type; s.a = a; s.b = b; s.c = c; s.out = out; s.rank = rank;
     s.rd_off = rd_off; s.rd_idx = rd_idx; s.dff_slot = dff_slot;
+    s.osc_local = osc_local;
+    size_t nd = (size_t)(n_dff ? n_dff : 1);
     s.H = malloc((size_t)n_nets * W * 8); s.L = malloc((size_t)n_nets * W * 8);
-    s.CQH = malloc((size_t)(n_dff ? n_dff : 1) * W * 8); s.CQL = malloc((size_t)(n_dff ? n_dff : 1) * W * 8);
+    s.CQH = malloc(nd * W * 8); s.CQL = malloc(nd * W * 8);
+    s.PH = malloc(nd * W * 8); s.PL = malloc(nd * W * 8);
+    s.ispend = calloc(nd, 1); s.pend = malloc(nd * sizeof(int));
     s.fidx = malloc((size_t)n_nets * sizeof(int));
     s.M0 = calloc((size_t)(n_faults + 1) * W, 8); s.M1 = calloc((size_t)(n_faults + 1) * W, 8);
-    s.inq = calloc(n_cells, sizeof(int));
-    s.nr = 0;
+    s.inq = calloc(n_cells ? n_cells : 1, sizeof(int));
+    s.nr = 1;
     for (int k = 0; k < n_cells; k++) if (rank[k] + 1 > s.nr) s.nr = rank[k] + 1;
     s.bhead = malloc((size_t)s.nr * sizeof(int));
-    for (int k = 0; k < s.nr; k++) s.bhead[k] = -1;
-    s.bnext = malloc((size_t)n_cells * sizeof(int));
+    s.bnext = malloc((size_t)(n_cells ? n_cells : 1) * sizeof(int));
     s.bmap = calloc((size_t)(s.nr >> 6) + 2, 8);
-    s.minr = 0;
-    int lanes = 64 * W;
-    u64 allX = ~(u64)0;
-    for (size_t i = 0; i < (size_t)n_nets * W; i++) { s.H[i] = allX; s.L[i] = allX; }
-    for (size_t i = 0; i < (size_t)(n_dff ? n_dff : 1) * W; i++) { s.CQH[i] = allX; s.CQL[i] = allX; }
-    for (int n = 0; n < n_nets; n++) s.fidx[n] = -1;
-    u64 ones[16], zeros[16], dead[16];
-    for (int w = 0; w < W; w++) { ones[w] = allX; zeros[w] = 0; dead[w] = 0; }
-    s.dead = dead;
-    u64 osc[16]; memset(osc, 0, sizeof osc);
-    s.osc = osc;
     if (osc_local) {
         s.oscx = calloc((size_t)n_nets * W, 8);
         s.netchg = calloc((size_t)n_nets * W, 8);
         s.touched = malloc((size_t)n_nets * sizeof(int));
     }
+    if (!s.H || !s.L || !s.CQH || !s.CQL || !s.PH || !s.PL || !s.ispend || !s.pend || !s.fidx ||
+        !s.M0 || !s.M1 || !s.inq || !s.bhead || !s.bnext || !s.bmap ||
+        (osc_local && (!s.oscx || !s.netchg || !s.touched))) {
+        sim_free(&s);
+        return -2;
+    }
+    for (int k = 0; k < s.nr; k++) s.bhead[k] = -1;
+    s.minr = 0;
+    int lanes = 64 * W;
+    u64 allX = ~(u64)0;
+    for (size_t i = 0; i < (size_t)n_nets * W; i++) { s.H[i] = allX; s.L[i] = allX; }
+    for (size_t i = 0; i < nd * W; i++) { s.CQH[i] = allX; s.CQL[i] = allX; }
+    for (int n = 0; n < n_nets; n++) s.fidx[n] = -1;
+    u64 ones[MAXW], zeros[MAXW], dead[MAXW];
+    for (int w = 0; w < W; w++) { ones[w] = allX; zeros[w] = 0; dead[w] = 0; }
+    s.dead = dead;
+    u64 osc[MAXW]; memset(osc, 0, sizeof osc);
+    s.osc = osc;
     /* constants */
     for (int k = 0; k < n_const; k++) {
         int n = const_net[k], v = const_val[k];
@@ -373,7 +382,7 @@ static int run_impl(int n_nets, int n_cells, int W,
     settle(&s, dead, limit);
     /* t = 1 ns: faults */
     int nslot = 0;
-    for (int k = 0; k < n_faults && k + 1 < lanes; k++) {
+    for (int k = 0; k < n_faults; k++) {
         int lane = k + 1, w = lane >> 6, bit = lane & 63, n = fnet[k];
         if (s.fidx[n] < 0) s.fidx[n] = nslot++;
         u64 *m = fpol[k] ? s.M1 : s.M0;
@@ -381,15 +390,15 @@ static int run_impl(int n_nets, int n_cells, int W,
     }
     for (int n = 0; n < n_nets; n++) {
         if (s.fidx[n] < 0) continue;
-        u64 h[16], l[16];
-        memcpy(h, s.H + (size_t)n * W, W * 8); memcpy(l, s.L + (size_t)n * W, W * 8);
+        u64 h[MAXW], l[MAXW];
+        memcpy(h, s.H + (size_t)n * W, (size_t)W * 8); memcpy(l, s.L + (size_t)n * W, (size_t)W * 8);
         if (set_net(&s, n, h, l, NULL)) push_readers(&s, n);
     }
     settle(&s, dead, limit);
     /* power-up deposits, then tracking */
     for (int k = 0; k < n_init; k++) {
         int n = init_net[k];
-        u64 h[16], l[16];
+        u64 h[MAXW], l[MAXW];
         for (int w = 0; w < W; w++) {
             u64 m = init_m[(size_t)k * W + w];
             h[w] = (s.H[(size_t)n * W + w] & ~m) | (init_h[(size_t)k * W + w] & m);
@@ -399,12 +408,13 @@ static int run_impl(int n_nets, int n_cells, int W,
     }
     if (n_init) settle(&s, dead, limit);
     if (st_slot) {
-        s.st_slot = st_slot; s.wr = wr; s.track = 1;
+        s.st_slot = st_slot; s.wr = wr; s.pw = pw; s.track = 1;
         memset(wr, 0, (size_t)n_store * W * 8);
+        if (pw) memset(pw, 0, (size_t)n_store * W * 8);
     }
     if (detmap) memset(detmap, 0, (size_t)n_out * W * 8);
     /* steps */
-    u64 det[16], xs[16];
+    u64 det[MAXW], xs[MAXW];
     for (int w = 0; w < W; w++) { det[w] = 0; xs[w] = 0; }
     const unsigned char *prev = NULL;
     int ns = 0, rc = 0;
@@ -423,9 +433,10 @@ static int run_impl(int n_nets, int n_cells, int W,
                 const u64 *H = s.H + (size_t)out_nets[o] * W, *L = s.L + (size_t)out_nets[o] * W;
                 int g1 = (H[0] & 1) && !(L[0] & 1), g0 = (L[0] & 1) && !(H[0] & 1);
                 gold[(size_t)ns * n_out + o] = g1 ? 1 : g0 ? 0 : 2;
+                if (!g1 && !g0) continue;   /* no definite fault-free value: nothing to see */
                 for (int w = 0; w < W; w++) {
                     u64 live = ~dead[w] & ~det[w];
-                    u64 d = g1 ? (L[w] & ~H[w]) : g0 ? (H[w] & ~L[w]) : 0;
+                    u64 d = g1 ? (L[w] & ~H[w]) : (H[w] & ~L[w]);
                     det[w] |= d & live;
                     xs[w] |= (H[w] & L[w]) & live;
                     if (detmap) detmap[(size_t)o * W + w] |= d & ~dead[w];
@@ -438,15 +449,13 @@ static int run_impl(int n_nets, int n_cells, int W,
         int w = lane >> 6; u64 bit = (u64)1 << (lane & 63);
         res[lane] = ((det[w] & bit) ? 1 : 0) | ((xs[w] & bit) ? 2 : 0) | (((dead[w] | osc[w]) & bit) ? 4 : 0);
     }
-    if (dump_h && W == 1) { memcpy(dump_h, s.H, (size_t)n_nets * 8); memcpy(dump_l, s.L, (size_t)n_nets * 8); }
-    if (stq_h)
+    if (dump_h && dump_l && W == 1) { memcpy(dump_h, s.H, (size_t)n_nets * 8); memcpy(dump_l, s.L, (size_t)n_nets * 8); }
+    if (stq_h && stq_l)
         for (int k = 0; k < n_store; k++)
             for (int w = 0; w < W; w++) {
                 stq_h[(size_t)k * W + w] = s.H[(size_t)st_net[k] * W + w];
                 stq_l[(size_t)k * W + w] = s.L[(size_t)st_net[k] * W + w];
             }
-    free(s.H); free(s.L); free(s.CQH); free(s.CQL); free(s.fidx); free(s.M0); free(s.M1);
-    free(s.inq); free(s.bhead); free(s.bnext); free(s.bmap);
-    free(s.oscx); free(s.netchg); free(s.touched);
+    sim_free(&s);
     return rc;
 }

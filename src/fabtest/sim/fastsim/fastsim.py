@@ -59,15 +59,101 @@ def lib_path() -> Path:
                                                  " ".join(CFLAGS), util.machine_key()], build)
 
 
+_I, _V, _L = ctypes.c_int, ctypes.c_void_p, ctypes.c_int64
+FSIM_ARGS = ([_I] * 3 + [_V] * 9 + [_I] + [_V] * 2 + [_I]          # netlist
+             + [_I, _V, _I, _V, _V, _I, _V]                         # stimulus, outputs
+             + [_I, _V, _V] + [_V, _V, _L]                          # faults, results, limit
+             + [_I, _V, _V, _V, _V]                                 # deposits
+             + [_V, _I, _V, _V, _V, _V, _V]                         # storage tracking
+             + [_V, _I, _V, _V])                                    # detmap, osc mode, dump
+
+
 def build_lib() -> ctypes.CDLL:
     global _LIB
     with _LIB_LOCK:   # every worker thread makes an Engine: one build, one load
         if _LIB is None:
-            _LIB = ctypes.CDLL(str(lib_path()))
-    # FASTSIM_OSC=local: an oscillating lane keeps being simulated with only its
-    # oscillating nets at X (default "kill": the whole lane goes X)
-    _LIB.set_osc_local(1 if os.environ.get("FASTSIM_OSC", "kill") == "local" else 0)
+            lib = ctypes.CDLL(str(lib_path()))
+            lib.fsim_run.argtypes = FSIM_ARGS
+            lib.fsim_run.restype = ctypes.c_int
+            _LIB = lib
     return _LIB
+
+
+def osc_local() -> int:
+    """FASTSIM_OSC=local: an oscillating lane keeps being simulated with only its
+    oscillating nets at X (default "kill": the whole lane goes X). An argument of every
+    kernel call, so threads with different modes cannot interfere."""
+    return 1 if os.environ.get("FASTSIM_OSC", "kill") == "local" else 0
+
+
+def _in(a, dtype, shape: tuple, what: str) -> np.ndarray:
+    a = np.ascontiguousarray(a, dtype=dtype)
+    if a.shape != shape:
+        raise ValueError(f"fastsim: {what} has shape {a.shape}, the kernel needs {shape}")
+    return a
+
+
+def _out(a, dtype, size: int, what: str) -> np.ndarray:
+    if a.dtype != dtype or not a.flags.c_contiguous or a.size < size:
+        raise ValueError(f"fastsim: {what} must be a contiguous {np.dtype(dtype).name} array of {size}")
+    return a
+
+
+def kernel(lib, nl: "Netlist", W: int, in_nets, rows, sample, out_nets, fnet, fpol, res, gold,
+           limit: int, init=None, store=None, detmap=None, dump=None) -> int:
+    """One fsim_run call with its arguments checked (dtype, shape, lanes); returns its code
+    (0, or -1: the fault-free lane oscillated). init: (Q nets, h, l, m) deposits, h / l / m
+    [n_init, W]; store: (wr, pw or None, stq_h, stq_l), each [n_store, W]; detmap [n_out, W];
+    dump: (h, l) [n_nets] (W = 1)."""
+    if not 1 <= W <= MAXW:
+        raise ValueError(f"fastsim: W={W} lane words, the kernel takes 1..{MAXW}")
+    in_nets = _in(in_nets, np.int32, (len(in_nets),), "in_nets")
+    out_nets = _in(out_nets, np.int32, (len(out_nets),), "out_nets")
+    rows = _in(rows, np.uint8, (np.shape(rows)[0], len(in_nets)), "stimulus rows")
+    n_steps = rows.shape[0]
+    sample = _in(sample, np.uint8, (n_steps,), "sample flags")
+    n_f = len(fnet)
+    if n_f > 64 * W - 1:
+        raise ValueError(f"fastsim: {n_f} faults, at most {64 * W - 1} in {W} lane words")
+    fnet = _in(fnet if n_f else [0], np.int32, (max(1, n_f),), "fault nets")
+    fpol = _in(fpol if n_f else [0], np.int32, (max(1, n_f),), "fault polarities")
+    _out(res, np.uint8, 64 * W, "res")
+    _out(gold, np.uint8, int(sample.sum()) * len(out_nets), "gold")
+    p = _p
+    n_init, iargs = 0, [None] * 4
+    if init is not None:
+        n_init = len(init[0])
+        alive = [_in(init[0] if n_init else [0], np.int32, (max(1, n_init),), "deposit nets")] + \
+            [_in(x, np.uint64, (max(1, n_init), W), "deposit values") for x in init[1:]]
+        iargs = [p(x) for x in alive]   # `alive` holds the arrays until the call returns
+    st_slot, n_store, st_net, sargs = None, 0, None, [None] * 4
+    if store is not None:
+        n_store = len(nl.store)
+        for x, what in zip(store, ("wr", "pw", "stq_h", "stq_l")):
+            if x is not None:
+                _out(x, np.uint64, n_store * W, what)
+        sargs = [p(x) if x is not None else None for x in store]
+        st_slot, st_net = p(nl.st_slot), p(nl.st_net)
+    if detmap is not None:
+        _out(detmap, np.uint64, len(out_nets) * W, "detmap")
+    dh = dl = None
+    if dump is not None:
+        if W != 1:
+            raise ValueError("fastsim: a dump needs W = 1")
+        dh, dl = (p(_out(x, np.uint64, nl.n_nets, "dump")) for x in dump)
+    rc = lib.fsim_run(
+        nl.n_nets, nl.n_cells, W, p(nl.type), p(nl.a), p(nl.b), p(nl.c), p(nl.out),
+        p(nl.rank), p(nl.rd_off), p(nl.rd_idx), p(nl.dff_slot), nl.n_dff,
+        p(nl.const_net), p(nl.const_val), nl.n_const,
+        len(in_nets), p(in_nets), n_steps, p(rows), p(sample), len(out_nets), p(out_nets),
+        n_f, p(fnet), p(fpol), p(res), p(gold), int(limit),
+        n_init, *iargs, st_slot, n_store, st_net, *sargs,
+        p(detmap) if detmap is not None else None, osc_local(), dh, dl)
+    if rc == -2:
+        raise MemoryError("fastsim: the kernel ran out of memory")
+    if rc == -3:
+        raise ValueError("fastsim: the kernel refused its arguments")
+    return rc
 
 
 def _netlist_cache(path: Path) -> Path | None:
@@ -138,11 +224,15 @@ class Netlist:
                 nxt += 1
             return self.consts[sig]
         self.port_bits: dict[str, int] = {}
+        outs = set()
         for pname, port in mod["ports"].items():
             for k, b in enumerate(port["bits"]):   # a port bit tied to "0" / "1": a constant net
                 self.port_bits[f"{pname}[{k}]"] = net(b)
                 if len(port["bits"]) == 1:
                     self.port_bits[pname] = net(b)
+                if port["direction"] == "output":
+                    outs.add(net(b))
+        self.out_bits = np.array(sorted(outs), dtype=np.int64)   # the top output port nets
 
         names = sorted(mod["cells"])
         cells = []
@@ -264,7 +354,6 @@ class Engine:
         if not 1 <= W <= MAXW:
             raise ValueError(f"fastsim: W={W} lane words, the kernel takes 1..{MAXW}")
         self.lib = build_lib()
-        self.lib.run_config.restype = ctypes.c_int
         self.nl, self.W, self.limit = nl, W, limit_factor * nl.n_cells
         self.stims = stims
         self.checked: set[str] = set()
@@ -278,21 +367,19 @@ class Engine:
         """batch: [(net bit, polarity)] (at most 64 W - 1) -> per config, a status per fault"""
         return [self.run_one(batch, ci) for ci in range(len(self.prepared))]
 
-    def run_one(self, batch: list[tuple[int, int]], ci: int) -> list[str]:
-        """The batch under config ci only (run_faults runs (batch, config) pairs in parallel)."""
+    def run_one(self, batch: list[tuple[int, int]], ci: int, dump=None) -> list[str]:
+        """The batch under config ci only (run_faults runs (batch, config) pairs in parallel).
+        dump: (h, l) uint64 [n_nets], filled with every net's final value (W = 1)."""
         lib, nl, W = self.lib, self.nl, self.W
-        fnet = np.array([b for b, _ in batch] or [0], dtype=np.int32)
-        fpol = np.array([p for _, p in batch] or [0], dtype=np.int32)
+        fnet = [b for b, _ in batch]
+        fpol = [p for _, p in batch]
         for st, in_nets, out_nets, rows, sample in self.prepared[ci:ci + 1]:
             res = np.zeros(64 * W, dtype=np.uint8)
             ns = int(sample.sum())
-            gold = np.zeros(ns * len(out_nets), dtype=np.uint8)
-            rc = lib.run_config(
-                nl.n_nets, nl.n_cells, W, _p(nl.type), _p(nl.a), _p(nl.b), _p(nl.c), _p(nl.out),
-                _p(nl.rank), _p(nl.rd_off), _p(nl.rd_idx), _p(nl.dff_slot), nl.n_dff,
-                _p(nl.const_net), _p(nl.const_val), nl.n_const,
-                len(in_nets), _p(in_nets), rows.shape[0], _p(rows), _p(sample), len(out_nets), _p(out_nets),
-                len(batch), _p(fnet), _p(fpol), _p(res), _p(gold), ctypes.c_long(self.limit))
+            gold = np.zeros(max(1, ns * len(out_nets)), dtype=np.uint8)
+            rc = kernel(lib, nl, W, in_nets, rows, sample, out_nets, fnet, fpol, res, gold, self.limit,
+                        dump=dump)
+            gold = gold[:ns * len(out_nets)]
             if rc != 0:
                 raise RuntimeError(f"{st.name}: the fault-free lane did not settle")
             self.last_gold = (gold, len(out_nets))   # fault-free outputs per sample (2 = X)

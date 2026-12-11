@@ -8,27 +8,32 @@ runs (sim/conesplit.py: cones and groups):
 - X-only fault: P in some config, D in none (strict matrix).
 - U = storage elements the faulty run never definitely writes (latch enable
   exactly 1, or a clean 0 -> 1 clock edge with enable 1, after the faults
-  and deposits settle), union over the P configs; their power-up value is
-  the same for the whole test.
+  and deposits settle), union over the P configs, less the elements some
+  config of the test possibly writes in the faulty run (enable 1 or X, or a
+  possible clock edge): the configs run back to back, so such an element
+  starts a config with what an earlier one left, not its power-up value; it
+  stays X, never deposited (REVIEW 1.2). The rest of U holds its power-up
+  value for the whole test, the same in every config.
 - Cones per config with the end-of-run latch values of the faulty run as
   constants (written latches not in U), the fault's net pinned
   (conesplit.groups_for): independent groups of U.
 - A group is decided when every assignment of its elements (the rest of U
   at X) shows a definite mismatch on the group's own outputs in some P
   config; the fault is detected iff some group is decided. Groups larger
-  than max_group: per output o, the elements whose cone reaches o (as
-  conesplit.decide); still nothing: "group too large" (no case split here).
+  than max_group: per output o, the elements whose cone reaches o; still
+  nothing: "group too large" (no case split). Every group decided without a
+  detection: "not proven" (some assignment of each group escapes alone; the
+  fault may still escape or not: no witness is built).
 - A lane that oscillates (kernel timeout) gives no information, as an Icarus
   run that times out: the fault without deposits -> "timeout"; an
   assignment -> not detected by that config.
 
 Every (fault, group, assignment) is one lane; lanes of many faults share a
-kernel call (run_config_x: per-lane deposits, per-output mismatch masks,
+kernel call (fastsim.kernel: per-lane deposits, per-output mismatch masks,
 definitely-written masks, end-of-run storage values).
 """
 from __future__ import annotations
 
-import ctypes
 import itertools
 import time
 from collections import defaultdict
@@ -50,7 +55,6 @@ class PowerUp:
         self.nl = nl
         self.eng = fastsim.Engine(nl, stims, W=1, limit_factor=limit_factor)
         self.lib = self.eng.lib
-        self.lib.run_config_x.restype = ctypes.c_int
         self._json, self._g = netlist_json, None
         self.cfg_index = {st.name: k for k, st in enumerate(stims)}
         outs = stims[0].out_names
@@ -68,14 +72,15 @@ class PowerUp:
 
     def run(self, cfg: str, lanes: list[tuple[int, int, dict]]):
         """lanes: [(fault net bit, polarity, deposits {slot: 0/1})] (at most LANES).
-        Returns (res, detmap [n_out, W], wr [n_store, W], stq_h, stq_l) as numpy."""
+        Returns (res, detmap [n_out, W], wr [n_store, W], stq_h, stq_l, pw [n_store, W]) as
+        numpy; wr: definitely written, pw: possibly written (after the deposits)."""
         nl = self.nl
         if len(lanes) > LANES:   # fixed lane arrays in fsim.c
             raise ValueError(f"powerup: {len(lanes)} lanes in one call, at most {LANES}")
         st, in_nets, out_nets, rows, sample = self.eng.prepared[self.cfg_index[cfg]]
         W = max(1, (len(lanes) + 1 + 63) // 64)
-        fnet = np.array([n for n, _, _ in lanes] or [0], dtype=np.int32)
-        fpol = np.array([p for _, p, _ in lanes] or [0], dtype=np.int32)
+        fnet = [n for n, _, _ in lanes]
+        fpol = [p for _, p, _ in lanes]
         slots = sorted({sl for _, _, dep in lanes for sl in dep})
         si = {sl: k for k, sl in enumerate(slots)}
         ih = np.zeros((max(1, len(slots)), W), dtype=np.uint64)
@@ -91,25 +96,20 @@ class PowerUp:
                     ih[k, w] |= b
                 else:
                     il[k, w] |= b
-        init_net = np.array([self.q_bit[sl] for sl in slots] or [0], dtype=np.int32)
+        init_net = [self.q_bit[sl] for sl in slots]
         n_store = len(nl.store)
         res = np.zeros(64 * W, dtype=np.uint8)
         ns = int(sample.sum())
         gold = np.zeros(max(1, ns * len(out_nets)), dtype=np.uint8)
         wr = np.zeros((max(1, n_store), W), dtype=np.uint64)
-        sh, sl_ = np.zeros_like(wr), np.zeros_like(wr)
-        det = np.zeros((len(out_nets), W), dtype=np.uint64)
-        rc = self.lib.run_config_x(
-            nl.n_nets, nl.n_cells, W, _p(nl.type), _p(nl.a), _p(nl.b), _p(nl.c), _p(nl.out),
-            _p(nl.rank), _p(nl.rd_off), _p(nl.rd_idx), _p(nl.dff_slot), nl.n_dff,
-            _p(nl.const_net), _p(nl.const_val), nl.n_const,
-            len(in_nets), _p(in_nets), rows.shape[0], _p(rows), _p(sample), len(out_nets), _p(out_nets),
-            len(lanes), _p(fnet), _p(fpol), _p(res), _p(gold), ctypes.c_long(self.eng.limit),
-            len(slots), _p(init_net), _p(ih), _p(il), _p(im),
-            _p(nl.st_slot), n_store, _p(nl.st_net), _p(wr), _p(sh), _p(sl_), _p(det))
+        pw, sh, sl_ = np.zeros_like(wr), np.zeros_like(wr), np.zeros_like(wr)
+        det = np.zeros((max(1, len(out_nets)), W), dtype=np.uint64)
+        rc = fastsim.kernel(self.lib, nl, W, in_nets, rows, sample, out_nets, fnet, fpol, res, gold,
+                            self.eng.limit, init=(init_net, ih, il, im) if slots else None,
+                            store=(wr, pw, sh, sl_), detmap=det)
         if rc != 0:
             raise RuntimeError(f"{cfg}: the fault-free lane did not settle")
-        return res, det, wr, sh, sl_
+        return res, det, wr, sh, sl_, pw
 
     @staticmethod
     def lane_bit(arr2d, lane):
@@ -121,7 +121,7 @@ class PowerUp:
         """faults: X-only fault rows (net, polarity, id); p_cfgs: fault index -> P configs.
         max_u: faults with a larger U are not decided ("U too large", no cones).
         leave_x: elements the fault-free run never writes stay X (not enumerated):
-        detected then still means detected for every power-up state, escapes less exact.
+        detected then still means detected for every power-up state, "not proven" more often.
         Returns fault index -> {verdict, k, groups}."""
         cs, nl = self.cs, self.nl
         t0 = time.time()
@@ -129,22 +129,24 @@ class PowerUp:
         pol = {i: int(f["polarity"]) for i, f in enumerate(faults)}
         need_cones = max_u is None or max_u > full_k
         u0 = set()   # never written in the fault-free run (lane 0) of some config: left at X
-        # 1. U and end-of-run latch values per (fault, config)
+        # 1. per (fault, config of the test): the elements possibly written; per P config also
+        # U and the end-of-run latch values
         U = defaultdict(set)
+        written = defaultdict(set)   # possibly written in some config: never deposited
         consts = defaultdict(list)
         timeout = set()
-        by_cfg = defaultdict(list)
-        for i, cl in p_cfgs.items():
-            for c in cl:
-                by_cfg[c].append(i)
-        for c, idx in by_cfg.items():
+        idx = sorted(p_cfgs)
+        for c in self.cfg_index:
             for b0 in range(0, len(idx), LANES):
                 part = idx[b0:b0 + LANES]
-                res, _, wr, sh, sl = self.run(c, [(bit[i], pol[i], {}) for i in part])
-                if leave_x:
+                res, _, wr, sh, sl, pw = self.run(c, [(bit[i], pol[i], {}) for i in part])
+                if leave_x and any(c in p_cfgs[i] for i in part):
                     u0 |= set(np.nonzero(self.lane_bit(wr, 0) == 0)[0].tolist())
                 for j, i in enumerate(part):
                     lane = j + 1
+                    written[i] |= set(np.nonzero(self.lane_bit(pw, lane))[0].tolist())
+                    if c not in p_cfgs[i]:
+                        continue
                     if res[lane] & 4:
                         timeout.add(i)   # oscillates: no verdict (Icarus: run timed out)
                     w_ = self.lane_bit(wr, lane)
@@ -158,6 +160,8 @@ class PowerUp:
                             if nl.store_is_latch[k]:
                                 const[self.q_bit[k]] = int(h_[k])
                         consts[i].append(const)
+        for i in U:   # REVIEW 1.2: a written element does not keep its power-up value
+            U[i] -= written[i]
         if leave_x:
             # sound: a lane detected with these elements still X is detected for every
             # value of them (3-valued), so only the rest of U is enumerated
@@ -212,7 +216,7 @@ class PowerUp:
 
             def one(args):
                 c, part = args
-                res, det, _, _, _ = self.run(c, [(bit[j[0]], pol[j[0]], j[3]) for j in part])
+                res, det, *_ = self.run(c, [(bit[j[0]], pol[j[0]], j[3]) for j in part])
                 out = []
                 for k, j in enumerate(part):
                     lane = k + 1
@@ -250,7 +254,7 @@ class PowerUp:
             if d1.get(i):
                 verdict[i] = {"verdict": "detected", "method": "group", "k": len(Ul)}
             elif all(len(grp) <= max_group for grp in groups):
-                verdict[i] = {"verdict": "escapes", "k": len(Ul)}
+                verdict[i] = {"verdict": "not proven", "k": len(Ul)}
             else:
                 outs = sorted({p for ps in epos.values() for p in ps})
                 rest[i] = [(sorted(e for e, ps in epos.items() if o in ps), {o}) for o in outs]

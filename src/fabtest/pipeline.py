@@ -1074,9 +1074,11 @@ def clock_nets(nl) -> set:
 def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8, seed: int = 4) -> str:
     """Every fault of the clock network (clock_nets) in the run's first n_configs configs,
     each with `states` random power-up states of the fabric's flops (Tile_* storage, not the
-    latches): a stuck clock freezes the flops after it, which the fault simulation can only
-    call X (P). A fault detected in every state by some config counts as detected (an
-    estimate: the power-up check's proof is too slow on a whole fabric). run/clock.json."""
+    latches) that no config possibly writes in the faulty run (the others start each config
+    with what the one before left: X): a stuck clock freezes the flops after it, which the
+    fault simulation can only call X (P). A fault detected in every state by some config
+    counts as detected (an estimate: the power-up check's proof is too slow on a whole
+    fabric). run/clock.json."""
     import numpy as np
     from fabtest.sim.fastsim import fastsim, powerup as pu_mod
     t0 = time.time()
@@ -1090,7 +1092,19 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     flops = [k for k in range(len(nl.store)) if not nl.store_is_latch[k] and nl.store_names[k].startswith("Tile_")]
     rnd = random.Random(seed)
     st = [{k: rnd.getrandbits(1) for k in flops} for _ in range(states)]
-    lanes = [(nl.net_bit[f["net"]], int(f["polarity"]), st[r]) for f in faults for r in range(states)]
+    # the configs run back to back: a flop some config possibly writes in the faulty run
+    # starts the next config with what that one left, not its power-up state; it stays X
+    # (REVIEW 1.2). The others hold their power-up state through the whole test.
+    base = [(nl.net_bit[f["net"]], int(f["polarity"]), {}) for f in faults]
+    fset = set(flops)
+    written = [set() for _ in base]
+    for c in stims:
+        for i in range(0, len(base), pu_mod.LANES):
+            *_, pw = pu.run(c.name, base[i:i + pu_mod.LANES])
+            for j in range(len(base[i:i + pu_mod.LANES])):
+                written[i + j] |= fset.intersection(np.nonzero(pu.lane_bit(pw, j + 1))[0].tolist())
+    lanes = [(b, p, {k: v for k, v in st[r].items() if k not in written[fi]})
+             for fi, (b, p, _) in enumerate(base) for r in range(states)]
     det = np.zeros(len(lanes), dtype=bool)
     for c in stims:
         for i in range(0, len(lanes), 1000):
@@ -1106,7 +1120,8 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     atomic_write_text(run / "clock.json", json.dumps({
         "faults": len(faults), "detected": int(every.sum()), "states": states, "configs": len(stims),
         "configs_sha": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
-        "netlist": synth.netlist_key(work), "by_tile": {k: v for k, v in sorted(by.items())},
+        "netlist": synth.netlist_key(work), "kernel": fastsim.kernel_key(),
+        "by_tile": {k: v for k, v in sorted(by.items())},
         "missed": [f["path"] + f":{f['polarity']}" for f, d in zip(faults, every) if not d]}, indent=0))
     L = [f"fabtest clockcheck: {len(faults)} clock-network faults, {int(every.sum())} detected in every one of "
          f"{states} random power-up states by {len(stims)} configs ({time.time() - t0:.0f} s)"]
@@ -1191,8 +1206,9 @@ def report(spec, run: Path) -> str:
     if ck.exists():
         m = json.loads(ck.read_text())
         w = work_of(run)
+        from fabtest.sim.fastsim import fastsim
         if m.get("configs_sha") == hashlib.sha1((run / "configs.json").read_bytes()).hexdigest() and \
-                (w is None or synth.netlist_ok(w, m.get("netlist"))):
+                (w is None or synth.netlist_ok(w, m.get("netlist"))) and m.get("kernel") == fastsim.kernel_key():
             L.append(f"  clock network: {m['detected']} of {m['faults']} faults detected in every one of "
                      f"{m['states']} random power-up states ({m['configs']} configs; fabtest clockcheck)")
     op = opaque_bels(spec)

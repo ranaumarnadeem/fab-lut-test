@@ -111,11 +111,7 @@ def dump_latches(nl, st, latch_nets: np.ndarray) -> np.ndarray:
     eng = fastsim.Engine(nl, [st], W=1, limit_factor=200)
     h = np.zeros(nl.n_nets, dtype=np.uint64)
     lo = np.zeros(nl.n_nets, dtype=np.uint64)
-    eng.lib.set_dump(fastsim._p(h), fastsim._p(lo))
-    try:
-        eng.run_one([], 0)
-    finally:
-        eng.lib.set_dump(None, None)
+    eng.run_one([], 0, dump=(h, lo))
     h1, l1 = (h & np.uint64(1)).astype(np.int8), (lo & np.uint64(1)).astype(np.int8)
     v = np.where(h1 & l1, 2, np.where(h1, 1, 0)).astype(np.int8)
     return v[latch_nets]

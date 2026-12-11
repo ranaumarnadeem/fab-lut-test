@@ -15,9 +15,11 @@ is still equal, and that clock satisfies the window problem (the window only fre
 fabric constrains). SAT proves nothing about the fabric (the free inputs may be unreachable).
 
 Not decided: faults whose cone reaches a flop clock (a stuck clock is not a next-state
-difference), windows over MAX_CELLS cells and solves over BUDGET conflicts. Combinational
-loops need nothing special: the CNF allows every fixed point of both circuits, a superset of
-what the gates can hold.
+difference), windows over MAX_CELLS cells and solves over BUDGET conflicts, and UNSAT when the
+fault's cone holds a combinational loop: the CNF allows only fixed points, so a fault that
+makes a loop oscillate (no fixed point, but a visible difference on silicon) would come out
+UNSAT (REVIEW S1). A net that is itself a top output port is observed (a pass-through from an
+input port, with no cell on it: REVIEW S2).
 
 Statuses: U untestable (proof), T testable in its window, C not decided. why (after a
 check): dead (the cone reaches no window output and no storage element) or redundant (SAT
@@ -34,6 +36,29 @@ import numpy as np
 AND, OR, NOT, BUF, LATCH, DFF = 0, 1, 2, 3, 4, 5
 MAX_CELLS = 200_000
 BUDGET = 20_000   # SAT conflicts per solve; over it: C (not decided)
+
+
+def _has_loop(cells: list[int], out, readers) -> bool:
+    """A combinational cycle among cells (edges: a cell to the readers of its output)."""
+    inside = set(cells)
+    state: dict[int, int] = {}   # 1 on the DFS path, 2 done
+    for root in cells:
+        if root in state:
+            continue
+        state[root] = 1
+        stack = [(root, iter([int(r) for r in readers(int(out[root])) if int(r) in inside]))]
+        while stack:
+            c, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                state[c] = 2
+                stack.pop()
+            elif state.get(nxt) == 1:
+                return True
+            elif nxt not in state:
+                state[nxt] = 1
+                stack.append((nxt, iter([int(r) for r in readers(int(out[nxt])) if int(r) in inside])))
+    return False
 
 
 def instances(nl) -> np.ndarray:
@@ -54,7 +79,7 @@ class Checker:
         for net, cell in nl.driver.items():
             self.drv[net] = cell
         self.ins = np.stack([nl.a, nl.b, nl.c], axis=1)
-        self.out_ports = {b for b in nl.port_bits.values() if self.drv[b] >= 0}
+        self.out_ports = {int(b) for b in nl.out_bits}   # top output port bits
         self.const = {int(n): int(v) for n, v in zip(nl.const_net, nl.const_val) if v in (0, 1)} if nl.n_const else {}
         self.why = ""
         self.budget = BUDGET
@@ -74,6 +99,8 @@ class Checker:
         typ, out, ins = self.nl.type, self.nl.out, self.ins
         self.hits, self.undecided = [], []
         self.why = "dead"
+        if net in self.out_ports and self.drv[net] < 0:
+            return "T"   # an input wired straight to a top output: seen directly
         rd = self.readers(net)
         win = {int(self.inst[c]) for c in rd}
         if self.drv[net] >= 0:
@@ -198,6 +225,9 @@ class Checker:
             if r is None:
                 return "C"   # over the conflict budget (e.g. a multiplier miter)
             if not r:
+                if _has_loop(cone_cells, out, self.readers):
+                    self.why = "loop"
+                    return "C"   # no fixed point differs, but the loop may oscillate (S1)
                 return "U"
             if fixes is not None:
                 free = [m for m in V if m not in F and isfree(m)]

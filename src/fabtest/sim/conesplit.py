@@ -1,7 +1,8 @@
-"""Cone-split exhaustive power-up enumeration (exact, no k cap).
+"""Cones and groups for the power-up check (sim/fastsim/powerup.py, which decides).
 
-For a fault, U = storage elements it leaves unwritten (power-up value
-unknown, held for the whole test, the same in every config). Instead of
+For a fault, U = storage elements no config of the test possibly writes in
+the faulty run (power-up value unknown, held for the whole test, the same in
+every config) and some P config leaves unwritten. Instead of
 enumerating 2^|U| assignments, U is split into groups whose forward cones
 to the observed outputs share no cell; each group is enumerated on its own
 with the rest of U at X.
@@ -22,17 +23,9 @@ It is used for a config only if no UserCLK edge happens before its last
 frame strobe (nothing can store a U-dependent value while latches are
 still X); otherwise no cell is treated as constant in that config (the
 cell's A2, which clocks between its two writes).
-
-Verdict. Strict D in some config: detected (monotone in X). Otherwise a
-group escapes under a local assignment if no config shows a 0/1 mismatch on
-the group's own observed sample bits. The fault is detected for every
-power-up state iff some group has no escaping assignment; else it escapes,
-with a witness made of one escaping assignment per group. A group larger
-than `max_group` stops the decision for that fault (reported, not sampled).
 """
 from __future__ import annotations
 
-import itertools
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -218,100 +211,3 @@ def groups_for(g: Graph, elem_cells: dict[int, str], U: list[int],
 
 def group_outputs(g: Graph, cells: set[str], out_bits: set[int]) -> set[int]:
     return {g.cells[c]["out"] for c in cells if g.cells[c]["out"] in out_bits}
-
-
-def mismatch_on(golden: list[str], faulty: list[str], positions: set[int]) -> bool:
-    for gs, fs in zip(golden, faulty):
-        for p in positions:
-            if gs[p] in "01" and fs[p] in "01" and gs[p] != fs[p]:
-                return True
-    return False
-
-
-def _no_escape(run, golden, p_cfgs, elems: list[int], pos: set[int]):
-    """First assignment of `elems` (others at X) with no mismatch on `pos`, or None."""
-    runs = 0
-    for bits in itertools.product((0, 1), repeat=len(elems)):
-        dep = dict(zip(elems, bits))
-        hit = False
-        for c in (p_cfgs if pos else []):
-            runs += 1
-            if mismatch_on(golden[c], run(c, dep), pos):
-                hit = True
-                break
-        if not hit:
-            return dep, runs
-    return None, runs
-
-
-def decide(run, golden: dict[str, list[str]], p_cfgs: list[str], regroup,
-           branchable: set[int], max_group: int = 16, max_depth: int = 8,
-           fixed: dict[int, int] | None = None) -> dict:
-    """run(cfg, deposits) -> samples; regroup(fixed) -> (groups, group_pos, elem_pos)
-    for the elements not in `fixed`, with the fixed ones pinned as constants.
-
-    1. Groups (smallest first): one escaping local assignment decides a group;
-       the fault is detected iff some group has none.
-    2. A group is larger than max_group and no small group decided: per
-       observed output o, S_o = elements whose cone reaches o (the rest
-       cannot affect o); if |S_o| <= max_group and every assignment of S_o
-       mismatches on o in some config, detected (a sufficient condition).
-    3. Still undecided: case split (Shannon expansion) on one element of the
-       largest group that is never possibly written in any config (it holds
-       its power-up value for the whole test, so pinning it is exact):
-       detected iff both values give detected; an escape in either value is
-       an escape with that value in the witness.
-    4. Depth or branchable elements exhausted: "group too large".
-    """
-    fixed = dict(fixed or {})
-    groups, group_pos, elem_pos = regroup(fixed)
-    sizes = [len(x) for x in groups]
-
-    def wrap(run_dep):
-        return lambda c, dep: run(c, {**fixed, **dep})
-
-    r_run = wrap(run)
-    witness: dict[int, int] = dict(fixed)
-    runs = 0
-    big = []
-    for grp, pos in sorted(zip(groups, group_pos), key=lambda gp: len(gp[0])):
-        if len(grp) > max_group:
-            big.append(grp)
-            continue
-        esc, n = _no_escape(r_run, golden, p_cfgs, grp, pos)
-        runs += n
-        if esc is None:
-            return {"verdict": "detected", "method": "group", "group_sizes": sizes,
-                    "detecting_group": grp, "runs": runs, "fixed": fixed}
-        witness.update(esc)
-    if not big:
-        return {"verdict": "escapes", "group_sizes": sizes, "witness": witness, "runs": runs,
-                "fixed": fixed}
-    outs = sorted({p for ps in elem_pos.values() for p in ps})
-    tried = []
-    for o in outs:
-        s_o = sorted(e for e, ps in elem_pos.items() if o in ps)
-        tried.append(len(s_o))
-        if len(s_o) > max_group:
-            continue
-        esc, n = _no_escape(r_run, golden, p_cfgs, s_o, {o})
-        runs += n
-        if esc is None:
-            return {"verdict": "detected", "method": "output", "group_sizes": sizes,
-                    "detecting_output": o, "detecting_elements": s_o, "runs": runs, "fixed": fixed}
-    cand = [e for e in max(big, key=len) if e in branchable]
-    if len(fixed) >= max_depth or not cand:
-        return {"verdict": "group too large", "group_sizes": sizes, "too_large": max(sizes),
-                "output_set_sizes": tried, "runs": runs, "fixed": fixed}
-    # branch on the candidate reaching the most outputs (most likely to split the group)
-    e = max(cand, key=lambda x: (len(elem_pos.get(x, ())), -x))
-    branches = []
-    for v in (0, 1):
-        r = decide(run, golden, p_cfgs, regroup, branchable, max_group, max_depth, {**fixed, e: v})
-        runs += r["runs"]
-        branches.append(r)
-        if r["verdict"] != "detected":
-            return {**r, "runs": runs, "split_on": e}
-    return {"verdict": "detected", "method": "case split", "split_on": e,
-            "group_sizes": sizes, "runs": runs, "fixed": fixed,
-            "branch_methods": [b.get("method") for b in branches]}

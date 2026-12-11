@@ -2,9 +2,9 @@
 
 Under one config, most (fault, config) pairs cannot change a sampled output: the fault's net
 is held at its stuck value by the loaded configuration (class N), or no path of non-constant
-nets leads from it to a sampled pad (class U). Their status is the fault-free lane's: P when
-the fault-free outputs show X at a sample, else U. Only the other pairs are simulated by the
-fastsim kernel, which stays the referee and is not changed.
+nets leads from it to a sampled pad (class U). Their status is U: no sampled output can
+differ from the fault-free one (P too needs a difference: an X against a definite value).
+Only the other pairs are simulated, by the fastsim kernel, which stays the referee.
 
 Per config: one fault-free kernel run (W = 1) over the load rows with the net dump gives the
 configuration latches' values after the load and the flops clocked during it (their D / E
@@ -95,26 +95,13 @@ def _run1(nl, st, nrows: int, sample, outs, limit_factor: int, dump=None):
     """One fault-free kernel run (W = 1) over the first nrows rows: (res, gold)."""
     from fabtest.sim.fastsim import fastsim
     lib = fastsim.build_lib()
-    lib.run_config.restype = ctypes.c_int
-    p = fastsim._p
-    in_nets = np.array([nl.port_bits[n] for n in st.in_names], dtype=np.int32)
-    rows = np.ascontiguousarray(np.asarray(st.rows)[:nrows], dtype=np.uint8)
+    in_nets = [nl.port_bits[n] for n in st.in_names]
+    rows = np.asarray(st.rows)[:nrows]
     sample = np.ascontiguousarray(sample, dtype=np.uint8)
-    outs = np.ascontiguousarray(outs, dtype=np.int32)
     res = np.zeros(64, dtype=np.uint8)
     gold = np.zeros(max(1, int(sample.sum()) * len(outs)), dtype=np.uint8)
-    z = np.zeros(1, dtype=np.int32)
-    if dump is not None:
-        lib.set_dump(p(dump[0]), p(dump[1]))
-    try:
-        rc = lib.run_config(nl.n_nets, nl.n_cells, 1, p(nl.type), p(nl.a), p(nl.b), p(nl.c), p(nl.out),
-                            p(nl.rank), p(nl.rd_off), p(nl.rd_idx), p(nl.dff_slot), nl.n_dff,
-                            p(nl.const_net), p(nl.const_val), nl.n_const,
-                            len(in_nets), p(in_nets), nrows, p(rows), p(sample), len(outs), p(outs),
-                            0, p(z), p(z), p(res), p(gold), ctypes.c_long(limit_factor * nl.n_cells))
-    finally:
-        if dump is not None:
-            lib.set_dump(None, None)
+    rc = fastsim.kernel(lib, nl, 1, in_nets, rows, sample, outs, [], [], res, gold,
+                        limit_factor * nl.n_cells, dump=dump)
     if rc != 0:
         raise RuntimeError(f"fsim2.prune: {st.name}: the fault-free lane did not settle")
     return res, gold
@@ -190,35 +177,9 @@ def classify(nl, st, items: list[tuple[int, int]], limit_factor: int, ncfg: int)
 
 
 def run_one(eng, batch: list[tuple[int, int]], ci: int) -> tuple[list[str], str]:
-    """fastsim.Engine.run_one (same kernel call and fault-free check against the model),
-    also returning the fault-free lane's status: P when lane 0 shows X at a sampled output,
-    else U (the status of every pruned pair of this config)."""
-    p = _p()
-    lib, nl, W = eng.lib, eng.nl, eng.W
-    fnet = np.array([b for b, _ in batch] or [0], dtype=np.int32)
-    fpol = np.array([q for _, q in batch] or [0], dtype=np.int32)
-    st, in_nets, out_nets, rows, sample = eng.prepared[ci]
-    res = np.zeros(64 * W, dtype=np.uint8)
-    ns = int(sample.sum())
-    gold = np.zeros(ns * len(out_nets), dtype=np.uint8)
-    rc = lib.run_config(
-        nl.n_nets, nl.n_cells, W, p(nl.type), p(nl.a), p(nl.b), p(nl.c), p(nl.out),
-        p(nl.rank), p(nl.rd_off), p(nl.rd_idx), p(nl.dff_slot), nl.n_dff,
-        p(nl.const_net), p(nl.const_val), nl.n_const,
-        len(in_nets), p(in_nets), rows.shape[0], p(rows), p(sample), len(out_nets), p(out_nets),
-        len(batch), p(fnet), p(fpol), p(res), p(gold), ctypes.c_long(eng.limit))
-    if rc != 0:
-        raise RuntimeError(f"{st.name}: the fault-free lane did not settle")
-    if st.expected is not None and st.name not in eng.checked:
-        n_out = len(out_nets)
-        g = ["".join("x" if v == 2 else str(v) for v in gold[k * n_out:(k + 1) * n_out]) for k in range(ns)]
-        ok = [all(e == "x" or a == e for a, e in zip(x, y)) for x, y in zip(g, st.expected)]
-        if len(g) != len(st.expected) or not all(ok):
-            bad = ok.index(False) if not all(ok) else min(len(g), len(st.expected))
-            raise RuntimeError(f"{st.name}: fault-free lane differs from the model at sample {bad}")
-        eng.checked.add(st.name)
-    v = res[1:len(batch) + 1]
-    stat = np.where(v & 1, "D", np.where(v & 4, "T", np.where(v & 2, "P", "U"))).tolist()
-    return stat, ("P" if res[0] & 2 else "U")
+    """fastsim.Engine.run_one, also returning the status of every pruned pair of this
+    config: U. A pruned fault cannot change a sampled output, and P needs an X where the
+    fault-free output is a definite value (REVIEW 1.4)."""
+    return eng.run_one(batch, ci), "U"
 
 

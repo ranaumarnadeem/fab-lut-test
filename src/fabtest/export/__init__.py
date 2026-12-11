@@ -58,24 +58,43 @@ def arch(spec) -> dict:
             "border_rows": a.get("IncludeBorderRows", False)}
 
 
-def frame_words(ff, words: dict, order: list[int] | None) -> list[int]:
-    """Config words after the header: per column X and frame f the address word and the
-    rows R-2 .. 1 (ConfigFSM counts the row down), then desync. Model tile (x, y) is
-    column x + 1 (W_IO at x = -1)."""
+def frames_of(ff, words: dict) -> dict:
+    """(column X, frame f) -> {row y: word} of a config's frame words (FullFabric.frame_words,
+    per tile). Model tile (x, y) is column x + 1 (W_IO at x = -1)."""
+    fr: dict = {}
+    for t, w in words.items():
+        for f in range(ff.frames):
+            fr.setdefault((t[0] + 1, f), {})[t[1]] = w[f] if f < len(w) else 0
+    return fr
+
+
+def frame_list(ff, frames: dict, order: list[int] | None) -> list[list[int]]:
+    """Per column X < C and frame f in `order`: the address word and the rows R-2 .. 1
+    (ConfigFSM counts the row down), 0 where no tile has bits."""
     out = []
-    frames = order if order is not None else list(range(ff.frames))
     for X in range(ff.C):
-        col = {t[1]: w for t, w in words.items() if t[0] + 1 == X}
-        for f in frames:
-            out.append((X << 27) | (1 << f))
-            out += [(col[y][f] if y in col and f < len(col[y]) else 0) for y in range(ff.R - 2, 0, -1)]
+        for f in (order if order is not None else range(ff.frames)):
+            col = frames.get((X, f), {})
+            out.append([(X << 27) | (1 << f)] + [col.get(y, 0) for y in range(ff.R - 2, 0, -1)])
     return out
 
 
 def bitstream(ff, spec, words: dict, order: list[int] | None) -> bytes:
     a = arch(spec)
-    body = frame_words(ff, words, order) + [1 << a["desync"]]
+    body = [w for fr in frame_list(ff, frames_of(ff, words), order) for w in fr] + [1 << a["desync"]]
     return bytes.fromhex(a["header"]) + b"".join(w.to_bytes(4, "big") for w in body)
+
+
+def load_stream(ff, spec, frames: dict, order: list[int] | None) -> list:
+    """The words a tester writes to load one config (the .bin of bitstream()): the header,
+    the frames, the desync word, with None where load_protocol pauses (LOAD_IDLE clocks
+    without a strobe after each frame). fabtest cfgtest simulates exactly this load."""
+    a = arch(spec)
+    h = bytes.fromhex(a["header"])
+    out: list = [int.from_bytes(h[i:i + 4], "big") for i in range(0, len(h), 4)]
+    for fr in frame_list(ff, frames, order):
+        out += fr + [None]
+    return out + [1 << a["desync"]]
 
 
 def load_protocol(ff, spec) -> dict:
@@ -418,8 +437,13 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
         sh = out / "tb" / "run_icarus.sh"
         sh.write_text(run_script(spec, runs, pt))
         sh.chmod(0o755)
-    plan = cover_plan(run, {n: v["load_s"]["parallel_50MHz"] + v["vectors_s_50MHz"]
-                             for n, v in manifest["configs"].items()})
+    # plan.csv comes from the fault simulation, which loads in the fault-simulated frame order:
+    # with --canonical the .bin files load another way (REVIEW E1)
+    plan = None if canonical else cover_plan(run, {n: v["load_s"]["parallel_50MHz"] + v["vectors_s_50MHz"]
+                                                   for n, v in manifest["configs"].items()})
+    if canonical:
+        manifest["plan_note"] = "no plan.csv: its coverage is for the fault-simulated frame order"
+        (out / "plan.csv").unlink(missing_ok=True)
     if plan:
         with (out / "plan.csv").open("w", newline="") as fh:
             w = csv.writer(fh)

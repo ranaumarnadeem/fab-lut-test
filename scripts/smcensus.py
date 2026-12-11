@@ -51,9 +51,9 @@ Sources, per counter (all sound for what they state):
         output is evaluated symbolically under the config's code (does the fault net reach the
         mux output with every other data input unknown).
   act, own, pin, mem, bo differs, pad differs
-        the existing kernel (fsim.c through ctypes, as sim/fastsim/powerup.py calls it:
-        run_config_x with arbitrary nets as observed outputs and the per-output mismatch
-        masks; fastsim.py and fsim.c are not edited). Sampled at two steps of every vector
+        the kernel (fsim.c through fastsim.kernel, as sim/fastsim/powerup.py calls it:
+        with arbitrary nets as observed outputs and the per-output mismatch
+        masks). Sampled at two steps of every vector
         (inputs applied, and after the clock), the pads at the stimulus' own samples.
   bo X, pad X
         the kernel's "X seen" bit on a rectangle (outputs x steps) on which the fault-free
@@ -69,7 +69,6 @@ two and pack.mux_nets / nearest_muxes are compared in the output.
 from __future__ import annotations
 
 import csv
-import ctypes
 import hashlib
 import json
 import pickle
@@ -548,40 +547,24 @@ class Kern:
 
     def __init__(self, nl, limit_factor: int = 200):
         from fabtest.sim.fastsim import fastsim
-        self._p = fastsim._p
+        self.fs = fastsim
         self.lib = fastsim.build_lib()
-        self.lib.run_config.restype = ctypes.c_int
-        self.lib.run_config_x.restype = ctypes.c_int
         self.nl, self.limit = nl, limit_factor * nl.n_cells
 
     def run(self, rows, in_nets, sample, out_nets, faults, detmap: bool = False):
         """faults: [(net, polarity)] (at most 1023). Returns (res per lane, gold [samples,
         outs] of the fault-free lane (2 = X), det [outs, W] or None)."""
-        nl, _p = self.nl, self._p
+        nl = self.nl
         W = max(1, (len(faults) + 1 + 63) // 64)
         if W > 16:
             raise ValueError("at most 1023 faults per kernel call")
-        fnet = np.array([b for b, _ in faults] or [0], dtype=np.int32)
-        fpol = np.array([p for _, p in faults] or [0], dtype=np.int32)
-        out_nets = np.ascontiguousarray(out_nets, dtype=np.int32)
         sample = np.ascontiguousarray(sample, dtype=np.uint8)
         res = np.zeros(64 * W, dtype=np.uint8)
         ns = int(sample.sum())
         gold = np.zeros(max(1, ns * len(out_nets)), dtype=np.uint8)
-        head = (nl.n_nets, nl.n_cells, W, _p(nl.type), _p(nl.a), _p(nl.b), _p(nl.c), _p(nl.out),
-                _p(nl.rank), _p(nl.rd_off), _p(nl.rd_idx), _p(nl.dff_slot), nl.n_dff,
-                _p(nl.const_net), _p(nl.const_val), nl.n_const,
-                len(in_nets), _p(in_nets), rows.shape[0], _p(rows), _p(sample), len(out_nets), _p(out_nets),
-                len(faults), _p(fnet), _p(fpol), _p(res), _p(gold), ctypes.c_long(self.limit))
-        det = None
-        if detmap:
-            det = np.zeros((max(1, len(out_nets)), W), dtype=np.uint64)
-            z32 = np.zeros(1, dtype=np.int32)
-            z64 = np.zeros((1, W), dtype=np.uint64)
-            rc = self.lib.run_config_x(*head, 0, _p(z32), _p(z64), _p(z64), _p(z64),
-                                       None, 0, None, None, None, None, _p(det))
-        else:
-            rc = self.lib.run_config(*head)
+        det = np.zeros((max(1, len(out_nets)), W), dtype=np.uint64) if detmap else None
+        rc = self.fs.kernel(self.lib, nl, W, in_nets, rows, sample, out_nets, [b for b, _ in faults],
+                            [p for _, p in faults], res, gold, self.limit, detmap=det)
         if rc != 0:
             raise RuntimeError("the fault-free lane did not settle")
         return res, gold[:ns * len(out_nets)].reshape(ns, len(out_nets)), det

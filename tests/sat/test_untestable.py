@@ -5,8 +5,9 @@
 
 Tile T: a mux of a and b to a pad, an AND with a constant 0 (s-a-0 redundant, s-a-1
 testable), an inverter nobody reads (dead), a flop (D = a & b; observed through its next
-state), a combinational loop, a clock net (not decided). Tile N reads one T output: the
-window takes both tiles.
+state), a combinational loop, a clock net (not decided), a ring that only the fault makes
+oscillate (not decided, S1). Tile N reads one T output: the window takes both tiles. A pad
+input wired straight to a pad output is observed (S2).
 """
 from __future__ import annotations
 
@@ -42,6 +43,7 @@ class Net:
         self.rd_off[1:] = np.cumsum([len(r) for r in rd])
         self.rd_idx = np.array([i for r in rd for i in r], dtype=np.int32)
         self.port_bits = ports
+        self.out_bits = np.array(sorted({b for n, b in ports.items() if n.startswith("o")}), dtype=np.int64)
         self.const_net = np.array(list(consts), dtype=np.int32)
         self.const_val = np.array(list(consts.values()), dtype=np.int32)
         self.n_const = len(consts)
@@ -59,8 +61,14 @@ def main() -> None:
         ("T.and3", AND, [0, 1], 12), ("T.ff", DFF, [3, 4, 12], 13),
         ("T.loop", OR, [15, 0], 14), ("T.buf", BUF, [14], 15), ("N.inv", NOT, [14], 16),
         ("T.cfg", LATCH, [4, 0], 2),
+        # 17 = b & GND, a ring 18 -> 19 -> 20 -> 18 that oscillates when 17 is 1, 19 -> pad o6:
+        # no fixed point differs (UNSAT), yet the ring oscillates on silicon (REVIEW S1)
+        ("T.gnd2", AND, [1, 5], 17), ("T.r1", AND, [17, 20], 18), ("T.r2", BUF, [18], 19),
+        ("T.r3", NOT, [19], 20),
     ]
-    ports = {"a": 0, "b": 1, "clk": 3, "en": 4, "o1": 9, "o2": 10, "o3": 13, "o5": 16}
+    # 21: input pin wired straight to the output opass, no cell on it (REVIEW S2)
+    ports = {"a": 0, "b": 1, "clk": 3, "en": 4, "o1": 9, "o2": 10, "o3": 13, "o5": 16, "o6": 19,
+             "pin": 21, "opass": 21}
     nl = Net(cells, ports, {5: 0})
     ck = ut.Checker(nl)
     want = [((9, 0), "T", ""), ((9, 1), "T", ""), ((6, 0), "T", ""),
@@ -68,7 +76,8 @@ def main() -> None:
             ((11, 0), "U", "dead"), ((11, 1), "U", "dead"),
             ((12, 0), "T", ""), ((13, 1), "T", ""),
             ((14, 0), "T", ""), ((15, 1), "T", ""),
-            ((3, 0), "C", ""), ((2, 1), "T", "")]
+            ((3, 0), "C", ""), ((2, 1), "T", ""),
+            ((17, 1), "C", ""), ((21, 0), "T", ""), ((21, 1), "T", "")]
     fails = []
     for (n, p), st, why in want:
         got = ck.check(n, p)

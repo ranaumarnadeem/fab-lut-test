@@ -3,7 +3,8 @@
 
   python3 tests/run_all.py            quick: spec, R0, model (2 configs per set), CLI, safety
                                       rules, export + bit_gen (2 configs), cfgtest (build,
-                                      fault-free), SAT; about 10 min
+                                      fault-free), SAT, the kernel against an oracle, the
+                                      power-up rules; about 10 min
   python3 tests/run_all.py --full     also R1 (stored 50k-fault run, local), model on all 96
                                       configs, Icarus replay (2 configs), R2 routing, the
                                       validation fabrics F1 / F2 end to end, `fabtest run` on the
@@ -35,6 +36,8 @@ QUICK = {
     "export": [T / "export" / "test_export_demo.py"],
     "cfgtest": [T / "cfgtest" / "test_cfgtest_demo.py"],
     "sat": [T / "sat" / "test_untestable.py"],
+    "oracle": [T / "sim" / "test_kernel_oracle.py"],
+    "powerup": [T / "sim" / "test_powerup.py"],
 }
 FULL = {
     "r1": [T / "patterns" / "regress_demo.py", "--level", "R1"],
