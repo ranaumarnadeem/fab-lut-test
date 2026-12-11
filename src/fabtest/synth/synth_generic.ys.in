@@ -23,6 +23,6 @@ opt_clean -purge
 rename -enumerate -pattern n%
 
 @CHECK@
-tee -o @OUT@.stat stat
-write_verilog -noattr -noexpr -nohex -nodec @OUT@.v
-write_json @OUT@.json
+tee -o "@OUT@.stat" stat
+write_verilog -noattr -noexpr -nohex -nodec "@OUT@.v"
+write_json "@OUT@.json"

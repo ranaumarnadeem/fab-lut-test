@@ -34,10 +34,17 @@ from fabtest.paths import SYNTH, ext_tool  # noqa: E402
 from fabtest.util import atomic_open, atomic_write_json, sha1_file  # noqa: E402
 TEMPLATE = SYNTH / "synth_generic.ys.in"
 MODELS = {"sram_1rw1r_32_256_8_sky130": ROOT / "rtl" / "bram" / "sram_model.v"}
+
+
+def q(p) -> str:
+    """A path in a yosys script, quoted (a checkout or work dir path may hold spaces)."""
+    return f'"{p}"'
+
+
 PATCH = ("techmap -map synth/mux_decompose.v",
          f"dfflegalize -cell $_DFFE_PP_ 01 -cell $_DLATCH_P_ x\n"
-         f"techmap -map {SYNTH / 'xor_decompose.v'} t:$_XOR_ t:$_XNOR_\n"
-         f"simplemap\ntechmap -map {SYNTH / 'mux_decompose.v'}")
+         f"techmap -map {q(SYNTH / 'xor_decompose.v')} t:$_XOR_ t:$_XNOR_\n"
+         f"simplemap\ntechmap -map {q(SYNTH / 'mux_decompose.v')}")
 
 
 def yosys() -> str:
@@ -155,8 +162,8 @@ def _script(top: str, sources: list[Path], out: Path) -> str:
     # the header makes the techmap contents and the yosys version part of the tile cache key
     s = f"# fabtest: techmaps {_techmap_key()}, {yosys_version()}\n" + TEMPLATE.read_text()
     if KEEP_CLKBUF:
-        s = s.replace("\nflatten\n", f"\ntechmap -map {SYNTH / 'clkbuf_keep.v'} t:clk_buf\nflatten\n", 1)
-    s = s.replace("@TOP@", top).replace("@SOURCES@", " ".join(str(p) for p in sources))
+        s = s.replace("\nflatten\n", f"\ntechmap -map {q(SYNTH / 'clkbuf_keep.v')} t:clk_buf\nflatten\n", 1)
+    s = s.replace("@TOP@", top).replace("@SOURCES@", " ".join(q(p) for p in sources))
     s = s.replace("@TAGS@", "").replace("@CHECK@", "").replace("@OUT@", str(out))
     lines = [PATCH[1] if ln.startswith(PATCH[0]) else ln for ln in s.split("\n")]
     return "\n".join(lines)
@@ -400,13 +407,14 @@ def _fix_names(m: dict, macros: list) -> tuple[int, int]:
 
 def stamp_hash(work: Path) -> str:
     """What the netlist and fault list are built from: spec.json, the project's RTL (a BEL
-    edit can leave the spec as it was), the synthesis code and the yosys version."""
+    edit can leave the spec as it was), the synthesis code, the macro models (MODELS) and
+    the yosys version."""
     from fabtest import project
     h = hashlib.sha1((work / "spec.json").read_bytes())
     h.update(project.project_hash(work / "project").encode())
     h.update(yosys_version().encode())
     here = Path(__file__).resolve().parent
-    for f in sorted([*here.glob("*"), here.parent / "patterns" / "faults" / "gen_faults.py"]):
+    for f in sorted([*here.glob("*"), here.parent / "patterns" / "faults" / "gen_faults.py", *MODELS.values()]):
         if f.is_file() and f.suffix in (".py", ".in", ".v"):
             h.update(f.name.encode())
             h.update(f.read_bytes())
@@ -449,10 +457,10 @@ def build(spec, work: Path, jobs: int = 4, force: bool = False) -> Path:
     wrap = _wrapper(spec, out, set(macro_src))
     top = "fabtest_top" if wrap else "eFPGA"
     ys = out / "top.ys"
-    ys.write_text("\n".join([f"read_json {p}" for p in res] +
-                            [f"read_verilog -defer {spec.proj / 'Fabric' / 'eFPGA.v'}" + (f" {wrap}" if wrap else ""),
+    ys.write_text("\n".join([f"read_json {q(p)}" for p in res] +
+                            [f"read_verilog -defer {q(spec.proj / 'Fabric' / 'eFPGA.v')}" + (f" {q(wrap)}" if wrap else ""),
                              f"hierarchy -top {top}", "flatten -noscopeinfo", "stat",
-                             f"write_json {out / 'raw.json'}"]) + "\n")
+                             f"write_json {q(out / 'raw.json')}"]) + "\n")
     r = subprocess.run([yosys(), "-q", "-l", str(out / "top.log"), "-s", str(ys)], cwd=ROOT,
                        capture_output=True, text=True)
     if r.returncode != 0:

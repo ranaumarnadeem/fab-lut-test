@@ -17,11 +17,23 @@ reg [NO - 1:0] e, m;
 wire [NO - 1:0] obs = @OBS@;
 integer i, w, nv, bad, xbad, nb;
 reg [1023:0] hexf, vecf;
+// watchdog: a replay whose simulated time runs past the load and the vectors fails (exit
+// status 1); a zero-delay loop never advances time: run_icarus.sh's wall-clock limit
+reg go = 1'b0;
+real tmax;
+initial begin
+    wait (go);
+    #(tmax);
+    $display("FAIL timeout after %0t ps", $time);
+    $fatal(1, "fabtest_tb: timeout");
+end
 initial begin
     if (!$value$plusargs("hex=%s", hexf)) $fatal(1, "+hex= missing");
     if (!$value$plusargs("vec=%s", vecf)) $fatal(1, "+vec= missing");
     if (!$value$plusargs("nbytes=%d", nb)) nb = @HEX_BYTES@;
     if (!$value$plusargs("nv=%d", nv)) $fatal(1, "+nv= missing");
+    tmax = (2.0 * nb + 2.0 * nv + 2000.0) * 1000000.0;   // clocks (1 us each): load, vectors, margin
+    go = 1'b1;
     $readmemh(hexf, bitstream);
     $readmemb(vecf, vec);
     resetn = 1'b0;
@@ -63,7 +75,10 @@ initial begin
         end
     end
     if (bad == 0 && xbad == 0) $display("PASS %0d vectors", nv);
-    else $display("FAIL %0d mismatches, %0d with X (of %0d vectors)", bad, xbad, nv);
+    else begin
+        $display("FAIL %0d mismatches, %0d with X (of %0d vectors)", bad, xbad, nv);
+        $fatal(1, "fabtest_tb: mismatches");   // exit status 1
+    end
     $finish;
 end
 endmodule

@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 import os
 import pickle
 import re
@@ -37,13 +36,17 @@ import subprocess
 from pathlib import Path
 
 from fabtest.paths import TB, ext_tool  # noqa: E402
-from fabtest.util import atomic_write_text  # noqa: E402
+from fabtest.util import atomic_write_text, pm95  # noqa: E402
 
 HEADER = "00AAFF01000000010000000000000000FAB0FAB1"
 HEX_BYTES = 16384
 CLK_HZ = 50e6        # parallel port: one word per clock, plus the pauses of load_protocol
 LOAD_IDLE = 3        # clocks without a strobe after each frame, as cfgtest's parallel load
-UART_BAUD = 115200
+def uart_baud(spec) -> int:
+    """config_UART's baud rate at CLK_HZ: one bit per ComRate clocks (cfgtest.uart_params;
+    FABulous's 217 gives 230,415 baud at 50 MHz). REVIEW E7."""
+    from fabtest import cfgtest
+    return int(round(CLK_HZ / cfgtest.uart_params(spec)[0]))
 
 
 # ------------------------------------------------------------ bitstream
@@ -54,8 +57,10 @@ def arch(spec) -> dict:
     a = {}
     if p.exists():
         a = pickle.loads(p.read_bytes()).get("ArchSpecs", {})
-    return {"header": a.get("SyncHeaderHex", HEADER), "desync": a.get("DesyncBit", 20),
-            "border_rows": a.get("IncludeBorderRows", False)}
+    if a.get("IncludeBorderRows"):   # the frames would hold the border rows too (REVIEW M6)
+        raise SystemExit("fabtest export: IncludeBorderRows is set in bitStreamSpec.bin: border-row "
+                         "config bits are not supported")
+    return {"header": a.get("SyncHeaderHex", HEADER), "desync": a.get("DesyncBit", 20)}
 
 
 def frames_of(ff, words: dict) -> dict:
@@ -168,8 +173,16 @@ def _pin_key(p: str):
 
 
 def vector_table(st, spec) -> tuple[list, list, list]:
-    """(chip input pins, chip output pins, [(input bits, expected string)] per vector)."""
+    """(chip input pins, chip output pins, [(input bits, expected string)] per vector). A
+    stimulus port without a chip pin (other than the config frame inputs, which the load
+    drives) stops the export: the fault simulation applied or observed what a tester
+    cannot (REVIEW E4)."""
     pm = pins(spec)
+    lost = [n for n in st.in_names if n not in pm and n != "UserCLK" and not n.startswith(("FrameData", "FrameStrobe"))]
+    lost += [n for n in st.out_names if n not in pm]
+    if lost:
+        raise SystemExit(f"fabtest export: {st.name}: {len(lost)} ports without a chip pin in eFPGA_top: "
+                         f"{', '.join(lost[:8])}")
     pad_cols = [(j, pm[n]) for j, n in enumerate(st.in_names) if n in pm and n != "UserCLK"]   # UserCLK = CLK
     clk = st.in_names.index("UserCLK")
     ins = sorted({p for _, p in pad_cols}, key=_pin_key)
@@ -244,48 +257,58 @@ BLACKBOX = re.compile(r"\(\*\s*blackbox\s*\*\)\s*module\s+(\w+)\b.*?endmodule", 
 
 def rtl_files(spec, tb: Path) -> list[str]:
     """Fabric RTL for Icarus: Tile/**/*.v and Fabric/*.v, one file per name (the demo's
-    Makefile copies them into one directory); a file holding an empty black box of a
-    modelled macro is copied into tb/ without it."""
+    Makefile copies them into one directory), copied into tb/rtl/ so the export holds what
+    it replays and can be moved (REVIEW E7); a file holding an empty black box of a modelled
+    macro without it. Returns the paths relative to tb/."""
     seen = {}
     for d in ("Tile", "Fabric"):
         for f in sorted((spec.proj / d).rglob("*.v")):
             seen.setdefault(f.name, f)
+    (tb / "rtl").mkdir(parents=True, exist_ok=True)
     out = []
     for name, f in sorted(seen.items()):
         text = f.read_text()
         stripped = BLACKBOX.sub(lambda m: "" if m.group(1) in MODEL_MODULES else m.group(0), text)
-        if stripped != text:
-            (tb / name).write_text(stripped)
-            out.append(name)
-        else:
-            out.append(str(f))
+        (tb / "rtl" / name).write_text(stripped)
+        out.append(f"rtl/{name}")
     return out
 
 
 def run_script(spec, configs: list[tuple[str, int, int]], ports: tuple[str, int, int] | None = None) -> str:
-    runs = "\n".join(f'run {n} {nb} {nv}' for n, nb, nv in configs)
+    runs = "\n".join(f'run {n} fabtest_tb.vvp +hex=../bitstreams/{n}.hex +vec=../vectors/{n}.mem '
+                     f'+nbytes={nb} +nv={nv}' for n, nb, nv in configs)
     if ports:   # the port test: its own testbench, then the final config's vectors
-        runs += (f"\niverilog -g2012 -s fabtest_ports_tb -o fabtest_ports_tb.vvp -c files.f sram_sim.v fabtest_ports_tb.v"
-                 f"\nout=$(vvp -n fabtest_ports_tb.vvp +ports=../ports/ports.mem +np={ports[1]} "
-                 f"+vec=../vectors/{ports[0]}.mem +nv={ports[2]})"
-                 f"\necho \"ports + {ports[0]}: $(echo \"$out\" | grep -E '^(PASS|FAIL)')\""
-                 f"\necho \"$out\" | grep -E 'MISMATCH' | head -3 || true"
-                 f"\necho \"$out\" | grep -q '^PASS' || fail=1")
+        runs += ("\niverilog -g2012 -s fabtest_ports_tb -o fabtest_ports_tb.vvp -c files.f sram_sim.v "
+                 "fabtest_ports_tb.v || { echo 'fabtest replay: iverilog failed (port test)'; exit 2; }"
+                 f"\nrun 'ports + {ports[0]}' fabtest_ports_tb.vvp +ports=../ports/ports.mem +np={ports[1]} "
+                 f"+vec=../vectors/{ports[0]}.mem +nv={ports[2]}")
     return f"""#!/bin/bash
 # generated by fabtest/export.py: Icarus replay of the exported test configs on eFPGA_top
-# (files.f: the fabric RTL, each after timescale.v; sram_sim.v: the BlockRAM SRAM model)
-set -e
+# (files.f: the fabric RTL, each after timescale.v; sram_sim.v: the BlockRAM SRAM model).
+# Every run is checked (a failing one does not stop the others); exit status 0 only when all
+# pass. FABTEST_TB_TIMEOUT: wall-clock seconds per run (a zero-delay loop never ends).
 cd "$(dirname "$0")"
-iverilog -g2012 -s fabtest_tb -o fabtest_tb.vvp -c files.f sram_sim.v fabtest_tb.v
-fail=0
+LIMIT=${{FABTEST_TB_TIMEOUT:-3600}}
+iverilog -g2012 -s fabtest_tb -o fabtest_tb.vvp -c files.f sram_sim.v fabtest_tb.v \\
+    || {{ echo "fabtest replay: iverilog failed"; exit 2; }}
+n=0
+npass=0
 run() {{
-    out=$(vvp -n fabtest_tb.vvp +hex=../bitstreams/$1.hex +vec=../vectors/$1.mem +nbytes=$2 +nv=$3)
-    echo "$1: $(echo "$out" | grep -E '^(PASS|FAIL)')"
-    echo "$out" | grep -E '^MISMATCH' | head -3 || true
-    echo "$out" | grep -q '^PASS' || fail=1
+    local name=$1
+    shift
+    n=$((n + 1))
+    out=$(timeout "$LIMIT" vvp -n "$@" 2>&1)
+    rc=$?
+    st=$(echo "$out" | grep -E '^(PASS|FAIL)' | head -1)
+    if [ $rc -eq 124 ]; then st="FAIL wall-clock timeout ($LIMIT s)"; fi
+    if [ -z "$st" ]; then st="FAIL no result (vvp exit status $rc)"; fi
+    echo "$name: $st"
+    echo "$out" | grep -E 'MISMATCH' | head -3
+    case "$st" in PASS*) [ $rc -eq 0 ] && npass=$((npass + 1)) ;; esac
 }}
 {runs}
-exit $fail
+echo "fabtest replay: $npass of $n pass"
+[ $npass -eq $n ]
 """
 
 
@@ -313,7 +336,7 @@ def cover_plan(run: Path, load_s: dict) -> list[dict]:
         t += load_s.get(c, 0.0)
         p = len(done) / n
         out.append({"config": c, "new": len(new), "coverage": round(100 * p, 3),
-                    "pm95": round(100 * 1.96 * math.sqrt(p * (1 - p) / n), 3), "load_s": round(t, 6)})
+                    "pm95": round(100 * pm95(len(done), n), 3), "load_s": round(t, 6)})
     final = out[-1]["coverage"]
     for mark in (95, 99):
         for r in out:
@@ -327,8 +350,10 @@ def cover_plan(run: Path, load_s: dict) -> list[dict]:
 
 def inputs_key(run: Path, only, canonical: bool, ports: bool = False, work: Path | None = None) -> str:
     """What an export is made from: the configs, the fault simulation (its chunks: the
-    plan), the work dir's spec, this code and the testbench templates, the options."""
+    plan), the work dir's spec, bitStreamSpec.bin and RTL (the .bin header, files.f), this
+    code and the testbench templates, the options."""
     import hashlib
+    from fabtest import project
     h = hashlib.sha1((run / "configs.json").read_bytes())
     for f in ("sample.json", "configs.json"):
         p = run / "faultsim" / f
@@ -338,6 +363,9 @@ def inputs_key(run: Path, only, canonical: bool, ports: bool = False, work: Path
         h.update(p.read_bytes())
     if work is not None:
         h.update((Path(work) / "spec.json").read_bytes())
+        bss = Path(work) / "project" / ".FABulous" / "bitStreamSpec.bin"
+        h.update(bss.read_bytes() if bss.exists() else b"-")
+        h.update(project.project_hash(Path(work) / "project").encode())
     for f in sorted([Path(__file__).resolve(), *TB.glob("*")]):
         if f.is_file():
             h.update(f.read_bytes())
@@ -376,6 +404,7 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
     runs = []
     ins = outs = None
     load = manifest["load"] = load_protocol(ff, spec)
+    baud = manifest["uart_baud"] = uart_baud(spec)
     stims = {c: rf.build_stim(ff, data, c) for c in idx}
     if kept is None:   # no fault simulation of these configs: check them here
         nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
@@ -409,7 +438,7 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
             "bin": f"bitstreams/{name}.bin", "hex": f"bitstreams/{name}.hex", "vec": f"vectors/{name}.vec",
             "bytes": len(bs), "words": nw, "load_clocks": clocks, "vectors": len(table),
             "checked_outputs": sum(o.count("0") + o.count("1") for _, o in table),
-            "load_s": {"parallel_50MHz": clocks / CLK_HZ, f"uart_{UART_BAUD}": len(bs) * 10 / UART_BAUD},
+            "load_s": {"parallel_50MHz": clocks / CLK_HZ, f"uart_{baud}": len(bs) * 10 / baud},
             "vectors_s_50MHz": len(table) / CLK_HZ}
         runs.append((name, len(bs), len(table)))
         print(f"  {name}: {len(bs)} bytes, {len(table)} vectors", flush=True)
@@ -425,9 +454,10 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
         print(f"  port test: {pt[1]} cycles, then the vectors of {fin}", flush=True)
     if ins is not None:
         manifest["pins"] = {"inputs": ins, "outputs": outs}
+        nb_max = max([HEX_BYTES] + [nb for _, nb, _ in runs])   # the bitstream array (REVIEW E3)
         (out / "tb" / "fabtest_tb.v").write_text(testbench(spec, ins, outs, extra={
             "@HDR@": str(load["header_words"]), "@FRAME@": str(load["words_per_frame"]),
-            "@IDLE@": str(load["idle_clocks_after_frame"])}))
+            "@IDLE@": str(load["idle_clocks_after_frame"]), "@HEX_LAST@": str(nb_max - 1)}))
         shutil.copy(TB / "sram_sim.v", out / "tb" / "sram_sim.v")
         # timescale.v before every file: FABulous RTL has no `timescale (and BEL files end
         # with `resetall); the switch-matrix delays of MultiplexerStyle generic
