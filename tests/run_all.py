@@ -33,6 +33,7 @@ QUICK = {
     "stall": [T / "patterns" / "test_route_stall.py"],
     "cli": [T / "cli" / "test_cli.py"],
     "safety": [T / "cli" / "test_safety.py"],
+    "suite": [T / "cli" / "test_suite_tail.py"],   # F1 work dir, else SKIP
     "loops": [T / "patterns" / "test_loop_graph.py", "--moves", "10"],
     "export": [T / "export" / "test_export_demo.py"],
     "cfgtest": [T / "cfgtest" / "test_cfgtest_demo.py"],

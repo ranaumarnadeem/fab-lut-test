@@ -1,5 +1,5 @@
-# The demo recipe: 96 configs, 2 observation chains per row, no route options (the README's
-# recommended options are a separate recipe of route, tail and route --extend)
+# 96 configs, 2 observation chains per row, no route options (the recommended options: the
+# suite recommended)
 name = "demo"
 
 [[pass]]

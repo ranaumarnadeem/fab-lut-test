@@ -1,0 +1,50 @@
+# The recommended recipe (README): 24 router configs with the recommended options, a pack
+# tail to 48 built on its own fault sample (seed 3, not the report's), then 48 more router
+# configs: 96 configs. On the demo about half an hour.
+name = "recommended"
+sr_pulse = true
+mem_init = true
+
+[opts]
+chainvar = 31
+jitter = 5
+novel = 40
+novelf = 1
+meminit = 3
+rffix = 1
+rfinit = 2
+en = 4
+enoff = 2
+carry = 4
+enfix = 1
+carrylate = 2
+fgrade = 1
+rfproto = 1
+brproto = 1
+m8 = 4
+m8off = 1
+passreg = 4
+passoff = 2
+passkind = 3
+dspmode = 4
+dspoff = 3
+dspbits = 63
+carrytop = 1
+xpulse = 1
+
+[[pass]]
+configs = 24
+chains = 2
+
+[[pass]]
+configs = 24
+tail = "pack"
+round = 8
+kinds = ["mux", "carry"]
+solver = "greedy"
+sample = 10000
+seed = 3
+
+[[pass]]
+configs = 48
+chains = 2
