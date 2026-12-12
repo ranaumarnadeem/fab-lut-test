@@ -77,8 +77,9 @@ MEM_INIT_N = 8
 #             vector later with the output register (C5: it holds the read of the vector
 #             before); backbone reports C bits that fell back to GND and unrouted data bits
 #   meminit=3 as meminit=2 with the init always MEM_INIT_N vectors (only the C5 shift of the pulse)
-#   srfix=1   sr_tree routes with the BlockRAM far-route cap (BRAM_MAX_POP) instead of the route
-#             cap: with it the reset tree reaches every LUT4AB tile of F4 and the demo
+#   srfix=0   sr_tree routes with the route cap instead of the BlockRAM far-route cap
+#             (BRAM_MAX_POP, the default): the reset tree then reaches 7-10 of the demo's 84
+#             LUT4AB tiles (F4: 9-11 of 15), and the flops of the others start X
 #   rffix=1   the RegFile pins are routed with BRAM_MAX_POP too (the route cap left W_en, address
 #             and data pins to fill: X sources that stay in the entries), a data pin without a
 #             pad gets a constant
@@ -126,9 +127,17 @@ def opt(key: str, default=0):
     return OPTS.get(key, default)
 
 
+def loop_edges_on() -> bool:
+    """observe.py loopedges: on by default with the SR pulse (--sr-pulse, --mem-init), off
+    without it; --opt loopedges=0 / 1 either way. Without a reset every LUT flop starts X: the
+    loop-free configs of the exact check keep more covers, whose longer flop paths carry that
+    X to the pads for the whole test (demo, 4 configs: 65% of the pad outputs X, 99% with it)."""
+    return bool(opt("loopedges", 1 if SR_PULSE else 0))
+
+
 def _uncapped() -> bool:
     """observe.py: reaches without the max_reach cap (loopedges unless loopcap, or uncap)."""
-    return bool((opt("loopedges") and not opt("loopcap")) or opt("uncap"))
+    return bool((loop_edges_on() and not opt("loopcap")) or opt("uncap"))
 
 BACK_MAX_POP = 4000   # backward search cap (nets popped); [route] back_max_pop, scaled by tile count
 BIDIR_STATS = defaultdict(int)   # drive_input: already driven / routed / failed
@@ -1172,8 +1181,8 @@ def sr_tree(cfg) -> tuple[int, int]:
     before0 = set(cfg.sel)
     miss = 0
     cap = g.max_pop
-    if opt("srfix"):   # the far-route cap of the BlockRAM pins: the route cap alone left most tiles
-        g.max_pop = BRAM_MAX_POP   # unreached (demo 10 of 84, F4 9-11 of 15); all are reachable
+    if opt("srfix", 1):   # the far-route cap of the BlockRAM pins: the route cap alone leaves most
+        g.max_pop = BRAM_MAX_POP   # tiles unreached (demo 10 of 84, F4 9-11 of 15); all are reachable
     for t in sorted(arr.lut_tiles, key=lambda t: (abs(t[1] - py), t[0], t[1])):
         srs = [(t, f"L{x}_SR") for x in sc.LUTS]
         tgt = g.src(srs[0], 1) if srs[0] in g.pos else None   # J_SR_END0 (code 0: GND)
@@ -1925,7 +1934,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
         tn = {arr.tn(t): t for t in arr.tiles}
         hist0 = {(tn[k.split("|")[0]], k.split("|")[1]): v for k, v in state0.get("hist", {}).items()}
     g = Graph(arr)
-    if opt("loopedges"):   # observe.py: loop-only edges of the BEL ops (REVIEW 1.5)
+    if loop_edges_on():   # observe.py: loop-only edges of the BEL ops (REVIEW 1.5)
         from fabtest.patterns.config import observe
         observe.loop_edges(g)
     reach = g.reachable()
