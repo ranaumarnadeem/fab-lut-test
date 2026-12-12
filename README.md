@@ -259,6 +259,15 @@ python3 tests/run_all.py --full      # also R1, R2, all 96 configs, Icarus repla
                                      # the configuration-logic test on every fault: about 70 min
 ```
 
+Switches that change how a step runs, not its result: `FABTEST_NATIVE=0` (the Python
+router), `FABTEST_SEQ_GEN=0` / `full` / `check` (the model's sequential evaluation
+interpreted / with every wire copy / compared step by step), `FABTEST_LOOP_CHECK=1` (each
+loop-repair move checked against the same choice made in Python), `FABTEST_PRUNE=1` (fault pairs that
+cannot reach a sampled output are not simulated; `FABTEST_PRUNE_CANARY=N` per mille are,
+and must agree), `FABTEST_GRADE_CACHE=0` / `check` and `FABTEST_GRADE_CONE=0` / `check`
+(the router's grade cache and cone). A fault simulation records `FABTEST_PRUNE` and
+`FABTEST_SEQ_GEN` in `faultsim/sample.json` when they are set.
+
 ## Layout
 
 | path | contents |
@@ -273,7 +282,7 @@ python3 tests/run_all.py --full      # also R1, R2, all 96 configs, Icarus repla
 | `rtl/` | input RTL: LUT4AB, W_IO and term tile copies, the demo fabric copy, `bram/sram_model.v` |
 | `tb/` | testbench templates (`fabtest_tb.v.in`, `fabtest_ports_tb.v.in`, `sram_sim.v`) |
 | `tests/` | `run_all.py`; `model/`, `patterns/` (R0 / R1 / R2), `export/`, `cli/` (commands, `fabtest run`), `cfgtest/`, `sat/` (the untestable check), `fabrics/` (F1 to F4: `make.py` builds them with FABulous), `rtl/` (Icarus replay), `golden/` (reference hashes and the four config sets) |
-| `scripts/` | `env.sh`, `fabtest`, `run_demo.sh`, `compare_with_stored.py` (a config set against the stored 96-config demo run in `results/`, local); measurement tools: `identity.py` (default output unchanged), `trackcmp.py` (paired comparison of two runs), `belmark.py` / `belroute.py` / `belsim.py` / `stimproof.py` (BEL-mode overlays and their re-simulation), `smcensus.py` (why switch-matrix faults are missed), `vecmark.py` |
+| `scripts/` | `env.sh`, `fabtest`, `run_demo.sh`; measurement tools: `identity.py` (default output unchanged), `trackcmp.py` (paired comparison of two runs), `belmark.py` / `belroute.py` / `belsim.py` / `stimproof.py` (BEL-mode overlays and their re-simulation), `smcensus.py` (why switch-matrix faults are missed), `vecmark.py` |
 | `package/` | packaging (placeholder) |
 
 ## Not covered yet
