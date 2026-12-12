@@ -109,17 +109,13 @@ def apply_caps(ff, spec) -> None:
 
 def pass_opts(data: dict) -> dict:
     """The options of a config set's last pass (configs.json "passes"): sr_pulse and mem_init
-    (0 / 1), chains, opts (route / pack --opt). A pass records every option it used, defaults
-    included (fab_router.effective_opts), so a fab_router.DEFAULTS key a pass does not name was
-    routed before that default and is 0. A set without passes (compact, older fabtest): its
-    chains, and sr_pulse / mem_init when a config carries their markers (__rst / __ini)."""
-    from fabtest.patterns.config import fab_router as fr
+    (0 / 1), chains, opts (route / pack --opt). A set without passes (compact, older fabtest):
+    its chains, and sr_pulse / mem_init when a config carries their markers (__rst / __ini)."""
     ps = data.get("passes")
     if ps:
         p = ps[-1]
         return {"sr_pulse": int(bool(p.get("sr_pulse"))), "mem_init": int(bool(p.get("mem_init"))),
-                "chains": p.get("chains") or data.get("chains") or 2,
-                "opts": {**{k: 0 for k in fr.DEFAULTS}, **(p.get("opts") or {})}}
+                "chains": p.get("chains") or data.get("chains") or 2, "opts": dict(p.get("opts") or {})}
     marks = {k for c in data.get("configs", ()) for s in c.values() for k in s if k in ("__rst", "__ini")}
     return {"sr_pulse": int("__rst" in marks), "mem_init": int("__ini" in marks),
             "chains": data.get("chains") or 2, "opts": {}}
@@ -156,8 +152,7 @@ def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool 
           sr_pulse: bool = False, mem_init: bool = False, opts: dict | None = None,
           inherit: bool = False, resume: bool = False) -> Path:
     """Route n_configs configs into run/configs.json (extend: after the run's configs). opts:
-    experiment options (--opt, fab_router.OPTS), recorded in the new pass entry with the
-    defaults they leave on (fab_router.effective_opts).
+    experiment options (--opt, fab_router.OPTS), recorded in the new pass entry when given.
     extend with inherit (route --extend without --sr-pulse / --mem-init / --opt): those of
     the run's last pass (pass_opts); chains None: the last pass's (2 for a new run).
     run/route_state.json keeps the router's search state with every checkpoint: an extend
@@ -195,7 +190,8 @@ def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool 
     popts = {"sr_pulse": 1} if fr.SR_PULSE else {}   # the pass entry's options
     if fr.MEM_INIT:
         popts["mem_init"] = 1
-    popts["opts"] = fr.effective_opts()
+    if fr.OPTS:
+        popts["opts"] = dict(fr.OPTS)
     if fr.BIDIR != 2:   # FABTEST_BIDIR other than the default: recorded with the pass (R8)
         popts["bidir"] = fr.BIDIR
     t0 = time.time()
@@ -1045,7 +1041,7 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
         "configs": data["configs"] + new, "log": (data.get("log") or []) + log, "chains": fr.CHAINS,
         "passes": passes + [{"configs": len(new), "chains": fr.CHAINS, "packed": True,
                              **({"sr_pulse": 1} if fr.SR_PULSE else {}), **({"mem_init": 1} if fr.MEM_INIT else {}),
-                             "opts": fr.effective_opts()}],
+                             **({"opts": dict(fr.OPTS)} if fr.OPTS else {})}],
         "packed_from": str(run)}, indent=0))
     if meta.get("drop") and "cfg_shas" in meta:   # drop mode: appended, the new configs on the undetected faults
         for p in [*chunks, fdir / "sample.json", fdir / "configs.json"]:
