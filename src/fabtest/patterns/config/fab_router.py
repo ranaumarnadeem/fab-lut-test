@@ -1903,6 +1903,14 @@ def route_state(arr: fabric.Array, hist: dict) -> dict:
     return {"hist": {f"{arr.tn(t)}|{o}": v for (t, o), v in sorted(hist.items()) if v}}
 
 
+# bias step of a retry after a config without gain: 1 mod 1152 (tail.PICK_STEP, a neutral
+# replicate), so the retry is the next config's kind (carry, EN, m8, ..) with other rotations than
+# the next config's; 1153 is prime, so P retries meet every kind of a period P. (With the same bias
+# every retry was the same kind, and one kind with nothing left to show ended the route.)
+RETRY_STEP = 1153
+KIND_OPTS = ("carry", "en", "m8", "passreg", "dspmode", "combcfg", "srmix")   # every P-th config
+
+
 def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
               hist0: dict | None = None, prior: list | None = None, seed=None, idx0: int = 0,
               checkpoint=None, state0: dict | None = None):
@@ -1935,18 +1943,21 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
         print(f"  {len(prior)} prior configs: {sum(len(v) for v in open_work.values())} of {total} items open",
               flush=True)
     configs, log, stall = [], [], 0
+    # configs in a row without gain that end the route: 3, or a whole period of the config
+    # kinds (every P-th config a carry, EN, m8, .. config), so that each kind has had its try
+    stall_max = max([3] + [int(opt(k)) for k in KIND_OPTS])
 
     def state() -> dict:   # (stall is 0 at every checkpoint; the n-detect counts follow from prior)
         return route_state(arr, hist)
     while len(configs) < max_configs and any(open_work.values()):
         t0 = time.time()
         scores = None
+        b = idx0 + len(configs) + RETRY_STEP * stall
         if int(opt("bestof")) > 1:   # observe.py: the best of K candidates
             from fabtest.patterns.config import observe
-            sels, shown, scores = observe.best_of(g, arr, open_work, hist, idx0 + len(configs), seed,
-                                                  int(opt("bestof")))
+            sels, shown, scores = observe.best_of(g, arr, open_work, hist, b, seed, int(opt("bestof")))
         else:
-            sels = build_config(g, open_work, hist, idx0 + len(configs), seed)
+            sels = build_config(g, open_work, hist, b, seed)
             shown = grade_as_driven(arr, sels)   # the reset pulse, the BlockRAM init values
         for t, o in g.ids:
             k = sels[t].get(o, 0) if arr.MT(t)[o].model != "direct" else 0
@@ -1963,7 +1974,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
                   f"({time.time() - t0:.0f} s)", flush=True)
         if gained == 0:
             stall += 1
-            if stall >= 3:
+            if stall >= stall_max:
                 break
             continue
         stall = 0
