@@ -30,7 +30,7 @@ on a 10k-fault sample that was not used to build the configs (seed 2; 95% interv
 
 | | without memories | all faults |
 |---|---|---|
-| defaults (`route --mem-init`, no options) | 90.70% | 90.56% |
+| defaults (`route --mem-init`, no options) | 92.86% | 92.66% |
 | recommended options (below) | **98.74%** | 98.41% |
 | plus X-only faults detected for every power-up state (`fabtest powerup`, estimated) | | 98.45% |
 | over testable faults only (`fabtest untestable`) | | 98.46% |
@@ -43,10 +43,10 @@ on a 10k-fault sample that was not used to build the configs (seed 2; 95% interv
 The configuration-logic figure counts every config bit as observed after each load (the CFG
 column of `cfgtest/matrix.csv`); on a tester a wrong bit shows only through the fabric test.
 
-Per tile type against the defaults: LUT4AB 93.6% to 99.1%, RegFile 82.1% to 98.6%,
-top-level wiring 83.1% to 97.5%, RAM_IO 83.6% to 95.4%, DSP 89.3% to 97.2%; no part loses
-coverage (804 faults gained, 19 lost). The mean X share at the pads is 9.6% (defaults:
-48.3%). Every config passes a fault-free check against the gates, replays in Icarus on
+Per tile type against the defaults: LUT4AB 95.3% to 99.1%, RegFile 83.3% to 98.6%,
+top-level wiring 91.7% to 97.5%, RAM_IO 84.1% to 95.4%, DSP 93.0% to 97.2%; no part loses
+coverage (585 faults gained, 10 lost). The mean X share at the pads is 9.6% (defaults:
+43.6%). Every config passes a fault-free check against the gates, replays in Icarus on
 FABulous's RTL and is byte-equal to FABulous `bit_gen` (96 of 96 each).
 Validated on four more fabrics built with FABulous (F1 to F4: other layouts, generic
 multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.86%
@@ -60,14 +60,17 @@ port logic, switch matrices and pass-throughs stay in (`[report] exclude` in
 ## Recommended options
 
 `fabtest route`, `pack` and `tail` take options (`--opt KEY=VAL`, repeatable). Every
-option is off by default, and without them the configs are byte-identical to the defaults.
+option is off by default except two that are on when the route has an SR pulse
+(`--sr-pulse` or `--mem-init`): `srfix` (the reset tree reaches every tile) and `loopedges`
+(the loop check also follows the combinational BEL paths of the other tile types).
+`--opt srfix=0` or `--opt loopedges=0` turns them off.
 
 | options | what they add |
 |---|---|
 | `--mem-init` | the SR pulse from a pad; BlockRAM words written in the first vectors |
 | `chainvar=31 jitter=5` | observation chains that change shape per config |
 | `novel=40 novelf=1` | route costs that prefer mux codes earlier configs have not shown |
-| `meminit=3 srfix=1 rffix=1 rfinit=2` | no X after the pulse: reset tree, RegFile pins and memory init |
+| `meminit=3 rffix=1 rfinit=2` | no X after the pulse: RegFile pins and memory init |
 | `en=4 enoff=2 enfix=1` | every 4th config an EN tree: the LUT flops hold in some vectors |
 | `carry=4 carrylate=2 carrytop=1` | every 4th config on the carry graph, including the top carry rows |
 | `fgrade=1` | the router's grade reads RegFile / BlockRAM data from earlier writes |
@@ -76,17 +79,16 @@ option is off by default, and without them the configs are byte-identical to the
 | `passreg=4 passoff=2 passkind=3` | RAM_IO input and output pass registers in every 4th config |
 | `dspmode=4 dspoff=3 dspbits=63` | DSP MULADD modes (registers, accumulator, sign extension) in every 4th config |
 | `xpulse=1` | a second SR pulse where it leaves the fewest X outputs (includes `dspxfix`) |
-| `loopedges=1` | the loop check also follows the combinational BEL paths of the other tile types |
 
 The recipe: 24 router configs, a pack tail to 48, then the router extension to 96.
 
 ```bash
 W=build/fabtest/<fabric>
 S="--sr-pulse --mem-init --opt chainvar=31 --opt jitter=5 --opt novel=40 --opt novelf=1 --opt meminit=3"
-S="$S --opt srfix=1 --opt rffix=1 --opt rfinit=2 --opt en=4 --opt enoff=2 --opt carry=4 --opt enfix=1"
+S="$S --opt rffix=1 --opt rfinit=2 --opt en=4 --opt enoff=2 --opt carry=4 --opt enfix=1"
 S="$S --opt carrylate=2 --opt fgrade=1 --opt rfproto=1 --opt brproto=1 --opt m8=4 --opt m8off=1"
 S="$S --opt passreg=4 --opt passoff=2 --opt passkind=3 --opt dspmode=4 --opt dspoff=3 --opt dspbits=63"
-S="$S --opt carrytop=1 --opt xpulse=1 --opt loopedges=1"
+S="$S --opt carrytop=1 --opt xpulse=1"
 scripts/fabtest route $W --run s --configs 24 $S
 scripts/fabtest faultsim $W --run s --drop --sample 10000
 scripts/fabtest tail $W --run s --to 48 --mode pack --round 8 --kinds mux,carry --solver greedy --name h
@@ -100,9 +102,11 @@ config to `faultsim/curve.json`. 96 configs and 64 vectors are the recommended b
 configs or 256 vectors add only a few tenths of a point for several times the tester time.
 `xpulse` was measured as an overlay on the routed configs (+0.11 points); the other options
 were measured in full re-routes against the same sample. `loopedges` adds 0.38 points on
-top of the others (98.03% to 98.41%, z +4.3, no part loses coverage). It stays off by
-default: without the other options it leaves most pad outputs X, and the defaults fall from
-90.56% to 77.51%.
+top of the others (98.03% to 98.41%, z +4.3, no part loses coverage). With the defaults,
+`srfix` and `loopedges` together raise the coverage from 90.56% to 92.66% (z +10.6, no part
+loses coverage; `srfix` alone 91.77%). Without an SR pulse `loopedges` stays off: no flop is
+reset, and its longer loop-free paths carry the X of the flops to the pads (99% of the pad
+outputs X in the first 4 configs, against 65% without it).
 
 Experimental, no proven gain (off by default, default output unchanged): the route options
 `comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8) and `cutfix` (z +1.2), and the pack kind
