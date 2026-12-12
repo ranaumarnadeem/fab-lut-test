@@ -89,6 +89,30 @@ def t_suite(fails: list) -> None:
             fails.append("suite nosuch: lists the known suites")
     finally:
         os.chdir(old)
+    # plain suites keep their recipe (no option keys); recommended: options on every route pass, a tail step
+    if config.suite("demo")["passes"] != [{"configs": 96, "chains": 2}]:
+        fails.append("suite demo: a plain pass is configs and chains only")
+    ps = config.suite("recommended")["passes"]
+    tail = {"mode": "pack", "round": 8, "kinds": ["mux", "carry"], "solver": "greedy", "sample": 10000, "seed": 3}
+    if [p["configs"] for p in ps] != [24, 24, 48] or ps[1] != {"configs": 24, "tail": tail} or \
+            any(ps[i].get("sr_pulse") != 1 or ps[i].get("mem_init") != 1 or ps[i]["opts"].get("chainvar") != 31
+                for i in (0, 2)):
+        fails.append(f"suite recommended: route, tail, route with the options ({ps})")
+    bad = {"tail first": '[[pass]]\nconfigs = 2\ntail = "pack"\n',
+           "tail key": '[[pass]]\nconfigs = 2\n[[pass]]\nconfigs = 2\ntail = "pack"\nrounds = 2\n',
+           "tail mode": '[[pass]]\nconfigs = 2\n[[pass]]\nconfigs = 2\ntail = "fast"\n',
+           "opts text": '[opts]\njitter = "5"\n[[pass]]\nconfigs = 2\n',
+           "top key": 'sr-pulse = true\n[[pass]]\nconfigs = 2\n',
+           "pass key": 'mem_init = true\n[[pass]]\nconfigs = 2\nsample = 3\n'}
+    for what, text in bad.items():
+        f = d / "bad.toml"
+        f.write_text(text)
+        if not refused(config.suite, str(f)):
+            fails.append(f"suite file with a bad {what}: refused")
+    from fabtest import pipeline
+    if not refused(pipeline.tail_seed_check, ps, 3, 2000) or not refused(pipeline.tail_seed_check, ps, 1, 0) or \
+            refused(pipeline.tail_seed_check, ps, 1, 2000):
+        fails.append("tail_seed_check: the report's sample must not be the tail step's (nor every fault)")
 
 
 def t_cli(fails: list) -> None:

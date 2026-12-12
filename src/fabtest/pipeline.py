@@ -1344,14 +1344,33 @@ def router_key() -> str:
     return h.hexdigest()[:16]
 
 
-def route_suite(spec, run: Path, passes: list, force: bool = False) -> Path:
+def _pass_route_opts(p: dict) -> dict:
+    """route()'s options of a suite pass (config.suite)."""
+    return {"sr_pulse": bool(p.get("sr_pulse")), "mem_init": bool(p.get("mem_init")), "opts": p.get("opts")}
+
+
+def tail_seed_check(passes: list, seed: int, sample: int) -> None:
+    """A suite's tail steps build configs on their own fault sample: the report's sample must
+    be another, or the coverage counts the faults the configs were chosen for."""
+    for p in passes:
+        t = p.get("tail")
+        if t and (t["seed"] == seed or not sample):
+            raise SystemExit(f"fabtest run: the suite's tail step builds configs on the fault sample of seed "
+                             f"{t['seed']}; the report needs another sample (now seed {seed}, "
+                             f"{sample or 'every fault'}): change the seed in the suite or in fabtest.toml "
+                             "[faultsim], or --sample N")
+
+
+def route_suite(spec, run: Path, passes: list, force: bool = False, work: Path | None = None,
+                jobs: int = 4) -> Path:
     """Every pass of a suite, each on top of the passes before it; configs.json then gets
     the recipe (passes, route caps, spec, router code), so `fabtest run` can tell it is
     complete. route_pending.json marks routing that `fabtest run` started: configs.json
     without a recipe is then an interrupted run: routing goes on from its last checkpoint
     (route_state.json), or, without one, starts again (the partial set kept as
     configs.partial.json). Other configs (another recipe, or made by fabtest route,
-    --configs-from or compact) are refused; force: moved to configs.<time>.json."""
+    --configs-from or compact) are refused; force: moved to configs.<time>.json. A suite
+    with a tail step is built in stages (_route_stages; work and jobs for its fault sims)."""
     from fabtest import config
     out = run / "configs.json"
     pending = run / "route_pending.json"
@@ -1384,16 +1403,89 @@ def route_suite(spec, run: Path, passes: list, force: bool = False) -> Path:
             dest = run / f"configs.{time.strftime('%Y%m%d-%H%M%S')}.json"
             out.replace(dest)
             print(f"fabtest route: the run's configs moved to {dest} (--force)")
+    if any("tail" in p for p in passes):
+        return _route_stages(spec, run, passes, recipe, work or work_of(run), jobs, force)
     atomic_write_json(pending, recipe)
     ff = model(spec)
     if left:
-        route(spec, run, left, passes[start - 1]["chains"], extend=True, ff=ff, resume=True)
+        route(spec, run, left, passes[start - 1]["chains"], extend=True, ff=ff, resume=True,
+              **_pass_route_opts(passes[start - 1]))
     for i in range(start, len(passes)):
-        route(spec, run, passes[i]["configs"], passes[i]["chains"], extend=i > 0, ff=ff)
+        route(spec, run, passes[i]["configs"], passes[i]["chains"], extend=i > 0, ff=ff,
+              **_pass_route_opts(passes[i]))
     d = json.loads(out.read_text())
     d["recipe"] = recipe
     atomic_write_text(out, json.dumps(d, indent=0))
     pending.unlink(missing_ok=True)
+    return out
+
+
+def _route_stages(spec, run: Path, passes: list, recipe: dict, work: Path, jobs: int, force: bool = False) -> Path:
+    """route_suite for a suite with tail steps, in stages run/suite/<k>, as the commands one
+    by one: stage 0 the route passes before the first tail step (route_suite), a tail step
+    a drop-mode fault simulation of the stage before on the step's own sample and fabtest
+    tail into its stage, route passes after a tail step a copy of the stage before extended
+    by them (no search state: route --extend on a tail run). stages.json: the recipe and the
+    stages done. On a restart the stages done are kept, an interrupted one goes on (stage 0
+    as route_suite, a tail by its rounds and chunks) or, for route passes after a tail,
+    starts again. Stages of another recipe are refused (force: moved to suite.<time>).
+    run/configs.json: the last stage's, with the recipe."""
+    from fabtest.patterns.config import tail as tl
+    if work is None:
+        raise SystemExit(f"fabtest run: no work dir for {run} (work.json)")
+    b = run / "suite"
+    sf = b / "stages.json"
+    st = json.loads(sf.read_text()) if sf.exists() else {}
+    if st.get("recipe") != recipe:
+        if b.exists() and any(b.iterdir()):
+            if not force:
+                raise SystemExit(f"fabtest run: {b} holds the stages of another recipe: use another --run, "
+                                 "or --force to set them aside")
+            dest = run / f"suite.{time.strftime('%Y%m%d-%H%M%S')}"
+            b.replace(dest)
+            print(f"fabtest route: the stages of another recipe moved to {dest} (--force)")
+        st = {"recipe": recipe, "done": 0}
+        b.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(sf, st)
+    groups: list[list] = []   # runs of route passes, and each tail step on its own
+    for p in passes:
+        if "tail" not in p and groups and "tail" not in groups[-1][-1]:
+            groups[-1].append(p)
+        else:
+            groups.append([p])
+    fs = spec.cfg["faultsim"]
+    ff = model(spec)
+    for k, g in enumerate(groups):
+        d, prev = b / str(k), b / str(k - 1)
+        if k < st["done"]:
+            continue
+        if "tail" in g[0]:
+            t = g[0]["tail"]
+            print(f"fabtest run: stage {k}: tail ({t['mode']}, {g[0]['configs']} configs) on the fault sample "
+                  f"of seed {t['seed']} ({t['sample']} faults)", flush=True)
+            faultsim(spec, work, prev, t["sample"], t["seed"], fs["chunk"], jobs, force=True, drop=True)
+            if d.exists() and not (d / "tail.json").exists():
+                shutil.rmtree(d)   # a tail stopped before its first record: fabtest tail would refuse it
+            n = len(json.loads((prev / "configs.json").read_text())["configs"])
+            tl.tail(spec, work, prev, n + g[0]["configs"], t["round"], t["mode"], tuple(t["kinds"]), jobs=jobs,
+                    name=d.name, solver=t["solver"])
+        else:
+            if k and d.exists():
+                shutil.rmtree(d)   # route passes after a tail, interrupted: from their start
+            d.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(d / "work.json", {"work": str(Path(work).resolve())})
+            if k == 0:
+                route_suite(spec, d, g, work=work, jobs=jobs)
+            else:
+                shutil.copy(prev / "configs.json", d / "configs.json")
+                for p in g:
+                    route(spec, d, p["configs"], p["chains"], extend=True, ff=ff, **_pass_route_opts(p))
+        st["done"] = k + 1
+        atomic_write_json(sf, st)
+    data = json.loads((b / str(len(groups) - 1) / "configs.json").read_text())
+    data["recipe"] = recipe
+    out = run / "configs.json"
+    atomic_write_text(out, json.dumps(data, indent=0))
     return out
 
 
@@ -1413,11 +1505,12 @@ def run_all(proj: Path, suite_name: str = "default", run_name: str | None = None
     sample = fs["sample"] if sample is None else sample
     jobs = jobs or fs["jobs"]
     passes = suite_passes(su, n_configs)
+    tail_seed_check(passes, fs["seed"], sample)
     run = run_dir(w, run_name or (su["name"] + (f"-{n_configs}" if n_configs else "")), create=True)
     print(f"fabtest run: suite {su['name']} ({sum(p['configs'] for p in passes)} configs), sample "
           f"{sample or 'all'}, run {run}", flush=True)
     synth.build(s, w, jobs)
-    route_suite(s, run, passes, force)
+    route_suite(s, run, passes, force, work=w, jobs=jobs)
     faultsim(s, w, run, sample, fs["seed"], fs["chunk"], jobs, force)
     print(report(s, run), end="")
     if do_export:   # with --cfgtest also the port test

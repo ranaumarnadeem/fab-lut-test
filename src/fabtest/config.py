@@ -32,9 +32,25 @@ Suite files (src/fabtest/suites/<name>.toml, or a path): routing passes, each ro
 top of the configs of the passes before it:
 
   name = "demo"
+  sr_pulse = false        # optional, for every route pass: route --sr-pulse
+  mem_init = false        # route --mem-init
+  [opts]                  # route --opt KEY=VAL (integers)
   [[pass]]
   configs = 96
   chains = 2
+
+A pass with `tail` is a tail step (fabtest tail): `configs` more configs in rounds, built on
+a drop-mode fault simulation of its own sample, which must not be the report's
+(pipeline.tail_seed_check):
+
+  [[pass]]
+  configs = 24
+  tail = "pack"           # router, pack or auto
+  round = 8
+  kinds = ["mux", "carry"]
+  solver = "greedy"       # cpsat, greedy or hint
+  sample = 10000
+  seed = 3
 """
 from __future__ import annotations
 
@@ -142,18 +158,57 @@ def suite(name: str) -> dict:
         known = ", ".join(sorted(q.stem for q in SUITES.glob("*.toml")))
         raise SystemExit(f"fabtest: no suite {name} (known: {known}, or the path of a .toml file)")
     d = _read(p)
+    bad = set(d) - {"name", "sr_pulse", "mem_init", "opts", "pass"}
+    if bad:
+        raise SystemExit(f"fabtest: {p}: unknown key {', '.join(sorted(bad))} "
+                         "(known: name, sr_pulse, mem_init, opts, pass)")
     passes = d.get("pass") or []
     if not passes:
         raise SystemExit(f"fabtest: {p}: no [[pass]]")
+    ropt = {}   # the route options of every route pass (only those set: a plain suite's recipe is unchanged)
+    for k in ("sr_pulse", "mem_init"):
+        if type(d.get(k, False)) is not bool:
+            raise SystemExit(f"fabtest: {p}: {k} must be true or false")
+        if d.get(k):
+            ropt[k] = 1
+    opts = d.get("opts", {})
+    if not isinstance(opts, dict) or any(type(v) is not int for v in opts.values()):
+        raise SystemExit(f"fabtest: {p}: [opts]: integer values only (as route --opt KEY=VAL)")
+    if opts:
+        ropt["opts"] = dict(opts)
     out = []
     for i, ps in enumerate(passes):
+        if "tail" in ps:
+            if i == 0:
+                raise SystemExit(f"fabtest: {p}: pass 0: a tail step needs configs before it")
+            out.append(_tail_pass(p, i, ps))
+            continue
         extra = set(ps) - {"configs", "chains"}
         chains = ps.get("chains", 2)
-        if extra or not isinstance(ps.get("configs"), int) or ps["configs"] < 1 or \
-                not isinstance(chains, int) or chains < 1:
-            raise SystemExit(f"fabtest: {p}: pass {i}: configs and chains (ints >= 1) only")
-        out.append({"configs": ps["configs"], "chains": chains})
+        if extra or type(ps.get("configs")) is not int or ps["configs"] < 1 or \
+                type(chains) is not int or chains < 1:
+            raise SystemExit(f"fabtest: {p}: pass {i}: configs and chains (ints >= 1) only, or a tail step")
+        out.append({"configs": ps["configs"], "chains": chains, **copy.deepcopy(ropt)})
     return {"name": d.get("name", p.stem), "passes": out}
+
+
+TAIL = {"tail": "router", "round": 8, "kinds": ["mux", "carry", "ensr"], "solver": "greedy",
+        "sample": 10000, "seed": 3}   # a tail step's keys and defaults (fabtest tail's, and its sample)
+
+
+def _tail_pass(p: Path, i: int, ps: dict) -> dict:
+    """A suite's tail step: {"configs": N, "tail": {"mode", "round", "kinds", "solver", "sample", "seed"}}."""
+    t = {**TAIL, **ps}
+    ok = (not set(ps) - set(TAIL) - {"configs"} and type(ps.get("configs")) is int and ps["configs"] >= 1
+          and t["tail"] in ("router", "pack", "auto") and type(t["round"]) is int and t["round"] >= 1
+          and isinstance(t["kinds"], list) and t["kinds"] and set(t["kinds"]) <= {"mux", "carry", "ensr"}
+          and t["solver"] in ("cpsat", "greedy", "hint") and type(t["sample"]) is int and t["sample"] >= 1
+          and type(t["seed"]) is int)
+    if not ok:
+        raise SystemExit(f"fabtest: {p}: pass {i}: a tail step takes configs (>= 1), tail (router, pack, auto), "
+                         "round, kinds (mux, carry, ensr), solver (cpsat, greedy, hint), sample and seed")
+    return {"configs": ps["configs"], "tail": {"mode": t["tail"], "round": t["round"], "kinds": list(t["kinds"]),
+                                               "solver": t["solver"], "sample": t["sample"], "seed": t["seed"]}}
 
 
 def sha(obj) -> str:

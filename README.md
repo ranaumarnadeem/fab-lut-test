@@ -80,7 +80,8 @@ option is off by default except two that are on when the route has an SR pulse
 | `dspmode=4 dspoff=3 dspbits=63` | DSP MULADD modes (registers, accumulator, sign extension) in every 4th config |
 | `xpulse=1` | a second SR pulse where it leaves the fewest X outputs (includes `dspxfix`) |
 
-The recipe: 24 router configs, a pack tail to 48, then the router extension to 96.
+The recipe: 24 router configs, a pack tail to 48, then the router extension to 96. In one
+command: `fabtest run <project> --suite recommended` (see Running). Step by step:
 
 ```bash
 W=build/fabtest/<fabric>
@@ -107,6 +108,12 @@ top of the others (98.03% to 98.41%, z +4.3, no part loses coverage). With the d
 loses coverage; `srfix` alone 91.77%). Without an SR pulse `loopedges` stays off: no flop is
 reset, and its longer loop-free paths carry the X of the flops to the pads (99% of the pad
 outputs X in the first 4 configs, against 65% without it).
+
+The suite builds the tail on its own fault sample (seed 3), so the report's sample stays
+unseen. On the demo it gives 98.40% (98.73% without memories) on the seed-2 sample, the
+same as the commands within the noise (18 faults gained, 19 lost); with the tail on the
+commands' sample (seed 1) it builds the same 96 configs. `fabtest run` takes about an hour
+there, half of it the report's fault simulation.
 
 Experimental, no proven gain (off by default, default output unchanged): the route options
 `comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8) and `cutfix` (z +1.2), and the pack kind
@@ -175,15 +182,15 @@ is the likely route) will live in `package/`.
 One command, from a FABulous project with the generated fabric RTL to the test program:
 
 ```bash
-scripts/fabtest run /path/to/fabulous_project --suite demo     # -> results/<fabric>/demo/
+scripts/fabtest run /path/to/fabulous_project --suite recommended   # -> results/<fabric>/recommended/
 ```
 
 It does init, synth, route (the suite's passes), faultsim, report and export (and with
 `--cfgtest` the configuration-logic test), each step
 skipped when its inputs did not change: a second run, or one after a crash, only does what
-is left (faultsim resumes per chunk; interrupted routing starts again). `--configs N` cuts
-the suite to N configs, `--sample N` sets the sampled faults (0: every fault), `--run NAME`
-the run directory.
+is left (faultsim resumes per chunk, routing from its last checkpoint, a tail step by its
+rounds). `--configs N` cuts the suite to N configs, `--sample N` sets the sampled faults
+(0: every fault), `--run NAME` the run directory.
 
 Nothing a step made is deleted on its own:
 
@@ -192,19 +199,36 @@ Nothing a step made is deleted on its own:
 - A run that holds another fault sample (another `--sample` or seed) is refused: use
   another `--run`, or `--force` to move the old sample aside.
 - `fabtest run` on a run whose configs it did not route (`fabtest route`, `--configs-from`,
-  `compact`) is refused; `--force` keeps them as `configs.<time>.json`.
+  `compact`) is refused; `--force` keeps them as `configs.<time>.json`. The same for the
+  stages of another suite in `<run>/suite/` (kept as `suite.<time>/`).
 - `compact --to` never replaces another run.
 
 Every step writes its files atomically, so an interrupted step is redone, never trusted.
 The work dir argument of the steps can also be the FABulous project itself.
 Suites (`src/fabtest/suites/`): `default` (24 configs) and `demo` (96 configs), both
-without route options; a suite file lists routing passes, each on top of the passes before it:
+without route options, and `recommended` (the recommended recipe, 96 configs). A suite file
+lists routing passes, each on top of the passes before it, with the route options of all
+of them. A pass with `tail` is a tail step (`fabtest tail`) on a drop-mode fault simulation
+of its own sample; `fabtest run` refuses a report sample of the same seed, or every fault,
+since the configs were chosen for those faults. A suite with a tail step is built in
+stages in `<run>/suite/`, as the commands one by one.
 
 ```toml
 name = "mine"
+mem_init = true            # route --mem-init (sr_pulse = true: --sr-pulse)
+[opts]                     # route --opt KEY=VAL
+jitter = 5
 [[pass]]
 configs = 24
 chains = 2
+[[pass]]
+configs = 24
+tail = "pack"              # router, pack or auto
+round = 8
+kinds = ["mux", "carry"]
+solver = "greedy"
+sample = 10000
+seed = 3
 ```
 
 An optional `fabtest.toml` in the FABulous project sets the fabric's knobs (unknown keys
