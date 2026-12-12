@@ -250,10 +250,17 @@ def _inputs_meta(work: Path, run: Path, vectors: int) -> dict:
     from fabtest.sim import stimuli
     from fabtest.sim.fastsim import fastsim
     sd = json.dumps(specmod.load(work).d, sort_keys=True).encode()
+    env = {k: os.environ[k] for k in SAME_RESULT_ENV if os.environ.get(k)}
     return {"configs": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
             "netlist": synth.netlist_key(work), "vectors": vectors, "kernel": fastsim.kernel_key(),
             "osc": fastsim.osc_mode(), "limit_factor": LIMIT_FACTOR,
-            "stim": stimuli.code_key(), "spec": hashlib.sha1(sd).hexdigest()[:16]}
+            "stim": stimuli.code_key(), "spec": hashlib.sha1(sd).hexdigest()[:16], **({"env": env} if env else {})}
+
+
+# switches that change how a fault simulation runs, not its result (FABTEST_PRUNE checks itself
+# with canaries, FABTEST_SEQ_GEN=check with the interpreter): recorded in sample.json when set,
+# never a reason to simulate again (_stale)
+SAME_RESULT_ENV = ("FABTEST_PRUNE", "FABTEST_PRUNE_CANARY", "FABTEST_SEQ_GEN")
 
 
 _INPUT_KEYS = {"configs": "other configs", "of": "another fault list", "kernel": "another fault-simulation kernel",
