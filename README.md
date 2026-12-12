@@ -30,23 +30,28 @@ on a 10k-fault sample that was not used to build the configs (seed 2; 95% interv
 
 | | without memories | all faults |
 |---|---|---|
-| defaults (`route --mem-init`, no options) | 90.91% | 90.76% |
-| recommended options (below) | **98.38%** | 98.01% |
-| plus faults detected by implication (enable / clock, AEC-Q100-007) | | 98.30% |
-| over testable faults only (`fabtest untestable`) | | 98.09% |
+| defaults (`route --mem-init`, no options) | 90.70% | 90.56% |
+| recommended options (below) | **98.74%** | 98.41% |
+| plus X-only faults detected for every power-up state (`fabtest powerup`, estimated) | | 98.45% |
+| over testable faults only (`fabtest untestable`) | | 98.46% |
 
 | other parts | coverage |
 |---|---|
-| configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 73.3% of 9,758 faults |
-| clock network (`fabtest clockcheck`) | 198 of 278 faults |
+| configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 73.8% of 9,758 faults (63.5% without the power-up check) |
+| clock network (`fabtest clockcheck`) | 252 of 278 faults (the 26 left are in W_IO) |
 
-Per tile type against the round-1 option stack (96.41%): RegFile 88.7% to 98.5%,
-RAM_IO 86.8% to 94.6%, DSP and its wiring 90.8% to 96.4%; no part loses coverage. The
-mean X share at the pads is 8.6%. Every config passes a fault-free check against the
-gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous `bit_gen`.
+The configuration-logic figure counts every config bit as observed after each load (the CFG
+column of `cfgtest/matrix.csv`); on a tester a wrong bit shows only through the fabric test.
+
+Per tile type against the defaults: LUT4AB 93.6% to 99.1%, RegFile 82.1% to 98.6%,
+top-level wiring 83.1% to 97.5%, RAM_IO 83.6% to 95.4%, DSP 89.3% to 97.2%; no part loses
+coverage (804 faults gained, 19 lost). The mean X share at the pads is 9.6% (defaults:
+48.3%). Every config passes a fault-free check against the gates, replays in Icarus on
+FABulous's RTL and is byte-equal to FABulous `bit_gen` (96 of 96 each).
 Validated on four more fabrics built with FABulous (F1 to F4: other layouts, generic
-multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.21%
-without memories with the round-1 options (every fault, exact).
+multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.82%
+without memories with the recommended recipe (every fault, exact; 59 configs, where the
+router runs out of items).
 
 "Without memories" leaves the BlockRAM macros and the RegFile storage to memory BIST; their
 port logic, switch matrices and pass-throughs stay in (`[report] exclude` in
@@ -71,6 +76,7 @@ option is off by default, and without them the configs are byte-identical to the
 | `passreg=4 passoff=2 passkind=3` | RAM_IO input and output pass registers in every 4th config |
 | `dspmode=4 dspoff=3 dspbits=63` | DSP MULADD modes (registers, accumulator, sign extension) in every 4th config |
 | `xpulse=1` | a second SR pulse where it leaves the fewest X outputs (includes `dspxfix`) |
+| `loopedges=1` | the loop check also follows the combinational BEL paths of the other tile types |
 
 The recipe: 24 router configs, a pack tail to 48, then the router extension to 96.
 
@@ -80,7 +86,7 @@ S="--sr-pulse --mem-init --opt chainvar=31 --opt jitter=5 --opt novel=40 --opt n
 S="$S --opt srfix=1 --opt rffix=1 --opt rfinit=2 --opt en=4 --opt enoff=2 --opt carry=4 --opt enfix=1"
 S="$S --opt carrylate=2 --opt fgrade=1 --opt rfproto=1 --opt brproto=1 --opt m8=4 --opt m8off=1"
 S="$S --opt passreg=4 --opt passoff=2 --opt passkind=3 --opt dspmode=4 --opt dspoff=3 --opt dspbits=63"
-S="$S --opt carrytop=1 --opt xpulse=1"
+S="$S --opt carrytop=1 --opt xpulse=1 --opt loopedges=1"
 scripts/fabtest route $W --run s --configs 24 $S
 scripts/fabtest faultsim $W --run s --drop --sample 10000
 scripts/fabtest tail $W --run s --to 48 --mode pack --round 8 --kinds mux,carry --solver greedy --name h
@@ -88,15 +94,19 @@ scripts/fabtest route $W --run h --extend --configs 48 $S     # 48 more: 96 conf
 scripts/fabtest faultsim $W --run h --drop --sample 10000     # only the new configs are simulated
 ```
 
-On the demo this takes about an hour on 4 threads. `faultsim --drop` simulates the configs in
+On the demo this takes about half an hour. `faultsim --drop` simulates the configs in
 order, each on the faults no earlier config detects, and writes the coverage after every
 config to `faultsim/curve.json`. 96 configs and 64 vectors are the recommended budget: 256
 configs or 256 vectors add only a few tenths of a point for several times the tester time.
 `xpulse` was measured as an overlay on the routed configs (+0.11 points); the other options
-were measured in full re-routes against the same sample.
+were measured in full re-routes against the same sample. `loopedges` adds 0.38 points on
+top of the others (98.03% to 98.41%, z +4.3, no part loses coverage). It stays off by
+default: without the other options it leaves most pad outputs X, and the defaults fall from
+90.56% to 77.51%.
 
 Experimental, no proven gain (off by default, default output unchanged): the route options
-`comb`, `combcfg`, `srmix` and the pack kind `ensr`.
+`comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8) and `cutfix` (z +1.2), and the pack kind
+`ensr`.
 
 **Scope: the fabric without memories.** With
 
@@ -183,8 +193,8 @@ Nothing a step made is deleted on its own:
 
 Every step writes its files atomically, so an interrupted step is redone, never trusted.
 The work dir argument of the steps can also be the FABulous project itself.
-Suites (`src/fabtest/suites/`): `default` (24 configs) and `demo` (96 configs, the 89.1%
-set); a suite file lists routing passes, each on top of the passes before it:
+Suites (`src/fabtest/suites/`): `default` (24 configs) and `demo` (96 configs), both
+without route options; a suite file lists routing passes, each on top of the passes before it:
 
 ```toml
 name = "mine"
@@ -240,12 +250,13 @@ fabric with a stored config set. Every run writes its own directory `results/<fa
 (`configs.json`, `faultsim/`, `report.txt`, `export/`); `faultsim` and `export` take
 `--configs-from JSON` to start a run from a stored config set. `results/` is local.
 
-Tests (the demo fabric; R1 needs the stored 50k-fault run in `results/`, local, and
-reports SKIP without it):
+Tests (the demo fabric; R1 compares the fault statuses of 10k sampled faults on the demo's
+netlist with `tests/golden/demo_r1.json` and reports SKIP before `fabtest synth`):
 
 ```bash
-python3 tests/run_all.py             # quick, about 10 min
-python3 tests/run_all.py --full      # also R1, R2, all 96 configs, Icarus replay, F1 to F4, fabtest run
+python3 tests/run_all.py             # quick, about 3 min
+python3 tests/run_all.py --full      # also R1, R2, all 96 configs, Icarus replay, F1 to F4, fabtest run,
+                                     # the configuration-logic test on every fault: about 70 min
 ```
 
 ## Layout
@@ -267,8 +278,9 @@ python3 tests/run_all.py --full      # also R1, R2, all 96 configs, Icarus repla
 
 ## Not covered yet
 
-the SRAM macro itself (memory BIST, e.g. a soft MBIST configured into the fabric), the
-faults that only reach a pad as X (power-up values, words not yet written), the registered
+the SRAM macro itself (memory BIST, e.g. a soft MBIST configured into the fabric), most
+faults that only reach a pad as X (power-up values, words not yet written: `fabtest
+powerup` decides the few it can prove for every power-up state), the registered
 modes of W_IO, fanout-branch faults (only stem faults are counted), several clock
 domains, the configuration logic together with the fabric in one simulation (it is tested
 against a model of the config memory), bridging faults and timing.

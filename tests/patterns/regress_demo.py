@@ -2,20 +2,19 @@
 """Regression gates on the FABulous demo fabric (fabtest plan, P0).
 
   python3 tests/patterns/regress_demo.py --level R0 [--record]   stimulus hashes, grade counts (seconds)
-  python3 tests/patterns/regress_demo.py --level R1               fault statuses (about 15 min)
+  python3 tests/patterns/regress_demo.py --level R1 [--record]   fault statuses (about 15 min)
   python3 tests/patterns/regress_demo.py --level R2 [--record]   routing of configs 0, 1 (about 25 min)
 
 R0: for two stored configs of each of the four config sets (MULADD, RegFile, BRAM v2, BRAM v3)
 on the fabric with its BlockRAMs, the SHA1 of the clocked stimulus (rows, sample flags,
 expected strings) and of the model-level grade (items shown per mux code) match
 tests/golden/demo_r0.json. The config sets: tests/golden/configs/<set>.json.
-R1: the same configs on the gate-level netlist: the fault-free lane equals the model, and
-the first 10000 faults of the 50k sample (random.Random(1) over the run's fault list) get
-exactly the statuses of the stored run results/demo_fullbram_96cfg_50k (local: netlist/,
-coverage/matrix_<set>.csv); skipped when that run is not there.
-With --spec WORK, R0 / R1 build the model from the fabtest spec and R1 runs on the fabtest
-netlist (WORK/synth): faults on named nets must match exactly; auto-named nets (nNNN) are
-numbered per synth run, so for those only the detected count is compared (within 1%).
+R1: the same configs on the demo's fabtest netlist (WORK/synth, fabtest synth first): the
+fault-free lane equals the model, and 10000 faults (random.Random(1) over faults.csv; the
+ids are stable across syntheses) get the statuses of tests/golden/demo_r1.json (per set and
+config a SHA1 of the statuses in sample order, and their counts).
+With --spec WORK, R0 / R2 build the model from that fabtest spec and R1 runs on that work dir
+(default: the demo's).
 R2: configs 0 and 1 routed from scratch (v3 recipe: --bram, 2 chains) give the selects of
 tests/golden/demo_r2.json.
 """
@@ -25,23 +24,19 @@ import argparse
 import csv
 import hashlib
 import json
-import os
 import random
-import re
 import sys
 import time
 from pathlib import Path
 
-os.environ.setdefault("FASTSIM_OSC", "local")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import ROOT  # noqa: E402,F401
 
-from common import REF_RUN, SETS, SKIP  # noqa: E402
+from common import SETS, SKIP, demo_work  # noqa: E402
 
 PICK = [0, 1]
 SPEC = None   # --spec: a fabtest work dir (the model from the FABulous project copy)
 GOLD = ROOT / "tests" / "golden"
-AUTO = re.compile(r"\.n\d+(\[\d+\])?$")   # yosys auto names
 
 
 def _sha(*parts) -> str:
@@ -81,48 +76,36 @@ def r0(record: bool) -> bool:
     return _compare("demo_r0.json", got, record)
 
 
-def r1() -> bool:
+def r1(record: bool) -> bool:
+    from collections import Counter
+    from fabtest import spec as specmod
+    from fabtest.model import fullfabric
     from fabtest.sim.fastsim import fastsim
     from fabtest.sim import stimuli as rf
     t0 = time.time()
-    ff = _fabric()
-    if not (REF_RUN / "netlist" / "faults.csv").exists():
-        print(f"R1 SKIP: {REF_RUN} not there (local results)")
+    work = Path(SPEC) if SPEC else demo_work()
+    if not (work / "synth" / "faults.csv").exists():
+        print(f"R1 SKIP: no netlist in {work} (fabtest synth first)")
         return None
+    ff = fullfabric.FullFabric(bram=True, spec=specmod.load(work))
     stims = {name: rf.build_stims(ff, path, only=PICK, quiet=True) for name, path in SETS.items()}
     del ff
-    faults = list(csv.DictReader((REF_RUN / "netlist" / "faults.csv").open()))
-    smp = sorted(random.Random(1).sample(range(len(faults)), 50000))[:10000]
-    fl = [faults[j] for j in smp]
+    with (work / "synth" / "faults.csv").open() as fh:
+        faults = list(csv.DictReader(fh))
+    fl = [faults[j] for j in sorted(random.Random(1).sample(range(len(faults)), 10000))]
     del faults
-    if SPEC:   # the fabtest netlist: same faults, looked up by (path, polarity, type, pin)
-        key = lambda r: (r["path"], r["polarity"], r["type"], r["pin"])
-        new = {key(r): r for r in csv.DictReader((Path(SPEC) / "synth" / "faults.csv").open())}
-        fl = [dict(new[key(f)], id=f["id"]) for f in fl]
-        nl = fastsim.Netlist("fullbram", Path(SPEC) / "synth" / "netlist.json")
-    else:
-        nl = fastsim.Netlist("fullbram", REF_RUN / "netlist" / "netlist.json")
-    ok = True
+    nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    got = {}
     for name, sts in stims.items():
-        rows = list(csv.DictReader((REF_RUN / "coverage" / f"matrix_{name}.csv").open()))[:10000]
-        assert [r["id"] for r in rows] == [f["id"] for f in fl], f"{name}: sample order differs"
         for st in sts:   # fault-free lane = model (raises otherwise)
             fastsim.Engine(nl, [st], W=1, limit_factor=200).run_batch([])
-        cfgs, stat = fastsim.run_faults("fullbram", sts, fl, 4, limit_factor=200, nl=nl, quiet=True)
+        cfgs, stat = fastsim.run_faults("fabtest", sts, fl, 4, limit_factor=200, nl=nl, quiet=True)
         for c in cfgs:
-            if SPEC:   # auto-named nets (nNNN) are numbered per synth run: those only in total
-                named = [(r, s) for r, f, s in zip(rows, fl, stat) if not AUTO.search(f["path"])]
-                bad = sum(1 for r, s in named if r[c] != s[c])
-                auto = [(r, s) for r, f, s in zip(rows, fl, stat) if AUTO.search(f["path"])]
-                dd = sum(s[c] == "D" for _, s in auto) - sum(r[c] == "D" for r, _ in auto)
-                print(f"  R1 {name} {c}: {len(named) - bad} of {len(named)} named statuses equal; "
-                      f"auto-named D {dd:+d} of {len(auto)}", flush=True)
-                ok &= bad == 0 and abs(dd) <= len(auto) // 100
-                continue
-            bad = sum(1 for r, s in zip(rows, stat) if r[c] != s[c])
-            print(f"  R1 {name} {c}: {len(stat) - bad} of {len(stat)} statuses equal", flush=True)
-            ok &= bad == 0
-    print(f"R1 {'pass' if ok else 'FAIL'} ({time.time() - t0:.0f} s)")
+            col = [s[c] for s in stat]
+            got[f"{name}:{c}"] = {"statuses": _sha("\n".join(col)), **dict(sorted(Counter(col).items()))}
+            print(f"  R1 {name} {c}: {dict(sorted(Counter(col).items()))}", flush=True)
+    ok = _compare("demo_r1.json", got, record)
+    print(f"R1 ({time.time() - t0:.0f} s)")
     return ok
 
 
@@ -161,7 +144,7 @@ def main() -> None:
     a = ap.parse_args()
     global SPEC
     SPEC = a.spec
-    ok = {"R0": lambda: r0(a.record), "R1": r1, "R2": lambda: r2(a.record)}[a.level]()
+    ok = {"R0": lambda: r0(a.record), "R1": lambda: r1(a.record), "R2": lambda: r2(a.record)}[a.level]()
     sys.exit(SKIP if ok is None else 0 if ok else 1)
 
 
