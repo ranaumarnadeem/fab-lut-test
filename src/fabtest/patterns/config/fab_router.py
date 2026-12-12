@@ -1643,6 +1643,10 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         drv, bcand, pa = (), [], None
         if bpo:   # bit 0 first: without its own pad (init j & 1) no protocol here
             bcand = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | (rfw_all - set(cfg.rf_proto))), bias + k)
+            # five role pads (bb, ba0, ba1, bf, bn), or no protocol: with fewer the address roles
+            # take the data pads, and the chains then drive wr_data from rd_data (F1: reads X)
+            bpo = len(bcand) >= 5
+        if bpo:
             cap_a, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
             pa = bit0(br_fits(cfg, bcand, "bb"))
             cfg.g.max_pop = cap_a
