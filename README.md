@@ -50,8 +50,8 @@ coverage (585 faults gained, 10 lost). The mean X share at the pads is 9.6% (def
 FABulous's RTL and is byte-equal to FABulous `bit_gen` (96 of 96 each).
 Validated on four more fabrics built with FABulous (F1 to F4: other layouts, generic
 multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.86%
-without memories with the recommended recipe (every fault, exact; 66 configs, where the
-router runs out of items).
+without memories with the recommended recipe (exact, on all 61,428 faults outside the
+tail's 10,000-fault sample; 66 configs, where the router runs out of items).
 
 "Without memories" leaves the BlockRAM macros and the RegFile storage to memory BIST; their
 port logic, switch matrices and pass-throughs stay in (`[report] exclude` in
