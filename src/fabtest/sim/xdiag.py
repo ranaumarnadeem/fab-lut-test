@@ -112,7 +112,7 @@ def config_x(ff, data: dict, c: int, nl=None) -> dict:
                 out = frozenset()
                 for p in xs:
                     out = out | memo.get(p, frozenset({"loop"}))
-                if op == "M":   # pessimism candidates of the model: any X input, every output X
+                if op in ("M", "Mb"):   # pessimism candidates of the model: any X input, every output X
                     out = out | {"via DSP"}
                 elif op == "F":
                     out = out | {"via RegFile address"}

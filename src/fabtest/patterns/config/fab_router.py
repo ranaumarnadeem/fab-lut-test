@@ -158,9 +158,11 @@ class Graph:
     for its carry-mode LUTs). ensr (fabtest pack): EN / SR -> O (the flop), so a target on an
     EN / SR mux is observed through the LUT output. The default graph has neither."""
 
-    def __init__(self, arr: fabric.Array, carry: bool = False, ensr: bool = False):
+    def __init__(self, arr: fabric.Array, carry: bool = False, ensr: bool = False, dsppass=None):
         global _ARR
         _ARR = self.arr = arr
+        self.dsppass = bool(int(opt("dsppass"))) if dsppass is None else dsppass
+        self.kinds = {"carry": carry, "ensr": ensr}   # lutmodes.graph_for: the same graph without dsppass
         cn = arr.canon
         self.ids = [(t, o) for t in arr.tiles for o in arr.MT(t)]
         self.real = [(t, o) for t, o in self.ids if MM((t, o)).model != "direct"]
@@ -192,6 +194,10 @@ class Graph:
                     edge(cn(t, m.inputs[0].net), cn(t, m.net), 0.0)
             for o, i in gt.passes.items():
                 edge(cn(t, i), cn(t, o), 0.0)
+            if self.dsppass:   # --opt dsppass: MULADD C bit k -> Q bit k (Q = A * B + C at config
+                for o, (op, a) in sorted(arr.bel_ops(t).items()):   # 0: a C bit flips its Q bit)
+                    if op == "M":
+                        edge(a[0][16 + a[1]], cn(t, o), 4.0)
         self.ci_nodes: dict = {}
         for t in arr.lut_tiles:
             for o, m in M.items():
@@ -769,6 +775,7 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         if xs:
             sels[t]["__comb"] = sorted(xs)
     if OPTS:   # --opt m8: MUX8LUT modes after routing, loop-free (lutmodes)
+        lutmodes.dsp_mbit(g, sels, bias)    # --opt dsppass=2: MULADDs bit by bit ("__mbit"), first
         lutmodes.m8_modes(g, sels, bias)
         lutmodes.pass_regs(g, sels, bias)   # --opt passreg: RAM_IO pass registers ("__bel")
         lutmodes.dsp_modes(g, sels, bias)   # --opt dspmode: DSP MULADD modes ("__bel")

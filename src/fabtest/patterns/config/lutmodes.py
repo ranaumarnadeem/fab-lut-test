@@ -71,7 +71,12 @@
               config, so clr is defined, toggles and depends on no MULADD Q; of each two configs
               on a leg the second drops ACC (ACCout kept: the accumulator is the registered sum
               and clr stuck at 0 no longer leaves it X). dspclrtry=N legs tried per MULADD (4).
-  dspxfix=1  with dspmode, after the config is complete: a MULADD with ACC / ACCout whose output
+  dsppass=1   the routing graph gets an edge from each MULADD C bit to its Q bit (Q = A * B + C:
+              a C bit flips its Q bit), in every config but the dspmode ones (registered); the
+              router then observes through the MULADD and drives its Q outputs. dsppass=2 also
+              "__mbit": Q bit k depends on input bits 0..k only (op Mb), so a leg from a Q bit to
+              a higher C bit of the same MULADD is no loop.
+  dspxfix=1 with dspmode, after the config is complete: a MULADD with ACC / ACCout whose output
               is still X at the end drops ACC / ACCout, and a second SR pulse ("__rst_at" list)
               follows the last vector with an X MULADD output (dsp_xfix). The DSP registers
               take no reset, so a pulse before they settle leaves the LUT flops X for good.
@@ -224,7 +229,19 @@ def carry_auto(cfg, rep, seed, bias: int):
 
 def graph_for(g, bias: int):
     """The routing graph of config `bias`: the carry graph in carry configs (built once per
-    plain graph), else g itself."""
+    plain graph); with dsppass the graph without the MULADD edges in the dspmode configs (the
+    registered modes have no C -> Q path; built once, with op-level MULADD loop edges); else g
+    itself."""
+    if getattr(g, "dsppass", False) and dsp_config(bias):
+        gn = g.__dict__.get("_dsp_nopass")
+        if gn is None:
+            from fabtest.patterns.config import fab_router as fr
+            gn = g._dsp_nopass = fr.Graph(g.arr, **g.kinds, dsppass=False)
+            gn.t2_carry = getattr(g, "t2_carry", False)
+            if g.__dict__.get("loop") is not None:
+                from fabtest.patterns.config import observe
+                observe.loop_edges(gn, bitwise=False)
+        return gn
     if not carry_config(bias) or getattr(g, "ci_nodes", None):
         return g
     gc = g.__dict__.get("_t2_carry_graph")
@@ -525,6 +542,22 @@ def dsp_modes(g, sels: dict, bias: int) -> int:
     return n
 
 
+def dsp_mbit(g, sels: dict, bias: int) -> int:
+    """fill hook, dsppass=2 (configs routed on the MULADD edges, not the dspmode ones): "__mbit"
+    on every DSP tile with a MULADD, so that the model takes Q bit k from bits 0..k of the
+    inputs (op Mb: loop checks and evaluation; the self-feedback legs, a Q bit to a higher C
+    bit of the same MULADD, are no loop). Returns the tiles marked."""
+    if int(_opt("dsppass")) < 2 or not getattr(g, "dsppass", False) or dsp_config(bias) \
+            or not hasattr(g.arr, "muladd_bits"):
+        return 0
+    n = 0
+    for t in g.arr.tiles:
+        if g.arr.muladd_bits(t):
+            sels[t]["__mbit"] = 1
+            n += 1
+    return n
+
+
 def dsp_config(bias: int) -> bool:
     """A dspmode config (dspmode=P, dspoff=K)."""
     p = int(_opt("dspmode"))
@@ -585,7 +618,7 @@ def _clr_from_q(arr, sels: dict) -> set:
         for x in sc.LUTS:
             o = arr.canon(t, f"L{x}_O")
             deps[o] = list(deps.get(o, ())) + [arr.canon(t, f"L{x}_{p}") for p in ("I0", "I1", "I2", "I3", "Ci", "EN", "SR")]
-    qs = {n for n, op, _a in ops if op == "M"}
+    qs = {n for n, op, _a in ops if op in ("M", "Mb")}
     out = set()
     for t in arr.tiles:
         for _lo, _hi, pins in arr.muladd_bits(t):
@@ -629,7 +662,7 @@ def dsp_xfix(arr, sels: dict, bias: int, margin: int = 1) -> int | None:
         vecs = stimuli.config_vectors(arr, data, bias, s2)
         qn = {}
         for n, op, a in arr.ops(s2, luts):
-            if op == "M" and tuple(a[0]) in dm:
+            if op in ("M", "Mb") and tuple(a[0]) in dm:
                 qn.setdefault(tuple(a[0]), []).append(n)
         last, late = [-1], set()
 
