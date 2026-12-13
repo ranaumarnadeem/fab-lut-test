@@ -66,7 +66,12 @@
               A MULADD whose clr depends on some MULADD Q (through the config, LUT flops
               included) drops ACC / ACCout (the X would loop); dspclrloop=1 keeps them.
               Routes unchanged; the grade keeps mode 0, fabric.seq_expected models the modes.
-  dspxfix=1   with dspmode, after the config is complete: a MULADD with ACC / ACCout whose output
+  dspclr=1    with dspmode, after the chains: each MULADD's clr from a border pad (wires only,
+              pinned) through one leg of its clr mux, the leg turning every second dspmode
+              config, so clr is defined, toggles and depends on no MULADD Q; of each two configs
+              on a leg the second drops ACC (ACCout kept: the accumulator is the registered sum
+              and clr stuck at 0 no longer leaves it X). dspclrtry=N legs tried per MULADD (4).
+  dspxfix=1  with dspmode, after the config is complete: a MULADD with ACC / ACCout whose output
               is still X at the end drops ACC / ACCout, and a second SR pulse ("__rst_at" list)
               follows the last vector with an X MULADD output (dsp_xfix). The DSP registers
               take no reset, so a pulse before they settle leaves the LUT flops X for good.
@@ -133,6 +138,8 @@ def after_chains(cfg, bias: int) -> dict:
         rep["en_tiles"], rep["en_fails"] = en_tree(cfg)
     elif getattr(cfg, "en_failed", False) and int(_opt("enpads")):   # a helper that failed, logged
         rep["en_tiles"], rep["en_fails"] = 0, len(cfg.g.arr.lut_tiles)
+    if int(_opt("dspclr")) and dsp_config(bias):
+        rep["dsp_clr"] = dsp_clr(cfg, bias)
     p = int(_opt("srmix"))
     if p > 0 and bias % p == (p - 1 - int(_opt("srmixoff"))) % p and getattr(cfg, "sr_tiles", None):
         rep["sr_gnd"] = sr_mix(cfg, bias)
@@ -491,12 +498,14 @@ def pass_regs(g, sels: dict, bias: int) -> int:
 def dsp_modes(g, sels: dict, bias: int) -> int:
     """fill hook: the MULADD mode bits of a dspmode config into sels ("__bel", ORed with a
     marker already there). Returns the tiles set."""
-    p = int(_opt("dspmode"))
-    if p <= 0 or bias % p != (p - 1 - int(_opt("dspoff"))) % p:   # dspoff: as enoff
+    if not dsp_config(bias):
         return 0
+    p = int(_opt("dspmode"))
     bits = int(_opt("dspbits", 48))
     if not 0 < bits < 64:
         raise SystemExit(f"dspbits={bits}: MULADD ConfigBits[5:0], 1..63")
+    if int(_opt("dspclr")) and (bias // p) % 2 and bits & 8:   # dspclr: every second, no ACC
+        bits = (bits & ~8) | 32
     arr = g.arr
     if not hasattr(arr, "muladd_bits"):
         return 0
@@ -514,6 +523,56 @@ def dsp_modes(g, sels: dict, bias: int) -> int:
             s["__bel"] = s.get("__bel", 0) | m
             n += 1
     return n
+
+
+def dsp_config(bias: int) -> bool:
+    """A dspmode config (dspmode=P, dspoff=K)."""
+    p = int(_opt("dspmode"))
+    return p > 0 and bias % p == (p - 1 - int(_opt("dspoff"))) % p   # dspoff: as enoff
+
+
+def dsp_clr(cfg, bias: int) -> int:
+    """dspclr=1 (dspmode configs, after the chains): each MULADD's clr from a border pad through
+    one leg of its clr mux, wires only, pinned. The leg turns every second dspmode config (from
+    a per-MULADD offset), so two configs in a row use the same leg, the second without ACC
+    (dsp_modes); a leg no pad reaches gives way to the next, up to dspclrtry legs. The reset pad
+    is left out (clr = 1 only at the pulse, while the MULADD inputs are still X). Returns the
+    MULADDs reached."""
+    from fabtest.patterns.config import fab_router as fr
+    arr, g = cfg.g.arr, cfg.g
+    r0 = (bias // int(_opt("dspmode"))) // 2
+    ntry = max(1, int(_opt("dspclrtry", 4)))
+    npad = max(1, int(_opt("dspclrpads", 3)))
+    pads = [x for x in arr.border_in if x != getattr(cfg, "sr_pad", None)]
+    before0 = set(cfg.sel)
+    got = 0
+    cap = g.max_pop
+    g.max_pop = fr.BRAM_MAX_POP   # the far-route cap of the BlockRAM pins (as enfix)
+    for n, t in enumerate(t for t in arr.tiles if arr.muladd_bits(t)):
+        i = (t, "clr")
+        if i not in g.pos:
+            continue
+        ks = [k for k in range(len(fr.MM(i).inputs)) if g.src(i, k) is not None and not g.forbidden(i, k)]
+        if not ks:
+            continue
+        start = (r0 + 5 * n) % len(ks)
+        for j in range(min(ntry, len(ks))):
+            k = ks[(start + j) % len(ks)]
+            before = set(cfg.sel)
+            if not any(fr.route_to(cfg, pad, {g.src(i, k)}, True) for pad in fr._rot(pads, bias + n)[:npad]):
+                continue
+            old = cfg.sel[i] if i in cfg.sel else None
+            if old is not None:
+                del cfg.sel[i]
+            if cfg.assign(i, k):
+                got += 1
+                break
+            fr._undo(cfg, before)
+            if old is not None:
+                cfg.sel[i] = old
+    g.max_pop = cap
+    cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
+    return got
 
 
 def _clr_from_q(arr, sels: dict) -> set:

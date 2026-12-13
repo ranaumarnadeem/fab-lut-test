@@ -116,9 +116,10 @@ commands' sample (seed 1) it builds the same 96 configs. `fabtest run` takes abo
 there, half of it the report's fault simulation.
 
 Experimental, no proven gain (off by default, default output unchanged): the route options
-`comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8), `cutfix` (z +1.2) and `enpads=8` (z +0.4:
+`comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8), `cutfix` (z +1.2), `enpads=8` (z +0.4:
 an EN tree in 17 of the 24 EN configs instead of 3, 8 more EN / SR faults, the rest within
-the noise), and the pack kind `ensr`.
+the noise) and `dspclr` (z +0.4: every MULADD's clr from a pad in the DSP-mode configs, 8 of
+the 9 missed clr faults found, the rest within the noise), and the pack kind `ensr`.
 
 **Scope: the fabric without memories.** With
 
