@@ -19,6 +19,17 @@ from fabtest.model import sm_configs as sc  # noqa: E402
 M = sc.MUXES
 
 
+def _mbit_idx(k: int) -> list[int]:
+    """The MULADD inputs (A0..A7, B0..B7, C0..C19) that Q bit k depends on: the low bits of a
+    product and of a sum only depend on the low bits of the operands (sign extension: A7 and
+    B7 are in from k = 7 on). The gates have the same cones (checked on the demo netlist)."""
+    m = min(k, 7) + 1
+    return list(range(m)) + list(range(8, 8 + m)) + list(range(16, 17 + k))
+
+
+MBIT = [_mbit_idx(k) for k in range(20)]
+
+
 def _deps(op: str, a) -> list[str]:
     if op in ("b", "n"):
         return [a]
@@ -28,7 +39,28 @@ def _deps(op: str, a) -> list[str]:
         return list(a[0][1:])
     if op in ("l", "M"):
         return list(a[0])
+    if op == "Mb":   # the MULADD bit by bit ("__mbit", route --opt dsppass=2)
+        return [a[0][j] for j in MBIT[a[1]]]
     return list(a)
+
+
+def _muladd_bit(get, a, width: int) -> int:
+    """Op Mb: Q bit k of a MULADD at config 0 from the inputs it depends on (the others 0,
+    which cannot change bit k); get(net) -> bit vector."""
+    key, k = a
+    vals = [0] * len(key)
+    for j in MBIT[k]:
+        vals[j] = get(key[j])
+    return _muladd(vals, width)[k]
+
+
+def _muladd_bit3(v: dict, a) -> tuple[int, int]:
+    """Op Mb, dual rail: X when an input bit k depends on is X."""
+    iv = [v[a[0][j]] for j in MBIT[a[1]]]
+    if any(h and l for h, l in iv):
+        return (1, 1)
+    q = _muladd_bit(lambda p: v[p][0], a, 1)
+    return (q, 1 - q)
 
 
 def _lut_bits(tt: int, ins: list[int], full: int) -> int:
@@ -124,8 +156,10 @@ class Array:
                 for o, i in gt.passes.items():
                     raw[cn(o)] = ("b", cn(i))
                 bel = self.bel_ops(t)
+                mb = sel.get("__mbit")   # route --opt dsppass=2: the MULADD bit by bit (op Mb)
                 for n in gt.bel_out:
-                    raw.setdefault(cn(n), bel.get(n, ("c", 0)))
+                    op = bel.get(n, ("c", 0))
+                    raw.setdefault(cn(n), ("Mb", op[1]) if mb and op[0] == "M" else op)
                 continue
             if self.ttype(t) == "W_IO":   # W_IO BELs (model/wio_model.py)
                 from fabtest.model import wio_model as wm
@@ -220,6 +254,8 @@ class Array:
                 if key not in mc:
                     mc[key] = _muladd([v[p] for p in key], self.NS)
                 v[n] = mc[key][a[1]]
+            elif op == "Mb":
+                v[n] = _muladd_bit(v.__getitem__, a, self.NS)
             elif op == "F":   # RegFile read (two-valued model: the written data, D, if already known)
                 v[n] = v.get(a[0][0], 0)
             elif op == "l":
@@ -419,6 +455,8 @@ def grade_chunk(arr: Array, sels: dict, only: list, ops=None) -> dict:
             if key not in mc:
                 mc[key] = _muladd([v[p] for p in key], NS * nb)
             r = mc[key][a[1]]
+        elif op == "Mb":
+            r = _muladd_bit(v.__getitem__, a, NS * nb)
         elif op in ("F", "Q"):
             r = v.get(a[0][0], 0)
         elif op == "l":
@@ -492,7 +530,7 @@ def _drop_copies(ops: list, need: set, preset: set) -> list:
     """ops without the wire copies ("b") nobody reads outside the step: the ops that read such a
     copy read its source instead. A copy stays when its net is in need or is read by a callback
     (F, M), when it overwrites a preset net, or when its source is not set yet."""
-    called = {p for _n, op, a in ops if op in ("F", "M") for p in a[0]}
+    called = {p for _n, op, a in ops if op in ("F", "M", "Mb") for p in a[0]}
     pos = {n: i for i, (n, _, _) in enumerate(ops)}
     root: dict = {}
 
@@ -546,6 +584,8 @@ def _seq_gen(ops: list, unknown: set, flop_of: dict, need: set | None = None, pr
             lines.append(f" v[{N}] = F(v, {k(a)})")
         elif op == "M":
             lines.append(f" v[{N}] = M(v, mc, {k(a)})")
+        elif op == "Mb":   # M with mc None: the bit alone (comb_M)
+            lines.append(f" v[{N}] = M(v, None, {k(a)})")
         elif op == "q":
             lines.append(f" v[{N}] = q[{k(flop_of[n])}]")
         elif op == "b":
@@ -681,6 +721,10 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                     mc[key] = [(1, 1)] * 20 if any(h and l for h, l in iv) else \
                         [(q, 1 - q) for q in _muladd([h for h, _ in iv], 1)]
                 v[n] = mc[key][a[1]]
+            elif op == "Mb":   # the bit alone: X when an input it depends on is X
+                if tuple(a[0]) in dmode:
+                    raise SystemExit('fabtest: "__mbit" on a MULADD with a mode (dspmode config)')
+                v[n] = _muladd_bit3(v, a)
             elif op == "q":
                 v[n] = q[flop_of[n]]
             elif op == "b":
@@ -713,6 +757,10 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             mem[t][sum(h << i for i, (h, _) in enumerate(adr))][k]
 
     def comb_M(v, mc, a):
+        if mc is None:   # op Mb (_seq_gen)
+            if tuple(a[0]) in dmode:
+                raise SystemExit('fabtest: "__mbit" on a MULADD with a mode (dspmode config)')
+            return _muladd_bit3(v, a)
         key = tuple(a[0])
         if key in dmode and key not in mc:
             mc[key] = dst[key]["acc"] if dmode[key][0] & 32 else dsp_sum(key, v)

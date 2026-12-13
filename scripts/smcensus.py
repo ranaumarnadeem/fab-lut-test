@@ -462,8 +462,8 @@ def _reach(ops, ff, luts, bel: bool) -> set:
             d = list(fabric.lut_index_nets(ff, t, x, luts[t][x][1]))
             if bel:
                 d += [ff.canon(t, f"L{x}_SR"), ff.canon(t, f"L{x}_EN")]
-        elif op == "M":
-            d = list(a[0]) if bel else []
+        elif op in ("M", "Mb"):
+            d = fabric._deps(op, a) if bel else []
         elif op == "F":
             d = []
             if bel:

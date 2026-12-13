@@ -483,18 +483,22 @@ def set_jitter(g, cfg, bias: int) -> list:
     return vals
 
 
-def loop_edges(g) -> dict:
+def loop_edges(g, bitwise=None) -> dict:
     """opt loopedges (REVIEW 1.5): g.loop, net -> BEL outputs it reaches combinationally in
     the other tile types (bel_ops: DSP MULADD, RegFile read address), the edges the Graph
     does not route through but a loop can close through. Cfg.succ (reaches, path_muxes)
-    follows them, route / _mark / drive_input do not; reaches is then uncapped."""
+    follows them, route / _mark / drive_input do not; reaches is then uncapped. bitwise
+    (default: route --opt dsppass=2 on a graph with the MULADD edges): a MULADD Q bit k from
+    input bits 0..k only (op Mb)."""
     from fabtest.model import fabric
     arr = g.arr
+    if bitwise is None:
+        bitwise = int(_fr().opt("dsppass")) >= 2 and getattr(g, "dsppass", False)
     loop: dict = defaultdict(list)
     for t in getattr(arr, "other_tiles", ()):
         for n, (op, a) in sorted(arr.bel_ops(t).items()):
             b = arr.canon(t, n)
-            for p in fabric._deps(op, a):
+            for p in fabric._deps("Mb" if bitwise and op == "M" else op, a):
                 if b not in loop[p]:
                     loop[p].append(b)
     g.loop = dict(loop)

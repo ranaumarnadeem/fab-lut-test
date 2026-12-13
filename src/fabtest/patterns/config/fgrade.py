@@ -507,6 +507,10 @@ def evaluate(arr, ops: list, loop: set, L: Lanes, flip: dict, base=None, cone=No
                     kx |= xm.get(p, 0)
                 mc[key] = (_muladd([v[p] for p in key], L.NS * L.nb), kx)
             r, x = mc[key][0][a[1]], mc[key][1]
+        elif op == "Mb":   # the bit alone (route --opt dsppass=2)
+            r = fabric._muladd_bit(lambda p: v[p], a, L.NS * L.nb)
+            for j in fabric.MBIT[a[1]]:
+                x |= xm.get(a[0][j], 0)
         elif op in ("F", "Q"):
             r, x = (0, ALL) if n in loop else mem.read(op, a)
         elif op == "l":

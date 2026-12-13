@@ -118,8 +118,10 @@ there, half of it the report's fault simulation.
 Experimental, no proven gain (off by default, default output unchanged): the route options
 `comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8), `cutfix` (z +1.2), `enpads=8` (z +0.4:
 an EN tree in 17 of the 24 EN configs instead of 3, 8 more EN / SR faults, the rest within
-the noise) and `dspclr` (z +0.4: every MULADD's clr from a pad in the DSP-mode configs, 8 of
-the 9 missed clr faults found, the rest within the noise), and the pack kind `ensr`.
+the noise), `dspclr` (z +0.4: every MULADD's clr from a pad in the DSP-mode configs, 8 of
+the 9 missed clr faults found, the rest within the noise) and `dsppass=2` (z 0.0: routes
+through the MULADDs outside the DSP-mode configs, 14 of the 29 missed DSP faults found, 11 of
+them the JW2BEG7 / J2MID jump legs, the rest within the noise), and the pack kind `ensr`.
 
 **Scope: the fabric without memories.** With
 
