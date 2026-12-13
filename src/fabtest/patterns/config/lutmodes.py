@@ -18,6 +18,11 @@
               enoff=K: the EN configs K earlier in each period (off the carry configs).
               enfix=1: the EN tree routes with the BlockRAM far-route cap (BRAM_MAX_POP)
               instead of the route cap (on F4 the route cap leaves 4-6 of 15 tiles unreached).
+              enpads=N: the helper takes 1 to enk other pads from the first N of the rotation,
+              skipping a pad it cannot reach (default: exactly the first enk, and one pad it
+              cannot reach drops the EN tree of the config: on the demo 1 of the 6 EN configs
+              in 24 gets its tree; near the west edge the pins' routes leave few pads a way to
+              the helper LUTs). With enpads a config whose helper fails logs en_tiles 0.
 
   carry=P     every P-th config is routed on the carry graph (fab_router.Graph(carry=True); the
               other configs keep the plain graph, so they do not churn) with carry-mode LUTs
@@ -126,6 +131,8 @@ def after_chains(cfg, bias: int) -> dict:
         rep["comb_luts"] = sum(len(v) for v in cfg.lut_comb.values())
     if getattr(cfg, "en_src", None) is not None:
         rep["en_tiles"], rep["en_fails"] = en_tree(cfg)
+    elif getattr(cfg, "en_failed", False) and int(_opt("enpads")):   # a helper that failed, logged
+        rep["en_tiles"], rep["en_fails"] = 0, len(cfg.g.arr.lut_tiles)
     p = int(_opt("srmix"))
     if p > 0 and bias % p == (p - 1 - int(_opt("srmixoff"))) % p and getattr(cfg, "sr_tiles", None):
         rep["sr_gnd"] = sr_mix(cfg, bias)
@@ -324,40 +331,50 @@ def en_helper(cfg, bias: int) -> bool:
     cfg.en_src (the LUT output net); False when no helper LUT could be wired."""
     from fabtest.patterns.config import fab_router as fr
     cfg.en_src = None
+    cfg.en_failed = False
     if not en_config(bias) or getattr(cfg, "sr_pad", None) is None:
         return False
     arr = cfg.g.arr
     nk = max(1, min(3, int(_opt("enk", 2))))
     others = fr._rot([p for p in arr.border_in if p != cfg.sr_pad], bias)
-    srcs = [cfg.sr_pad] + others[:nk]
+    ntry = max(nk, int(_opt("enpads")))   # enpads=N: the nk others from the first N, skipping
+    srcs = [cfg.sr_pad] + others[:ntry]   # the pads no route reaches
     from fabtest.model import wio_model as wm
     py = arr.io_tiles[arr.border_in.index(cfg.sr_pad) // len(wm.PADS_IN)][1]
     before0 = set(cfg.sel)
     # helper tiles: the westmost LUT4AB tiles near the reset pad's row (the pads are west)
     cand = sorted(arr.lut_tiles, key=lambda t: (t[0], abs(t[1] - py), t[1]))[:3]
-    for t, x in fr._free_luts(cfg, fr._rot(cand, bias), bias):
-        before = set(cfg.sel)
-        n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
-        pins = [arr.canon(t, f"L{x}_I{i}") for i in range(4)]
-        ok = True
-        used = []
-        for s in srcs:
-            got = next((p for p in pins if p not in used and fr.route_to(cfg, s, {p}, True)), None)
-            if got is None:
+    # sources per helper LUT: the reset pad and nk others; with enpads a second pass takes a
+    # LUT with fewer others (at least 1) when no LUT gets all nk
+    for need in ([nk + 1, 2] if ntry > nk and nk > 1 else [nk + 1]):
+        for t, x in fr._free_luts(cfg, fr._rot(cand, bias), bias):
+            before = set(cfg.sel)
+            n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
+            pins = [arr.canon(t, f"L{x}_I{i}") for i in range(4)]
+            ok = True
+            used = []
+            for j, s in enumerate(srcs):
+                if len(used) == nk + 1:
+                    break
+                got = next((p for p in pins if p not in used and fr.route_to(cfg, s, {p}, True)), None)
+                if got is None and (j == 0 or ntry == nk):   # the reset pad, or without enpads: no skip
+                    ok = False
+                    break
+                if got is not None:
+                    used.append(got)
+            ok = ok and len(used) >= need
+            rest = [p for p in pins if p not in used]
+            if ok and rest and not fr.route_const(cfg, 0, rest, t, bias):
                 ok = False
-                break
-            used.append(got)
-        rest = [p for p in pins if p not in used]
-        if ok and rest and not fr.route_const(cfg, 0, rest, t, bias):
-            ok = False
-        if ok:
-            cfg.lut_const.setdefault(t, {})[x] = {"tt": OR_TT}
-            cfg.en_src = arr.canon(t, f"L{x}_O")
-            cfg.en_lut = (t, x)
-            cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
-            return True
-        fr._undo(cfg, before)
-        fr._drop_consts(cfg, n_before)
+            if ok:
+                cfg.lut_const.setdefault(t, {})[x] = {"tt": OR_TT}
+                cfg.en_src = arr.canon(t, f"L{x}_O")
+                cfg.en_lut = (t, x)
+                cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
+                return True
+            fr._undo(cfg, before)
+            fr._drop_consts(cfg, n_before)
+    cfg.en_failed = True
     return False
 
 
