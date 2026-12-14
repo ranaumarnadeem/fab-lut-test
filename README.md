@@ -123,7 +123,12 @@ the 9 missed clr faults found, the rest within the noise) and `dsppass=2` (z 0.0
 through the MULADDs outside the DSP-mode configs, 14 of the 29 missed DSP faults found, 11 of
 them the JW2BEG7 / J2MID jump legs, the rest within the noise), and the pack kind `ensr`.
 `dspclr` and `dsppass=2` together find 22 of the 29 but lose as many elsewhere (z 0.0,
-RAM_IO -6, pad X share 9.6% to 11.6%).
+RAM_IO -6, pad X share 9.6% to 11.6%): the MULADD registers take no reset, and their
+power-up X loops through the LUT flops to the end of a DSP-mode config. `dspxdrop=1` builds
+those configs again without the MULADD state that stays X. With `dspclr` and `dsppass=2` it
+gives 98.60% (z +2.4, 23 of the 29 found, pad X share 8.6%) but RAM_IO still falls (-5, as in
+4 of the 6 other seed-1 re-routes), so it stays off; alone it loses (z -1.9, DSP -8, most of
+them found before by DSP-mode configs, whose MULADD state it drops).
 
 **Scope: the fabric without memories.** With
 

@@ -80,6 +80,13 @@
               is still X at the end drops ACC / ACCout, and a second SR pulse ("__rst_at" list)
               follows the last vector with an X MULADD output (dsp_xfix). The DSP registers
               take no reset, so a pulse before they settle leaves the LUT flops X for good.
+  dspxdrop=1  with xpulse: each dspmode config is built again with the MULADDs whose output is
+              still X 8 vectors after the pulse without state (A / B / C registers, ACC,
+              ACCout), repeated for the MULADDs then X (dsp_xdrop), and if that is not enough
+              with every MULADD X after the pulse without state; the first of the two that
+              leaves at least a quarter fewer X border outputs is kept. The registers take no
+              reset, and a loop through the LUT flops keeps their power-up X to the end of the
+              config (on the demo 50 to 90 % of the pad outputs X in some dspmode configs).
   xpulse=1    dspmode and passreg configs (the RAM_IO pass flops take no reset either): the second
               SR pulse with the fewest X border outputs over the config's own sequence, of none,
               first pulse + 1..3 and the dspxfix pulse (reg_xpulse). Replaces dspxfix.
@@ -708,7 +715,9 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
     SR pulse that leaves the fewest X border outputs over its own sequence (clocked model):
     candidates none, the first pulse + 1..3 (pass flops settle in one or two edges) and the
     dsp_xfix pulse (after the last X MULADD output; its ACC / ACCout drop is kept). Ties: the
-    earlier candidate. Returns the vector of the added pulse, None if none."""
+    earlier candidate. dspxdrop=1: the same search again after dsp_xdrop (two variants), kept
+    when it leaves at least a quarter fewer X outputs. Returns the vector of the added pulse,
+    None if none."""
     rt = next((t for t in getattr(arr, "io_tiles", ()) if "__rst" in sels.get(t, {})), None)
     if rt is None:
         return None
@@ -723,39 +732,115 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
     vd = dsp_xfix(arr, sels, bias) if dsp else None
     sels[rt]["__rst_at"] = at0
     nv = len(arr.vecs)
-    cands = [None] + [max(ats) + k for k in near] + ([vd] if vd is not None else [])
-    cands = [v for i, v in enumerate(cands) if v not in cands[:i] and (v is None or v < nv - 1)]
 
     class _Lost(Exception):
         pass
 
-    # The choice is min over (X outputs, index in cands). The candidates are simulated with the
-    # likely winners first (pulse + 2, + 1, + 3, the dsp_xfix pulse, none) so that the bound is
-    # tight early; a run stops once it cannot beat the best (the count only grows), with ties
-    # decided by the index in cands, so the result is the same as simulating all in order.
-    rank = {v: i for i, v in enumerate(cands)}
-    pref = [max(ats) + 2, max(ats) + 1, max(ats) + 3, vd, None]
-    order = list(dict.fromkeys([v for v in pref if v in rank] + cands))   # each candidate once
-    best, best_n = None, None
-    for v in order:
-        sels[rt]["__rst_at"] = at0 if v is None else sorted(set(ats) | {v})
+    def search(vd):
+        cands = [None] + [max(ats) + k for k in near] + ([vd] if vd is not None else [])
+        cands = [v for i, v in enumerate(cands) if v not in cands[:i] and (v is None or v < nv - 1)]
+        # The choice is min over (X outputs, index in cands). The candidates are simulated with the
+        # likely winners first (pulse + 2, + 1, + 3, the dsp_xfix pulse, none) so that the bound is
+        # tight early; a run stops once it cannot beat the best (the count only grows), with ties
+        # decided by the index in cands, so the result is the same as simulating all in order.
+        rank = {v: i for i, v in enumerate(cands)}
+        pref = [max(ats) + 2, max(ats) + 1, max(ats) + 3, vd, None]
+        order = list(dict.fromkeys([v for v in pref if v in rank] + cands))   # each candidate once
+        best, best_n = None, None
+        for v in order:
+            sels[rt]["__rst_at"] = at0 if v is None else sorted(set(ats) | {v})
+            data = {"configs": {bias: {arr.tn(t): s for t, s in sels.items() if s}}}
+            s2, _order, luts = stimuli.config_setup(arr, data, bias)
+            vecs = stimuli.config_vectors(arr, data, bias, s2)
+            n = [0]
+
+            def tr(_k, _pre, post):
+                n[0] += sum(1 for o in arr.border_out if post[o][0] and post[o][1])
+                if best_n is not None and (n[0] > best_n or (n[0] == best_n and rank[v] > rank[best])):
+                    raise _Lost   # the count only grows: this candidate cannot win any more
+            try:
+                fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr, reads=arr.border_out)
+            except _Lost:
+                continue
+            if best_n is None or (n[0], rank[v]) < (best_n, rank[best]):
+                best, best_n = v, n[0]
+        return best, best_n
+
+    best, best_n = search(vd)
+    if dsp and int(_opt("dspxdrop")):   # the MULADD state that stays X, dropped if far fewer X outputs
+        keep = {t: sels[t]["__bel"] for t in arr.tiles if sels.get(t, {}).get("__bel")}
+
+        def restore():
+            for t in arr.tiles:
+                if t in keep:
+                    sels[t]["__bel"] = keep[t]
+                elif "__bel" in sels.get(t, {}):
+                    del sels[t]["__bel"]
+        # the MULADDs still X 8 vectors after the pulse first, then every one X after it (the
+        # X a registered MULADD gives the flops just after the pulse can stay in a flop loop)
+        for after in (max(ats) + 8, max(ats)):
+            restore()
+            sels[rt]["__rst_at"] = at0
+            if not dsp_xdrop(arr, sels, bias, after):
+                continue
+            vd2 = dsp_xfix(arr, sels, bias)
+            sels[rt]["__rst_at"] = at0
+            b2, n2 = search(vd2)
+            if 4 * n2 < 3 * best_n:   # at least a quarter fewer X outputs
+                best = b2
+                break
+        else:
+            restore()
+    sels[rt]["__rst_at"] = at0 if best is None else sorted(set(ats) | {best})
+    return best
+
+
+def dsp_xdrop(arr, sels: dict, bias: int, after: int, rounds: int = 4) -> bool:
+    """dspxdrop=1 (reg_xpulse): each MULADD whose output is still X after vector `after` (the
+    config's own sequence, its pulses as they are) drops its state (A / B / C registers, ACC,
+    ACCout; signExtension kept), again for the MULADDs then X (up to `rounds`). The registers
+    take no reset, and a loop through the LUT flops keeps their power-up X to the end of the
+    config. Returns whether any MULADD dropped."""
+    from fabtest.model import fabric
+    from fabtest.sim import stimuli
+    dropped = False
+    for _round in range(rounds):
+        dm = arr.dsp_modes(sels)
         data = {"configs": {bias: {arr.tn(t): s for t, s in sels.items() if s}}}
         s2, _order, luts = stimuli.config_setup(arr, data, bias)
         vecs = stimuli.config_vectors(arr, data, bias, s2)
-        n = [0]
+        qn = {}
+        for n, op, a in arr.ops(s2, luts):
+            if op in ("M", "Mb") and tuple(a[0]) in dm:
+                qn.setdefault(tuple(a[0]), []).append(n)
+        xs = set()
 
-        def tr(_k, _pre, post):
-            n[0] += sum(1 for o in arr.border_out if post[o][0] and post[o][1])
-            if best_n is not None and (n[0] > best_n or (n[0] == best_n and rank[v] > rank[best])):
-                raise _Lost   # the count only grows: this candidate cannot win any more
-        try:
-            fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr, reads=arr.border_out)
-        except _Lost:
-            continue
-        if best_n is None or (n[0], rank[v]) < (best_n, rank[best]):
-            best, best_n = v, n[0]
-    sels[rt]["__rst_at"] = at0 if best is None else sorted(set(ats) | {best})
-    return best
+        def tr(k, _pre, post):
+            if k > after:
+                for key, ns in qn.items():
+                    if key not in xs and any(post[n][0] and post[n][1] for n in ns if n in post):
+                        xs.add(key)
+        fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr,
+                            reads=[n for ns in qn.values() for n in ns])
+        step = False
+        for t in arr.tiles:
+            m = sels.get(t, {}).get("__bel", 0)
+            if not m:
+                continue
+            m0 = m
+            for lo, _hi, pins in arr.muladd_bits(t):
+                if tuple(pins["A"] + pins["B"] + pins["C"]) in xs:
+                    m &= ~(47 << lo)
+            if m != m0:
+                step = True
+                if m:
+                    sels[t]["__bel"] = m
+                else:
+                    del sels[t]["__bel"]
+        if not step:
+            break
+        dropped = True
+    return dropped
 
 
 def _reaches(deps: dict, out: str) -> bool:
