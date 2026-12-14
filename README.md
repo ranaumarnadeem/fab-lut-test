@@ -122,6 +122,8 @@ the noise), `dspclr` (z +0.4: every MULADD's clr from a pad in the DSP-mode conf
 the 9 missed clr faults found, the rest within the noise) and `dsppass=2` (z 0.0: routes
 through the MULADDs outside the DSP-mode configs, 14 of the 29 missed DSP faults found, 11 of
 them the JW2BEG7 / J2MID jump legs, the rest within the noise), and the pack kind `ensr`.
+`dspclr` and `dsppass=2` together find 22 of the 29 but lose as many elsewhere (z 0.0,
+RAM_IO -6, pad X share 9.6% to 11.6%).
 
 **Scope: the fabric without memories.** With
 
