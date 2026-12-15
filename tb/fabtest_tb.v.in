@@ -2,7 +2,7 @@
 // config on eFPGA_top: load the bitstream through SelfWriteData, apply the vectors, compare
 `timescale 1ps/1ps
 module fabtest_tb;
-localparam NI = @NI@, NO = @NO@, NV_MAX = 4096;
+localparam NI = @NI@, NO = @NO@, NV_MAX = @NV_MAX@;
 localparam HDR = @HDR@, FRAME = @FRAME@, IDLE = @IDLE@;   // the load protocol of manifest.json
 @DECL@
 always #500000 CLK = ~CLK;

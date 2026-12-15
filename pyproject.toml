@@ -21,4 +21,4 @@ fabtest = "fabtest.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fabtest = ["suites/*.toml", "synth/*.ys.in", "synth/*.v", "sim/fastsim/*.c", "native/*.cpp"]
+fabtest = ["suites/*.toml", "synth/*.ys.in", "synth/*.v", "sim/fastsim/*.c", "native/*.cpp", "memtest/*.v"]
