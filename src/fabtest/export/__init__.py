@@ -245,7 +245,7 @@ def testbench(spec, ins, outs, template: str = "fabtest_tb.v.in", extra: dict | 
     obs = "{" + ", ".join(outs[::-1]) + "}"
     t = (TB / template).read_text()
     for k, v in {"@NI@": str(ni), "@NO@": str(no), "@DECL@": "\n".join(decl), "@CONN@": ",\n".join(conn),
-                 "@HEX_LAST@": str(HEX_BYTES - 1), "@HEX_BYTES@": str(HEX_BYTES), "@OBS@": obs,
+                 "@HEX_LAST@": str(HEX_BYTES - 1), "@HEX_BYTES@": str(HEX_BYTES), "@NV_MAX@": "4096", "@OBS@": obs,
                  "@DRIVE@": drive, **(extra or {})}.items():
         t = t.replace(k, v)
     return t
@@ -274,7 +274,8 @@ def rtl_files(spec, tb: Path) -> list[str]:
     return out
 
 
-def run_script(spec, configs: list[tuple[str, int, int]], ports: tuple[str, int, int] | None = None) -> str:
+def run_script(spec, configs: list[tuple[str, int, int]], ports: tuple[str, int, int] | None = None,
+               limit: int = 3600) -> str:
     runs = "\n".join(f'run {n} fabtest_tb.vvp +hex=../bitstreams/{n}.hex +vec=../vectors/{n}.mem '
                      f'+nbytes={nb} +nv={nv}' for n, nb, nv in configs)
     if ports:   # the port test: its own testbench, then the final config's vectors
@@ -288,7 +289,7 @@ def run_script(spec, configs: list[tuple[str, int, int]], ports: tuple[str, int,
 # Every run is checked (a failing one does not stop the others); exit status 0 only when all
 # pass. FABTEST_TB_TIMEOUT: wall-clock seconds per run (a zero-delay loop never ends).
 cd "$(dirname "$0")"
-LIMIT=${{FABTEST_TB_TIMEOUT:-3600}}
+LIMIT=${{FABTEST_TB_TIMEOUT:-{limit}}}
 iverilog -g2012 -s fabtest_tb -o fabtest_tb.vvp -c files.f sram_sim.v fabtest_tb.v \\
     || {{ echo "fabtest replay: iverilog failed"; exit 2; }}
 n=0
@@ -310,6 +311,26 @@ run() {{
 echo "fabtest replay: $npass of $n pass"
 [ $npass -eq $n ]
 """
+
+
+def write_testbench(spec, tb: Path, ins, outs, load: dict, runs: list[tuple[str, int, int]],
+                    ports: tuple[str, int, int] | None = None, limit: int = 3600) -> None:
+    """tb/: the testbench, the fabric RTL and SRAM model it needs and run_icarus.sh for `runs`
+    (config, bitstream bytes, vectors), each stopped after `limit` seconds."""
+    nb_max = max([HEX_BYTES] + [nb for _, nb, _ in runs])   # the bitstream array (REVIEW E3)
+    (tb / "fabtest_tb.v").write_text(testbench(spec, ins, outs, extra={
+        "@HDR@": str(load["header_words"]), "@FRAME@": str(load["words_per_frame"]),
+        "@IDLE@": str(load["idle_clocks_after_frame"]), "@HEX_LAST@": str(nb_max - 1),
+        "@NV_MAX@": str(max([4096] + [nv for _, _, nv in runs]))}))
+    shutil.copy(TB / "sram_sim.v", tb / "sram_sim.v")
+    # timescale.v before every file: FABulous RTL has no `timescale (and BEL files end
+    # with `resetall); the switch-matrix delays of MultiplexerStyle generic
+    # (#GenerateDelayInSwitchMatrix) would be in Icarus' 1 s default
+    (tb / "timescale.v").write_text("`timescale 1ps/1ps\n")
+    (tb / "files.f").write_text("".join(f"timescale.v\n{f}\n" for f in rtl_files(spec, tb)))
+    sh = tb / "run_icarus.sh"
+    sh.write_text(run_script(spec, runs, ports, limit))
+    sh.chmod(0o755)
 
 
 # ------------------------------------------------------------ plan (set cover)
@@ -454,19 +475,7 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
         print(f"  port test: {pt[1]} cycles, then the vectors of {fin}", flush=True)
     if ins is not None:
         manifest["pins"] = {"inputs": ins, "outputs": outs}
-        nb_max = max([HEX_BYTES] + [nb for _, nb, _ in runs])   # the bitstream array (REVIEW E3)
-        (out / "tb" / "fabtest_tb.v").write_text(testbench(spec, ins, outs, extra={
-            "@HDR@": str(load["header_words"]), "@FRAME@": str(load["words_per_frame"]),
-            "@IDLE@": str(load["idle_clocks_after_frame"]), "@HEX_LAST@": str(nb_max - 1)}))
-        shutil.copy(TB / "sram_sim.v", out / "tb" / "sram_sim.v")
-        # timescale.v before every file: FABulous RTL has no `timescale (and BEL files end
-        # with `resetall); the switch-matrix delays of MultiplexerStyle generic
-        # (#GenerateDelayInSwitchMatrix) would be in Icarus' 1 s default
-        (out / "tb" / "timescale.v").write_text("`timescale 1ps/1ps\n")
-        (out / "tb" / "files.f").write_text("".join(f"timescale.v\n{f}\n" for f in rtl_files(spec, out / "tb")))
-        sh = out / "tb" / "run_icarus.sh"
-        sh.write_text(run_script(spec, runs, pt))
-        sh.chmod(0o755)
+        write_testbench(spec, out / "tb", ins, outs, load, runs, pt)
     # plan.csv comes from the fault simulation, which loads in the fault-simulated frame order:
     # with --canonical the .bin files load another way (REVIEW E1)
     plan = None if canonical else cover_plan(run, {n: v["load_s"]["parallel_50MHz"] + v["vectors_s_50MHz"]

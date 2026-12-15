@@ -16,7 +16,7 @@ from common import DEMO_PROJECT, ROOT, TEST_RUNS, demo_work  # noqa: E402
 CMDS = ["run", "init", "info", "synth", "route", "faultsim", "report", "untestable", "compact", "pack", "clockcheck",
         "export",
         "cfgtest",
-        "bitgen-check"]
+        "bitgen-check", "memtest"]
 
 
 def fabtest(*args) -> subprocess.CompletedProcess:
