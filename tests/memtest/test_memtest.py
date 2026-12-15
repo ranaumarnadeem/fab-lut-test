@@ -6,8 +6,9 @@
 Always: the data patterns separate every pair of bits, the fault list, the pin cells and pads
 of the demo, a fabric without BlockRAM. With autoMBIST, nextpnr, yosys and Icarus (else SKIP):
 solid words alone miss every short inside a word and find the stuck-at faults; the command
-builds the test, finds two faults of every type and names their BlockRAM; a second call keeps
-the build; the last vector is done = 1 and nothing else.
+builds the test, finds two faults of every type and names their BlockRAM; the port config finds
+every port logic fault but the 16 per BlockRAM that no input can show; a second call keeps the
+build; the last vector is done = 1 and nothing else.
 """
 from __future__ import annotations
 
@@ -48,6 +49,7 @@ def unit(s) -> None:
     check(len(cells) == 7 * 22 == len(set(cells)) and set(cells) <= known, f"pin cells: {len(cells)} of 154, each BEL once")
     check([k for k, _ in memtest.pads(s)] == list(range(28)), "28 pads in order")
     t = memtest.top(s, 7)
+    check(memtest.port_core(7, 0).count("assign bad = fail;") == 1, "too few pads: fail instead of the flags")
     check(t.count(".T(1'b0)") == 9 and t.count(".T(1'b1)") == 19, "only done, fail and the 7 flags are driven")
     none = SimpleNamespace(d={"top": {"macros": []}})
     check("nothing to test" in memtest.memtest(none, Path("no_ram")), "a fabric without BlockRAM")
@@ -73,15 +75,20 @@ def solid_words(s, t: dict) -> None:
 def command(w: Path) -> None:
     env = dict(os.environ, FABTEST_RESULTS=str(BASE / "results"))
     shutil.rmtree(BASE / "results", ignore_errors=True)
-    cmd = [str(ROOT / "scripts" / "fabtest"), "memtest", str(w), "--inject", "2", "--jobs", "4"]
+    cmd = [str(ROOT / "scripts" / "fabtest"), "memtest", str(w), "--inject", "2", "--ports", "--jobs", "4"]
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     check(r.returncode == 0 and "18 of 18" in r.stdout, "memtest --inject 2: every fault found\n" + (r.stdout + r.stderr)[-1500:])
     if r.returncode:
         return
     ex = BASE / "results" / w.name / "memtest" / "export"
     man = json.loads((ex / "manifest.json").read_text())
-    vec = [x for x in (ex / "vectors" / "MT0.vec").read_text().splitlines() if x.startswith("V ")]
-    check(vec[-1] == "V 11 1" + "0" * 8 and len(vec) == man["configs"]["MT0"]["vectors"], "the last vector: done only")
+    for c in ("MT0", "MP0"):
+        vec = [x for x in (ex / "vectors" / f"{c}.vec").read_text().splitlines() if x.startswith("V ")]
+        check(vec[-1] == "V 11 1" + "0" * 8 and len(vec) == man["configs"][c]["vectors"], f"{c}, the last vector: done only")
+    p = json.loads((ex.parent / "ports" / "faults.json").read_text())
+    check(all(v == {"faults": 1864, "detected": 1848} for v in p["brams"].values()) and len(p["brams"]) == 7,
+          f"port logic: 1848 of 1864 in each BlockRAM, got {p['brams']}")
+    check(len({(x.split(".", 1)[1], pol) for x, pol in p["missed"]}) == 16, "port logic: the same 16 missed in each BlockRAM")
     check(len(man["pins"]["bad"]) == 7, "one flag per BlockRAM")
     t0 = (ex / "manifest.json").stat().st_mtime_ns
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)

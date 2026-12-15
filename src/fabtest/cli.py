@@ -25,7 +25,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport, memtest).
   python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs N]
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
   python3 -m fabtest xreport <work dir> [--run NAME] [--only 0,1] [--gates] [--json OUT]
-  python3 -m fabtest memtest <work dir> [--run NAME] [--split] [--seed 1] [--inject N] [--jobs N] [--force]
+  python3 -m fabtest memtest <work dir> [--run NAME] [--split] [--seed 1] [--inject N] [--ports] [--jobs N] [--force]
 
 <work dir>: build/fabtest/<fabric> (fabtest init), or the FABulous project itself (its work
 dir, made by init when needed); every run writes results/<fabric>/<run>/. Nothing a step made
@@ -300,7 +300,7 @@ def cmd_memtest(a) -> None:
         raise SystemExit(f"fabtest memtest: --inject {a.inject}: a number of faults per type")
     w = _work(a.work)
     s = spec.load(w)
-    print(memtest.memtest(s, w, a.run, a.split, a.seed, a.inject, a.inject_seed, _jobs(a, s), a.force), end="")
+    print(memtest.memtest(s, w, a.run, a.split, a.seed, a.inject, a.inject_seed, _jobs(a, s), a.force, a.ports), end="")
 
 
 def main(argv=None) -> None:
@@ -458,7 +458,7 @@ def main(argv=None) -> None:
     p.add_argument("--only", help="config indices, e.g. 0,1 or 0-3")
     p.add_argument("--gates", action="store_true", help="also the gate-level fault-free run (model pessimism)")
     p.add_argument("--json", help="write the per-config entries to this file")
-    p = sub.add_parser("memtest", help="BlockRAM storage test: a soft memory BIST in the fabric (autoMBIST, nextpnr)")
+    p = sub.add_parser("memtest", help="BlockRAM test: a soft memory BIST in the fabric (autoMBIST, nextpnr)")
     p.add_argument("work")
     p.add_argument("--run", help="run name (default: memtest, or memtest_split)")
     p.add_argument("--split", action="store_true", help="one config per data pattern instead of one for all five")
@@ -466,6 +466,8 @@ def main(argv=None) -> None:
     p.add_argument("--inject", type=int, default=0, metavar="N",
                    help="then N random storage faults per type, simulated on the BlockRAM RTL")
     p.add_argument("--inject-seed", type=int, default=1)
+    p.add_argument("--ports", action="store_true",
+                   help="then every stuck-at fault of the BlockRAMs' port logic, simulated on gates (needs fabtest synth)")
     p.add_argument("--jobs", type=int, help="fault simulations at a time (default: fabtest.toml)")
     p.add_argument("--force", action="store_true", help="build again (the earlier build moves to stale/)")
     a = ap.parse_args(argv)

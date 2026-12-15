@@ -151,17 +151,19 @@ in `fabtest.toml`, `fabtest report` adds a "fabric w/o memories" line.
 
 ## Memory test
 
-`fabtest memtest` tests the BlockRAM storage, which the logic configs leave out. It is a
-separate run with its own bitstream, vectors and report, and never part of the coverage above.
+`fabtest memtest` tests the BlockRAM storage, which the logic configs leave out, and the logic
+around each SRAM macro, which they test only in part. It is a separate run with its own
+bitstreams, vectors and report, and never part of the coverage above.
 
 ```bash
 export OSS_CAD_SUITE=/path/to/oss-cad-suite             # nextpnr-generic and yosys
 scripts/fabtest memtest build/fabtest/<fabric>          # -> results/<fabric>/memtest/
 scripts/fabtest memtest build/fabtest/<fabric> --inject 300   # + random storage faults per type
+scripts/fabtest memtest build/fabtest/<fabric> --ports        # + every port logic fault (2 minutes)
 results/<fabric>/memtest/export/tb/run_icarus.sh        # replay on the fabric RTL (demo: about 2 hours)
 ```
 
-It configures a memory BIST into the LUTs: the march-1r1w controller of
+**Storage (config MT0).** It configures a memory BIST into the LUTs: the march-1r1w controller of
 [autoMBIST](https://github.com/ranaumarnadeem/openMBIST) tests all BlockRAMs at once, side by
 side as one 512 x 16N memory. Pads: `rst_n`, `start` in; `done`, `fail` and one flag per
 BlockRAM out. The march runs once for each of five data patterns (0000, 5555, 3333, 0F0F,
@@ -172,16 +174,34 @@ between two of them, and every pair of bits differs in at least one of the other
 |---|---|---|---|---|
 | all five patterns in one config | 1 | 340 | 30,777 | 1.90 ms |
 | `--split`, one config per pattern | 5 | 161 to 163 | 5 x 6,161 | 1.98 ms |
+| port logic, always added | 1 | 183 | 267 | 0.09 ms |
 
 Times: the load at 50 MHz, the test at nextpnr's clock estimate (16.9 MHz for the one config).
-The exported bitstream of the one config passes all its vectors on the complete fabric RTL in
-Icarus.
+The exported bitstreams of the one config and of the port logic pass all their vectors on the
+complete fabric RTL in Icarus.
 
 `--inject` simulates one storage fault at a time on the fabric's BlockRAM RTL. On the demo,
 300 faults of each of nine types at random places (stuck-at, transition, address, coupling,
 shorts inside a word, and the two ports disturbing each other): 2,700 of 2,700 found, each with
 the flag of its own BlockRAM and no other. The fault types are this model's, not a defect
 statistic of the macro.
+
+**Port logic (config MP0).** Between the fabric and each SRAM macro are the gates for the port
+widths, byte writes, always-write and the output register. MT0 sets the ports up in one way and
+finds 48.8% of their stuck-at faults. The set-up pins come from the fabric, so one more
+bitstream can step through four of them: 16 bit, 8 bit, 32 bit and the unused width code, with
+and without the output register. `--ports` grades all faults of that logic on gates, one at a
+time, from two random power-up states:
+
+| demo, 7 BlockRAMs | faults | found by MP0 |
+|---|---|---|
+| all | 13,048 | 12,936 (99.14%) |
+| the 209 in the samples of the logic configs | 209 | 208 (the logic configs: 166) |
+
+The other 112 are the same 16 in every BlockRAM: gates with a constant input, and redundant
+decoding. A SAT check of the port logic proves that no input shows them. `--ports` simulates
+the test engine and the BlockRAMs without the routing between them; the exported bitstream on
+the gates of the complete fabric finds the same faults.
 
 Limits: only `BlockRAM_1KB` with its 32 x 256 SRAM macro; the RegFile storage is not in this
 test. The controller needs about 100 LUTs plus 9 per BlockRAM with `--split`, so fabrics as
@@ -336,7 +356,7 @@ results/<fabric>/r1/export/tb/run_icarus.sh             # replay on the generate
 scripts/fabtest cfgtest build/fabtest/<fabric> --run r1 # configuration logic, every fault
 scripts/fabtest export build/fabtest/<fabric> --run r1 --port-test   # + the config-port test
 scripts/fabtest bitgen-check build/fabtest/<fabric> --run r1 --only 0,1,2,3
-scripts/fabtest memtest build/fabtest/<fabric>          # BlockRAM storage (see Memory test)
+scripts/fabtest memtest build/fabtest/<fabric>          # BlockRAM storage and port logic (see Memory test)
 ```
 
 `scripts/run_demo.sh` does init, synth, faultsim, export and the Icarus replay on the demo
@@ -372,7 +392,7 @@ and must agree), `FABTEST_GRADE_CACHE=0` / `check` and `FABTEST_GRADE_CONE=0` / 
 | `src/fabtest/sim/` | fault simulator: `fastsim/` (C kernel and driver, power-up check), `stimuli.py`, `conesplit.py`, `graph.py`; `untestable.py` (SAT proof per fault) |
 | `src/fabtest/synth/` | netlist flow (yosys templates, techmaps; `clkbuf_keep.v`: the tiles' clock buffers as cells) |
 | `src/fabtest/export/` | test program: `.bin` / `.hex` / `.vec`, plan, manifest, Icarus testbench |
-| `src/fabtest/memtest/` | the memory test: fabric top and pin cells around autoMBIST's controller, storage fault model, simulation bench |
+| `src/fabtest/memtest/` | the memory test: fabric top and pin cells around autoMBIST's controller, storage fault model, simulation bench; the port logic test and its grading |
 | `src/fabtest/native/` | C++ (pybind11) router search and loop check, built on first use into `build/native` (`FABTEST_NATIVE=0`: the Python path, same results) |
 | `rtl/` | input RTL: LUT4AB, W_IO and term tile copies, the demo fabric copy, `bram/sram_model.v` |
 | `tb/` | testbench templates (`fabtest_tb.v.in`, `fabtest_ports_tb.v.in`, `sram_sim.v`) |
