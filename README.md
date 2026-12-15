@@ -25,15 +25,15 @@ storage element starts unknown (X), and faults left X-only can be decided by enu
 the power-up values of the elements they leave unwritten (`fabtest powerup`).
 
 Demo fabric (16 x 10 tiles, 1,169,398 stem faults), 96 configs with 64 vectors each, graded
-on a 10k-fault sample that was not used to build the configs (seed 2; 95% interval about
-+- 0.3 points):
+on a fresh 10k-fault sample (seed 5; 95% interval about +- 0.3 points). The configs were not
+built on it, and the options were tuned on another sample (seed 2):
 
 | | without memories | all faults |
 |---|---|---|
-| defaults (`route --mem-init`, no options) | 92.86% | 92.66% |
-| recommended options (below) | **98.74%** | 98.41% |
-| plus X-only faults detected for every power-up state (`fabtest powerup`, estimated) | | 98.45% |
-| over testable faults only (`fabtest untestable`) | | 98.46% |
+| defaults (`route --mem-init`, no options) | 92.48% | 92.28% |
+| recommended options (below) | **98.54%** | 98.23% |
+| plus X-only faults detected for every power-up state (`fabtest powerup`, estimated) | | 98.33% |
+| over testable faults only (`fabtest untestable`) | | 98.27% |
 
 | other parts | coverage |
 |---|---|
@@ -43,11 +43,13 @@ on a 10k-fault sample that was not used to build the configs (seed 2; 95% interv
 The configuration-logic figure counts every config bit as observed after each load (the CFG
 column of `cfgtest/matrix.csv`); on a tester a wrong bit shows only through the fabric test.
 
-Per tile type against the defaults: LUT4AB 95.3% to 99.1%, RegFile 83.3% to 98.6%,
-top-level wiring 91.7% to 97.5%, RAM_IO 84.1% to 95.4%, DSP 93.0% to 97.2%; no part loses
-coverage (585 faults gained, 10 lost). The mean X share at the pads is 9.6% (defaults:
-43.6%). Every config passes a fault-free check against the gates, replays in Icarus on
-FABulous's RTL and is byte-equal to FABulous `bit_gen` (96 of 96 each).
+Per tile type against the defaults: LUT4AB 95.0% to 98.9%, RegFile 81.5% to 97.7%,
+top-level wiring 89.5% to 97.6%, RAM_IO 85.5% to 95.6%, DSP 95.7% to 98.2%; no part loses
+coverage (607 faults gained, 12 lost). The mean X share at the pads is 9.6% (defaults:
+43.6%). On the sample the options were tuned on, the recipe gives 98.41% (98.74% without
+memories) and the defaults 92.66% (92.86%). Every config passes a fault-free check against the
+gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous `bit_gen` (96 of 96
+each).
 Validated on four more fabrics built with FABulous (F1 to F4: other layouts, generic
 multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.86%
 without memories with the recommended recipe (exact, on all 61,428 faults outside the
@@ -99,8 +101,10 @@ scripts/fabtest faultsim $W --run h --drop --sample 10000     # only the new con
 
 On the demo this takes about half an hour. `faultsim --drop` simulates the configs in
 order, each on the faults no earlier config detects, and writes the coverage after every
-config to `faultsim/curve.json`. 96 configs and 64 vectors are the recommended budget: 256
-configs or 256 vectors add only a few tenths of a point for several times the tester time.
+config to `faultsim/curve.json`. 96 configs and 64 vectors are the recommended budget.
+Measured on an earlier recipe, 256 configs add about 0.3 points for 2.7 times the tester time;
+256 vectors add 0.06 points for 6% more tester time (loading the bitstream dominates) but about
+5 times the fault-simulation time. The option figures from here on are on the seed-2 sample.
 `xpulse` was measured as an overlay on the routed configs (+0.11 points); the other options
 were measured in full re-routes against the same sample. `loopedges` adds 0.38 points on
 top of the others (98.03% to 98.41%, z +4.3, no part loses coverage). With the defaults,
@@ -112,7 +116,8 @@ outputs X in the first 4 configs, against 65% without it).
 The suite builds the tail on its own fault sample (seed 3), so the report's sample stays
 unseen. On the demo it gives 98.40% (98.73% without memories) on the seed-2 sample, the
 same as the commands within the noise (18 faults gained, 19 lost); with the tail on the
-commands' sample (seed 1) it builds the same 96 configs. `fabtest run` takes about an hour
+commands' sample (seed 1) it builds the same 96 configs. On the fresh sample it gives 98.20%
+(98.51% without memories), again the same as the commands. `fabtest run` takes about an hour
 there, half of it the report's fault simulation.
 
 Experimental, no proven gain (off by default, default output unchanged): the route options
@@ -128,7 +133,12 @@ power-up X loops through the LUT flops to the end of a DSP-mode config. `dspxdro
 those configs again without the MULADD state that stays X. With `dspclr` and `dsppass=2` it
 gives 98.60% (z +2.4, 23 of the 29 found, pad X share 8.6%) but RAM_IO still falls (-5, also against
 the same recipe re-routed without the options), so it stays off; alone it loses (z -1.9, DSP -8, most of
-them found before by DSP-mode configs, whose MULADD state it drops).
+them found before by DSP-mode configs, whose MULADD state it drops). On the fresh sample the
+three together gain nothing that can be told from noise: 98.27% (z +0.5) with the commands,
+98.29% (z +1.0) with the suite. With them 71 of the 96 configs also fail the Icarus replay
+with X outputs (no wrong value): `dsppass=2` routes MULADD outputs back to MULADD inputs, and
+the RTL's `+` and `*` turn the whole word X on one X bit, so the X never leaves. The gates
+resolve it.
 
 **Scope: the fabric without memories.** With
 
@@ -144,7 +154,9 @@ in `fabtest.toml`, `fabtest report` adds a "fabric w/o memories" line.
 Coverage is strict: a fault counts only with a definite 0 / 1 difference at a pad. Each
 option was kept only if it gained on a fault sample that played no part in building the
 configs (seed 2 minus the seed-1 sample), with a paired comparison of gained and lost faults
-(z >= 2) and no tile type falling outside its interval. `fabtest untestable` proves faults
+(z >= 2) and no tile type falling outside its interval. Choosing many options on one sample
+favours that sample, so the published coverage is from a later one (seed 5), where the recipe
+is 0.2 points lower and the defaults 0.4. `fabtest untestable` proves faults
 untestable with a SAT check per tile window; the proofs are reported separately and never
 counted as detections. The detailed history of the experiments is in the git log.
 
