@@ -7,8 +7,9 @@ Always: the data patterns separate every pair of bits, the fault list, the pin c
 of the demo, a fabric without BlockRAM. With autoMBIST, nextpnr, yosys and Icarus (else SKIP):
 solid words alone miss every short inside a word and find the stuck-at faults; the command
 builds the test, finds two faults of every type and names their BlockRAM; the port config finds
-every port logic fault but the 16 per BlockRAM that no input can show; a second call keeps the
-build; the last vector is done = 1 and nothing else.
+every port logic fault but the 16 per BlockRAM that no input can show (SKIP without an up-to-date
+fabtest synth of the demo); a second call keeps the build; the last vector is done = 1 and
+nothing else.
 """
 from __future__ import annotations
 
@@ -72,34 +73,41 @@ def solid_words(s, t: dict) -> None:
     check(k["1"]["detected"] == k["2"]["detected"] == 4, "solid words: every stuck-at fault found")
 
 
-def command(w: Path) -> None:
+def command(w: Path) -> str:
+    """The command; returns why the port logic was not graded, if so."""
     env = dict(os.environ, FABTEST_RESULTS=str(BASE / "results"))
     shutil.rmtree(BASE / "results", ignore_errors=True)
-    cmd = [str(ROOT / "scripts" / "fabtest"), "memtest", str(w), "--inject", "2", "--ports", "--jobs", "4"]
+    cmd = [str(ROOT / "scripts" / "fabtest"), "memtest", str(w), "--inject", "2", "--jobs", "4"]
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     check(r.returncode == 0 and "18 of 18" in r.stdout, "memtest --inject 2: every fault found\n" + (r.stdout + r.stderr)[-1500:])
     if r.returncode:
-        return
+        return ""
     ex = BASE / "results" / w.name / "memtest" / "export"
     man = json.loads((ex / "manifest.json").read_text())
     for c in ("MT0", "MP0"):
         vec = [x for x in (ex / "vectors" / f"{c}.vec").read_text().splitlines() if x.startswith("V ")]
         check(vec[-1] == "V 11 1" + "0" * 8 and len(vec) == man["configs"][c]["vectors"], f"{c}, the last vector: done only")
+    check(len(man["pins"]["bad"]) == 7, "one flag per BlockRAM")
+    t0 = (ex / "manifest.json").stat().st_mtime_ns
+    r = subprocess.run([*cmd, "--ports"], capture_output=True, text=True, env=env)
+    check("up to date" in r.stdout and (ex / "manifest.json").stat().st_mtime_ns == t0, "a second call keeps the build")
+    if r.returncode and "run fabtest synth" in r.stderr:
+        return r.stderr.strip().splitlines()[-1]
+    check(r.returncode == 0, "memtest --ports\n" + (r.stdout + r.stderr)[-1500:])
+    if r.returncode:
+        return ""
     p = json.loads((ex.parent / "ports" / "faults.json").read_text())
     check(all(v == {"faults": 1864, "detected": 1848} for v in p["brams"].values()) and len(p["brams"]) == 7,
           f"port logic: 1848 of 1864 in each BlockRAM, got {p['brams']}")
     check(len({(x.split(".", 1)[1], pol) for x, pol in p["missed"]}) == 16, "port logic: the same 16 missed in each BlockRAM")
-    check(len(man["pins"]["bad"]) == 7, "one flag per BlockRAM")
-    t0 = (ex / "manifest.json").stat().st_mtime_ns
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    check("up to date" in r.stdout and (ex / "manifest.json").stat().st_mtime_ns == t0, "a second call keeps the build")
+    return ""
 
 
 def main() -> None:
     w = demo_work()
     s = spec.load(w)
     unit(s)
-    why = ""
+    why, what = "", "unit checks pass; SKIP the rest"
     try:
         t = memtest._tools()
         with tempfile.TemporaryDirectory() as tmp:
@@ -108,11 +116,11 @@ def main() -> None:
         why = str(e).splitlines()[0]
     if not why:
         solid_words(s, t)
-        command(w)
+        why, what = command(w), "storage checks pass; SKIP the port logic"
     for f in fails:
         print("  FAIL " + f)
     if why and not fails:
-        print(f"test_memtest: unit checks pass; SKIP the rest ({why})")
+        print(f"test_memtest: {what} ({why})")
         sys.exit(SKIP)
     print(f"test_memtest: {'pass' if not fails else 'FAIL'} ({len(fails)} failures)")
     sys.exit(1 if fails else 0)
