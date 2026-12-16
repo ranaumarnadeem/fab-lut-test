@@ -94,7 +94,8 @@ def grade(spec, work: Path, out: Path, man: dict, jobs: int = 4) -> dict:
     for _, net, pol in faults:
         b = nl.net_bit.get(net)
         if b is None:
-            raise SystemExit(f"fabtest memtest --ports: no net {net} in {out / 'ports' / 'netlist.json'}")
+            raise SystemExit(f"fabtest memtest --ports: {fcsv} is from another version of fabtest or of the fabric "
+                             f"(no net {net} in the BlockRAM gates): run fabtest synth again")
         items.append((b, pol))
 
     rows = [tuple(x.split()) for x in (out / "build" / f"{mt.PORT_TEST}.trace").read_text().splitlines()]
