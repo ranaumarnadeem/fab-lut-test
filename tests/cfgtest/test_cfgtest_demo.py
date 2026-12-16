@@ -45,13 +45,13 @@ def main() -> None:
     run.mkdir(parents=True)
     shutil.copy(SETS["regfile"], run / "configs.json")
     _, _, _, pl, stims, seq, pf, ports, left = cfgtest.setup(s, w, run, CONFIGS)
-    got["steps"] = int(stims[0].rows.shape[0])
+    got["steps"] = [int(st.rows.shape[0]) for st in stims[:2]]
     got["not_delivered"] = left
     got["sequence"] = [list(x) for x in seq]
     if full:
         print(cfgtest.run(s, w, run, CONFIGS), end="")
         rows = (run / "cfgtest" / "matrix.csv").read_text().splitlines()
-        st = [r.split(",")[-5:] for r in rows[1:]]   # CFG, PINS, powerup, any, best
+        st = [r.split(",")[-6:] for r in rows[1:]]   # LOAD, PORT, PINS, powerup, any, best
         got["statuses"] = sha("\n".join(",".join(x) for x in st).encode())
         got["any"] = dict(sorted(Counter(x[-2] for x in st).items()))
         got["best"] = dict(sorted(Counter(x[-1] for x in st).items()))

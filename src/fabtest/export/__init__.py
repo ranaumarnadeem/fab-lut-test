@@ -281,6 +281,7 @@ def run_script(spec, configs: list[tuple[str, int, int]], ports: tuple[str, int,
     if ports:   # the port test: its own testbench, then the final config's vectors
         runs += ("\niverilog -g2012 -s fabtest_ports_tb -o fabtest_ports_tb.vvp -c files.f sram_sim.v "
                  "fabtest_ports_tb.v || { echo 'fabtest replay: iverilog failed (port test)'; exit 2; }"
+                 f"\nLIMIT=${{FABTEST_TB_TIMEOUT:-{max(limit, ports[1] // 50)}}}"   # the demo: 135 clocks per second
                  f"\nrun 'ports + {ports[0]}' fabtest_ports_tb.vvp +ports=../ports/ports.mem +np={ports[1]} "
                  f"+vec=../vectors/{ports[0]}.mem +nv={ports[2]}")
     return f"""#!/bin/bash
@@ -503,23 +504,25 @@ def port_test(spec, work: Path, run: Path, out: Path) -> dict:
     """export/ports/: the configuration-port test of fabtest cfgtest as tester vectors.
     ports.vec: per clock the config inputs and the expected ComActive / ReceiveLED (the
     fault-free netlist; x: not compared), from a reset over the final config's load with
-    the port frames inverted to the end of the UART; then the final config's fabric vectors
+    the port frames inverted and the wrong inputs to the end of the UART; then the final
+    config's fabric vectors
     (vectors/<final>.vec) run without another load. Returns the manifest entry."""
     from fabtest import cfgtest
     from fabtest.sim.fastsim import fastsim
-    d, bits, nl, pl, stims, seq, pf, ports, left = cfgtest.setup(spec, work, run, None, every_cycle=True)
-    gold = fastsim.outputs(nl, stims[2])
-    st = stims[0]
+    d, bits, nl, pl, stims, seq, pf, ports, left = cfgtest.setup(spec, work, run, None)
+    st = stims[2]
+    gold = fastsim.outputs(nl, st)
     col = {n: j for j, n in enumerate(st.in_names)}
-    rows = st.rows[st.ports_start:]
+    rows = st.rows
     assert len(rows) % 2 == 0 and len(gold) == len(rows) // 2
+    seq = seq[len(pl["fill"]) + 1:]   # the session: without the plain loads
     pd = out / "ports"
     pd.mkdir(parents=True, exist_ok=True)
     head = [f"# fabtest port test: config ports per clock, then the fabric vectors of FF{pl['final']:02d}",
             "# (vectors/FF%02d.vec) without another load. Inputs applied at the falling CLK edge, one" % pl["final"],
             "# rising edge, outputs compared at the next falling edge; x = not compared. The fabric pads",
             "# are not driven during the port test.",
-            "# sequence: " + "; ".join(f"{n} ({k} frames)" for n, k in seq[len(pl['fill']):]),
+            "# sequence: " + "; ".join(f"{n} ({k})" for n, k in seq),
             "INPUTS " + " ".join(PORT_INS), "OUTPUTS " + " ".join(PORT_OUTS)]
     lines, mem = [], []
     for c in range(len(gold)):
@@ -534,7 +537,7 @@ def port_test(spec, work: Path, run: Path, out: Path) -> dict:
     (pd / "ports.mem").write_text("\n".join(mem) + "\n")
     nw = sum(1 for _ in range(len(gold)))
     return {"final_config": f"FF{pl['final']:02d}", "vec": "ports/ports.vec", "cycles": len(gold),
-            "sequence": seq[len(pl["fill"]):], "port_frames": {p: [list(k) for k in v] for p, v in pf.items()},
+            "sequence": seq, "port_frames": {p: [list(k) for k in v] for p, v in pf.items()},
             "fill_configs": [f"FF{c:02d}" for c in pl["fill"]], "not_delivered": left,
             "time_s_50MHz": nw / CLK_HZ,
             "note": "the fill configs are loaded (and tested) before the port test; fabric pads not driven"}

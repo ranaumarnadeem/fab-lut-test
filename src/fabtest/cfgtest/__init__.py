@@ -13,41 +13,46 @@ selects. Here that logic is simulated on its own:
     netlist.json    generic gates (fabtest synth's flow; async resets made synchronous: the
                     test holds resetn low over clock edges), faults.csv (cfg_mem left out)
   results/<fabric>/<run>/cfgtest/
-    matrix.csv      every fault: status in CFG (CM after every full load, ComActive,
-                    ReceiveLED), PINS (the two status pins every 16 clocks of the port test,
-                    as a tester sees them), powerup (D: detected for every power-up value of
-                    the config bits the faulty load never possibly writes), any (strict) and
-                    best (with powerup)
+    matrix.csv      every fault: status in LOAD (CM after every full load), PINS (the two
+                    status pins at every clock of the port session), PORT (CM at its end);
+                    - : not simulated, found before. powerup (D: detected for every power-up
+                    value of the config bits the faulty loads never possibly write), any
+                    (strict) and best (with powerup)
     report.txt      coverage per source module, the sequence and what the fault-free
                     netlist did with it
     inputs.json     what the run was made from (fabtest run skips an unchanged one)
 
 The test, as the exported test program runs it:
-  fill     test configs of the run, each loaded as the tester loads its .bin: reset, then
-           the words of export.load_stream (the header, every column in the config's frame
-           order, LOAD_IDLE clocks after a frame, desync) through SelfWriteData; each checked
-           by its own fabric vectors on silicon (here: every CM bit after the load, which
-           assumes every config bit is observed: an upper bound, REVIEW E2)
-  ports    reset, then the final test config through SelfWriteData with the port frames
-           inverted, then those frames with their true data through bitbang, the UART in
-           binary and the UART in hex; then the final config's fabric vectors (here: every
-           CM bit at the end). The fabric pads are not driven during the sequence.
-Only the config bits after a full load and at the end are compared (a tester sees the
-config only through the fabric test of a complete config); the status pins every 16
-clocks of the port test. A port the fault-free netlist does not deliver (FABulous's config_UART hex mode
-never completes a byte) is reported; its frames are still sent, with data other than the
-memory holds, and must not arrive (a fault that makes that port write is seen).
+  loads    test configs of the run and the final one, each loaded as the tester loads its
+           .bin: reset, then the words of export.load_stream (the header, every column in the
+           config's frame order, LOAD_IDLE clocks after a frame, desync) through
+           SelfWriteData; each checked by its own fabric vectors on silicon (here: every CM
+           bit after the load, which assumes every config bit is observed: an upper bound,
+           REVIEW E2)
+  ports    one session from a reset: the final config through SelfWriteData with the port
+           frames inverted; inputs with one wrong bit, which every port must refuse (sync
+           words, each with a frame of inverted data; bitbang control words; UART headers);
+           the port frames with their true data through bitbang and the UART in binary, at
+           the fastest and the slowest bit rate its receiver takes, while the ports of lower
+           priority carry other data; the UART in hex. Then the final config's fabric vectors
+           (here: every CM bit at the end). The fabric pads are not driven in the session.
+Only the config bits after a full load and at the end of the session are compared (a tester
+sees the config only through the fabric test of a complete config), and the status pins. A
+port the fault-free netlist does not deliver (FABulous's config_UART hex mode never completes
+a byte: FPGA-Research/FABulous issue 1298) is reported; its frames are still sent, with data
+other than the memory holds, and must not arrive (a fault that makes that port write is seen).
 
 Power-up: a config bit the faulty run never possibly writes (its latch enable never 1 or X)
 keeps its power-up value p; when the fault-free value of that bit is 0 after one load and 1
-after another, the fault is seen for either p. The fill configs make most bits take both values (6 routed configs: 89%
-on the demo).
+after another, the fault is seen for either p. The loads make most bits take both values (6
+routed configs: 89% on the demo).
 """
 from __future__ import annotations
 
 import csv
 import hashlib
 import json
+import random
 import re
 import subprocess
 import sys
@@ -60,7 +65,7 @@ import numpy as np
 from fabtest.util import atomic_open, atomic_write_json, atomic_write_text
 
 HERE = Path(__file__).resolve()
-SYNC, PINS_EVERY = 0xFAB0FAB1, 16
+SYNC, BB_ON, BB_OFF, UART_ID = 0xFAB0FAB1, 0xFAB1, 0xFAB0, (0x00, 0xAA, 0xFF)
 ASYNC2SYNC = "async2sync t:$_DFF_* t:$_DFFE_* t:$_DFFSR_* t:$_DFFSRE_*"
 
 
@@ -247,27 +252,44 @@ def frame_stream(frames: dict, rows: int) -> list:
 
 
 class Stim:
+    """Input values per clock, held in runs; back: what other ports carry meanwhile."""
     def __init__(self, ins: list[str]):
         self.ins = ins
-        self.rows, self.sample = [], []
+        self.hold, self.runs, self.marks, self.clocks = [], [], [], 0
         self.state = {n: 0 for n in ins}
         self.state["Rx"] = 1
+        self.back: list = []   # [generator of (values, clocks), clocks left]
 
     def clock(self, n: int = 1, **kw):
         self.state.update(kw)
-        for _ in range(n):
-            r = [self.state[k] for k in self.ins]
-            r[0] = 0
-            self.rows.append(r)
-            self.sample.append(0)
-            r = list(r)
-            r[0] = 1
-            self.rows.append(r)
-            self.sample.append(0)
+        while n:
+            for b in self.back:
+                if not b[1]:
+                    values, b[1] = next(b[0])
+                    self.state.update(values)
+            k = min([n, *(b[1] for b in self.back)])
+            for b in self.back:
+                b[1] -= k
+            self.hold.append([self.state[i] for i in self.ins])
+            self.runs.append(k)
+            self.clocks += k
+            n -= k
+
+    def reset(self):
+        self.clock(3, resetn=0)
+        self.clock(3, resetn=1)
 
     def mark(self):
         self.clock(4)
-        self.sample[-1] = 1
+        self.marks.append(2 * self.clocks - 1)
+
+    def arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        """Two steps per clock (CLK 0, 1) and the marked samples."""
+        rows = np.repeat(np.array(self.hold, dtype=np.uint8), 2 * np.array(self.runs), axis=0)
+        rows[0::2, 0], rows[1::2, 0] = 0, 1
+        sample = np.zeros(len(rows), dtype=np.uint8)
+        sample[self.marks] = 1
+        return rows, sample
 
     def data(self, w: int) -> dict:
         return {f"SelfWriteData[{k}]": (w >> k) & 1 for k in range(32)}
@@ -281,59 +303,114 @@ class Stim:
                 self.clock(1, SelfWriteStrobe=1, **self.data(w))
         self.clock(4, SelfWriteStrobe=0, **self.data(0))
 
-    def bitbang(self, words: list, H: int = 4):
-        def word(d: int, ctl: int):
-            for i in range(31, -1, -1):
-                self.clock(H, s_data=(d >> i) & 1)
-                self.clock(H, s_clk=1)
-                self.clock(H, s_data=(ctl >> i) & 1)
-                self.clock(H, s_clk=0)
-        word(0, 0)
+    def bitbang_word(self, d: int, ctl: int):
+        for values, n in bitbang_bits(d, ctl):
+            self.clock(n, **values)
+
+    def bitbang(self, words: list):
+        self.bitbang_word(0, 0)
         for w in words:
             if w is not None:
-                word(w, 0xFAB1)
-        word(0, 0xFAB0)   # active off
+                self.bitbang_word(w, BB_ON)
+        self.bitbang_word(0, BB_OFF)
         self.clock(8, s_data=0)
 
+    def byte(self, b: int, rate: int):
+        for bit in [0] + [(b >> k) & 1 for k in range(8)] + [1]:
+            self.clock(rate, Rx=bit)
+
     def uart(self, words: list, hexmode: bool, rate: int, timeout: int):
-        def byte(b: int):
-            for bit in [0] + [(b >> k) & 1 for k in range(8)] + [1]:
-                self.clock(rate, Rx=bit)
-        for b in (0x00, 0xAA, 0xFF, 0x81 if hexmode else 0x01):
-            byte(b)
+        for b in (*UART_ID, 0x81 if hexmode else 0x01):
+            self.byte(b, rate)
         for w in words:
             if w is None:
                 continue
             for k in (3, 2, 1, 0):
                 b = (w >> (8 * k)) & 0xFF
-                if hexmode:
-                    for nib in (b >> 4, b & 15):
-                        byte(ord("0123456789ABCDEF"[nib]))
-                else:
-                    byte(b)
+                for c in f"{b:02X}".encode() if hexmode else (b,):
+                    self.byte(c, rate)
         self.clock(timeout + 200, Rx=1)
 
 
-PORTS = (("bitbang", 4), ("uart", 1), ("uarthex", 1))   # port, frames written through it
+def bitbang_bits(d: int, ctl: int, H: int = 4):
+    """One bitbang word as (values, clocks): data at the rising, control at the falling s_clk."""
+    for i in range(31, -1, -1):
+        for clk, w in ((0, d), (1, d), (1, ctl), (0, ctl)):
+            yield {"s_clk": clk, "s_data": (w >> i) & 1}, H
 
 
-def port_frames(bits: list, ports) -> dict:
-    """Port -> frames it writes: the frames with the most used config bits, taken in turn
-    from different columns (a frame without used bits would show nothing)."""
-    n = Counter((x, f) for x, f, _, _ in bits)
-    ranked = sorted(n, key=lambda k: (-n[k], k))
-    order, cols = [], []
-    while ranked:   # round robin over the columns, best frames first
-        for k in list(ranked):
-            if k[0] not in cols:
-                order.append(k)
-                cols.append(k[0])
-                ranked.remove(k)
-        cols = []
-    out, i = {}, 0
+def uart_limits(rate: int) -> tuple[int, int]:
+    """The fastest and the slowest bit (clocks) that config_UART receives without an error.
+    It samples bit k about half + (k + 1) * (rate + 1) clocks after the start edge and waits
+    for the next start bit after the 10th sample: ten bits may not be shorter than that, and
+    the last data bit may not begin after its sample. One clock of margin each."""
+    half, period = rate // 2, rate + 1
+    fast, slow = (half + 9 * period + 4 + 9) // 10 + 1, (half + 8 * period) // 8 - 1
+    return (fast, slow) if fast < rate < slow else (rate, rate)
+
+
+PORTS = (("bitbang", 4), ("uart", 2), ("uarthex", 1))   # port, frames written through it
+WRONG = 8   # frames that the wrong sync words try to write
+
+
+def wrong_sync(st: Stim, frames: dict, rows: int) -> int:
+    """Sync words with one wrong bit and the sync word without its strobe, each with a frame."""
+    keys = sorted(frames)
+    frame = lambda k: frame_stream({k: frames[k]}, rows)[1:-1]   # noqa: E731
+    for b in range(32):
+        st.parallel([SYNC ^ (1 << b)] + frame(keys[b % len(keys)]))
+    st.clock(2, SelfWriteStrobe=0, **st.data(SYNC))
+    st.parallel(frame(keys[0]))
+    return 33
+
+
+def wrong_bitbang(st: Stim, rnd: random.Random) -> int:
+    """Control words one bit off the on word while the port is off, off the off word while on."""
+    n = 0
+    for right in (BB_ON, BB_OFF):
+        if right == BB_OFF:
+            st.bitbang_word(rnd.getrandbits(32), BB_ON)
+        for w in (right ^ (1 << b) for b in range(16)):
+            if w not in (BB_ON, BB_OFF):
+                st.bitbang_word(rnd.getrandbits(32), w)
+                n += 1
+    st.bitbang_word(0, BB_OFF)
+    st.clock(8, s_data=0)
+    return n
+
+
+def wrong_uart(st: Stim, rate: int) -> int:
+    """UART headers with one wrong bit in the ID or the command (the right commands: 1, 2)."""
+    heads = [(*(x ^ (1 << b) if i == j else x for j, x in enumerate(UART_ID)), 0x01) for i in range(3) for b in range(8)]
+    heads += [(*UART_ID, c) for c in sorted({r ^ (1 << b) for r in (1, 2) for b in range(7)} - {1, 2})]
+    for h in heads:
+        for b in h:
+            st.byte(b, rate)
+        st.clock(300, Rx=1)
+    return len(heads)
+
+
+def port_frames(bits: list, ports, frames: dict) -> dict:
+    """Port -> frames it writes: from different columns, each the frame that adds the most
+    data bits with a value (0, 1) the port's frames had not yet, seen in a used config bit;
+    then the one with the most used bits (a frame without any would show nothing)."""
+    n, values = Counter(), {}
+    for x, f, y, d in bits:
+        n[x, f] += 1
+        values.setdefault((x, f), set()).add((d, frames[x, f].get(y, 0) >> d & 1))
+    left = sorted(n, key=lambda k: (-n[k], k))
+    out, cols = {}, set()
     for name, m in ports:
-        out[name] = sorted(order[i:i + m])
-        i += m
+        out[name], got = [], set()
+        for _ in range(min(m, len(left))):
+            if all(k[0] in cols for k in left):
+                cols = set()
+            k = max(left, key=lambda k: (k[0] not in cols, len(values[k] - got)))
+            left.remove(k)
+            cols.add(k[0])
+            got |= values[k]
+            out[name].append(k)
+        out[name].sort()
     return out
 
 
@@ -345,22 +422,23 @@ def plan(data: dict, kept: list[int], n_fill: int = 4) -> dict:
     return {"final": kept[0], "fill": kept[1:1 + n_fill]}
 
 
-def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, every_cycle: bool = False,
-            unused=()):
-    """[CFG, PINS] stimuli, the sequence (name, frames) and the port frames. every_cycle: a
-    third stimulus GOLD sampling ComActive / ReceiveLED every clock (the exported vectors).
+def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, unused=(), checks: bool = True):
+    """[LOAD, PORT, PINS] stimuli, the sequence (name, count) and the port frames. PORT and
+    PINS are the same session: the config bits at its end, the status pins at every clock
+    (as the exported vectors compare them).
     unused: ports the netlist does not deliver: their frames are still sent, with other
-    data, and must not arrive (a fault that makes them write is seen)."""
+    data, and must not arrive (a fault that makes them write is seen). checks: with the wrong
+    inputs and the busy ports (else the loads only: which ports are delivered)."""
+    from fabtest import export
     from fabtest.sim.fastsim import fastsim
     ins = ["CLK", "resetn", "SelfWriteStrobe"] + [f"SelfWriteData[{k}]" for k in range(32)] + ["Rx", "s_clk", "s_data"]
     rows_n = spec.params["rows"] - 2
     rate, timeout = uart_params(spec)
-    st = Stim(ins)
-    st.clock(3, resetn=0)
-    st.clock(3, resetn=1)
+    rnd = random.Random(1)
     pos = {b: k for k, b in enumerate(map(tuple, bits))}
     cm: dict = {}
-    expected, seq = [], []
+    seq = []
+    cm_outs = [f"CM[{k}]" for k in range(len(bits))]
 
     def written(frames):
         for (x, f), col in frames.items():
@@ -370,103 +448,125 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, every_cycle
                     if k is not None:
                         cm[k] = (w >> d) & 1
 
-    def snap():
-        st.mark()
-        expected.append("".join(str(cm[k]) if k in cm else "x" for k in range(len(bits))) + "xx")
+    def snap() -> str:
+        return "".join(str(cm[k]) if k in cm else "x" for k in range(len(bits)))
 
-    from fabtest import export
-    for k, c in enumerate(pl["fill"]):   # as the tester loads a config: reset, the .bin words
+    st, expected = Stim(ins), []
+    for c in (*pl["fill"], pl["final"]):   # as the tester loads a config: reset, the .bin words
         fr, order = config_frames(ff, data, c)
-        if k:
-            st.clock(3, resetn=0)
-            st.clock(3, resetn=1)
+        st.reset()
         st.parallel(export.load_stream(ff, spec, fr, order))
         written(fr)
-        snap()
-        seq.append((f"fill FF{c:02d}", len(fr)))
-    fin, fin_order = config_frames(ff, data, pl["final"])
+        st.mark()
+        expected.append(snap())
+        seq.append((f"load FF{c:02d}", f"{len(fr)} frames"))
+    fin, fin_order = fr, order
+    load = fastsim.Stim("LOAD", ins, *st.arrays(), cm_outs, expected)
+
+    st = Stim(ins)
     allp = list(ports) + [p for p in PORTS if p[0] in unused]
-    pf = port_frames(bits, sorted(allp, key=lambda p: [q[0] for q in PORTS].index(p[0])))
-    inv = {k: {y: ~w & 0xFFFFFFFF for y, w in fin[k].items()} for p, _ in ports for k in pf[p]}
-    st.ports_start = len(st.rows)
-    st.clock(3, resetn=0)
-    st.clock(3, resetn=1)
-    pre = {k: inv.get(k, col) for k, col in fin.items()}
+    pf = port_frames(bits, [*sorted(allp, key=lambda p: [q[0] for q in PORTS].index(p[0])), ("wrong", WRONG)], fin)
+    inverted = lambda ks: {k: {y: ~w & 0xFFFFFFFF for y, w in fin[k].items()} for k in ks}   # noqa: E731
+    pre = {**fin, **inverted(k for p, _ in ports for k in pf[p])}
+    st.reset()
     st.parallel(export.load_stream(ff, spec, pre, fin_order))
     written(pre)
-    seq.append((f"final FF{pl['final']:02d}, port frames inverted", len(pre)))
-    for name, _ in ports:
+    seq.append((f"final FF{pl['final']:02d}, port frames inverted", f"{len(pre)} frames"))
+    names = [p[0] for p in ports]
+    if checks:
+        seq.append(("wrong sync words", f"{wrong_sync(st, inverted(pf['wrong']), rows_n)} words"))
+        if "bitbang" in names:
+            seq.append(("wrong bitbang control words", f"{wrong_bitbang(st, rnd)} words"))
+        if "uart" in names:
+            seq.append(("wrong UART headers", f"{wrong_uart(st, rate)} headers"))
+
+    def parallel_busy(every: int):   # the port of the lowest priority: any data, any strobe
+        while True:
+            yield {**st.data(rnd.getrandbits(32)), "SelfWriteStrobe": rnd.getrandbits(1)}, every
+
+    def bitbang_busy():   # words that would write, if the UART had not the priority
+        while True:
+            yield from bitbang_bits(rnd.getrandbits(32), rnd.getrandbits(16) << 16 | BB_ON)
+
+    def send(name: str, fr: dict):
+        if name == "bitbang":
+            st.back = [[parallel_busy(16), 0]] if checks else []
+            st.bitbang(frame_stream(fr, rows_n))
+        elif name == "uarthex":
+            st.uart(frame_stream(fr, rows_n), True, rate, timeout)
+        else:
+            for k, r in zip(sorted(fr), uart_limits(rate) if checks else (rate, rate)):
+                over = checks and "bitbang" in names and k == min(fr)
+                if over:
+                    st.bitbang_word(rnd.getrandbits(32), BB_ON)
+                st.back = [[parallel_busy(256), 0]] * checks + [[bitbang_busy(), 0]] * over
+                st.uart(frame_stream({k: fr[k]}, rows_n), False, r, timeout)
+                st.back = []
+                if over:
+                    st.clock(8, s_clk=0, s_data=0)
+                    st.bitbang_word(0, BB_OFF)
+        st.back = []
+        st.clock(4, SelfWriteStrobe=0, **st.data(0))
+
+    for name in names:
         fr = {k: fin[k] for k in pf[name]}
-        if name == "bitbang":
-            st.bitbang(frame_stream(fr, rows_n))
-        else:
-            st.uart(frame_stream(fr, rows_n), name == "uarthex", rate, timeout)
+        send(name, fr)
         written(fr)
-        seq.append((name, len(fr)))
+        seq.append((name, f"{len(fr)} frames"))
     for name in unused:   # sent with inverted data; the memory keeps the final config
-        fr = {k: {y: ~w & 0xFFFFFFFF for y, w in fin[k].items()} for k in pf[name]}
-        if name == "bitbang":
-            st.bitbang(frame_stream(fr, rows_n))
-        else:
-            st.uart(frame_stream(fr, rows_n), name == "uarthex", rate, timeout)
-        seq.append((f"{name} (not delivered: must not arrive)", len(fr)))
-    snap()
-    outs = [f"CM[{k}]" for k in range(len(bits))] + ["ComActive", "ReceiveLED"]
-    rows = np.array(st.rows, dtype=np.uint8)
-    cfg = fastsim.Stim("CFG", ins, rows, np.array(st.sample, dtype=np.uint8), outs, expected)
-    ps = np.zeros(len(rows), dtype=np.uint8)
-    ps[2 * PINS_EVERY - 1::2 * PINS_EVERY] = 1
-    ps[:st.ports_start] = 0   # the tester sees the status pins in the port test only (REVIEW E2)
-    out = [cfg, fastsim.Stim("PINS", ins, rows, ps, ["ComActive", "ReceiveLED"], None)]
-    if every_cycle:
-        g = np.zeros(len(rows), dtype=np.uint8)
-        g[st.ports_start + 1::2] = 1
-        out.append(fastsim.Stim("GOLD", ins, rows, g, ["ComActive", "ReceiveLED"], None))
-    out[0].ports_start = st.ports_start
-    return out, seq, pf
+        fr = inverted(pf[name])
+        send(name, fr)
+        seq.append((f"{name} (not delivered: must not arrive)", f"{len(fr)} frames"))
+    st.mark()
+    rows, sample = st.arrays()
+    port = fastsim.Stim("PORT", ins, rows, sample, cm_outs, [snap()])
+    every = np.zeros(len(rows), dtype=np.uint8)
+    every[1::2] = 1
+    return [load, port, fastsim.Stim("PINS", ins, rows, every, ["ComActive", "ReceiveLED"], None)], seq, pf
 
 
 def delivered(spec, ff, data: dict, pl: dict, bits: list, nl):
     """The stimuli with the ports the fault-free netlist delivers (one left out at a time,
     the last first); (stims, seq, port frames, ports, left out)."""
     from fabtest.sim.fastsim import fastsim
-    ports = list(PORTS)
-    left = []
-    ok = lambda p: fastsim.fault_free(nl, stimuli(spec, ff, data, pl, bits, p)[0][:1], 1)["CFG"] is None  # noqa: E731
+    good = lambda st: fastsim.fault_free(nl, [st], 1)[st.name] is None   # noqa: E731
+    ports, left = list(PORTS), []
+    ok = lambda p: good(stimuli(spec, ff, data, pl, bits, p, checks=False)[0][1])   # noqa: E731
     while not ok(ports):
         if not ports:
             raise SystemExit("fabtest cfgtest: the fault-free load differs from the intended config bits")
         drop = next((i for i in range(len(ports) - 1, -1, -1) if ok(ports[:i] + ports[i + 1:])), len(ports) - 1)
         left.append(ports[drop][0])
         ports = ports[:drop] + ports[drop + 1:]
-    stims, seq, pf = stimuli(spec, ff, data, pl, bits, ports, unused=left)
-    if fastsim.fault_free(nl, stims[:1], 1)["CFG"] is not None:   # an unused port that writes after all
-        stims, seq, pf = stimuli(spec, ff, data, pl, bits, ports)
-        left_sent = []
+    for unused in (left, []):   # without them: an unused port that writes after all
+        stims, seq, pf = stimuli(spec, ff, data, pl, bits, ports, unused)
+        if good(stims[1]):
+            break
     else:
-        left_sent = left
-    stims[0].unused = left_sent
+        raise SystemExit("fabtest cfgtest: a wrong input or a busy port changes the config of the fault-free netlist")
+    if not good(stims[0]):
+        raise SystemExit("fabtest cfgtest: the fault-free load differs from the intended config bits")
     return stims, seq, pf, ports, left
 
 
-def powerup_detected(nl, netlist: Path, cfg_stim, faults: list[dict], jobs: int = 4) -> set[str]:
+def powerup_detected(nl, netlist: Path, load, faults: list[dict], jobs: int = 4) -> set[str]:
     """Fault ids (of the X-only faults given) detected for every power-up value: some config
     bit the faulty run never possibly writes (its latch enable never 1 or X) has the
     fault-free value 0 at one CM sample and 1 at another. A latch whose enable was X may
     have been written: it does not count (REVIEW 1.3)."""
     from concurrent.futures import ThreadPoolExecutor
     from fabtest.sim.fastsim import powerup as pu_mod
-    exp = cfg_stim.expected
-    ncm = len(exp[0]) - 2
+    exp = load.expected
+    ncm = len(exp[0])
     toggles = {k for k in range(ncm) if {e[k] for e in exp} >= {"0", "1"}}
     cm_net = {nl.port_bits[f"CM[{k}]"]: k for k in toggles}
-    pu = pu_mod.PowerUp(nl, [cfg_stim], netlist, limit_factor=200)
+    pu = pu_mod.PowerUp(nl, [load], netlist, limit_factor=200)
     store_cm = {s: cm_net[int(n)] for s, n in enumerate(nl.st_net) if int(n) in cm_net}
     idx = np.array(sorted(store_cm), dtype=np.int64)
     hit = set()
 
     def one(part):
-        res, *_, pw = pu.run("CFG", [(nl.net_bit[f["net"]], int(f["polarity"]), {}) for f in part])
+        res, *_, pw = pu.run("LOAD", [(nl.net_bit[f["net"]], int(f["polarity"]), {}) for f in part])
         got = []
         for j, f in enumerate(part):
             lane = j + 1
@@ -560,7 +660,7 @@ def kept_configs(run_dir: Path) -> list[int]:
     return [int(n[2:]) for n in kept]
 
 
-def setup(spec, work: Path, run_dir: Path, configs: list[int] | None = None, every_cycle: bool = False):
+def setup(spec, work: Path, run_dir: Path, configs: list[int] | None = None):
     """Netlist, plan and the delivered stimuli of a run: (dir, bits, nl, plan, stims, seq,
     port frames, ports, left out). configs: final first, then the fill configs (default:
     the first five kept)."""
@@ -573,9 +673,6 @@ def setup(spec, work: Path, run_dir: Path, configs: list[int] | None = None, eve
     ff = GenericFabric(spec)
     nl = fastsim.Netlist("cfgtest", d / "netlist.json")
     stims, seq, pf, ports, left = delivered(spec, ff, data, pl, bits, nl)
-    if every_cycle:
-        stims, seq, pf = stimuli(spec, ff, data, pl, bits, ports, every_cycle=True,
-                                 unused=getattr(stims[0], "unused", ()))
     return d, bits, nl, pl, stims, seq, pf, ports, left
 
 
@@ -584,18 +681,25 @@ def run(spec, work: Path, run_dir: Path, configs: list[int] | None = None, jobs:
     t0 = time.time()
     key = inputs_key(work, run_dir, configs)
     d, bits, nl, pl, stims, seq, pf, ports, left = setup(spec, work, run_dir, configs)
-    steps = stims[0].rows.shape[0]
+    steps = sum(st.rows.shape[0] for st in stims[:2])
     print(f"fabtest cfgtest: final FF{pl['final']:02d}, fill {', '.join(f'FF{c:02d}' for c in pl['fill'])}; "
           f"{steps} steps; fault-free load = the intended config bits"
           + (f" (left out, not delivered by the netlist: {', '.join(left)})" if left else ""), flush=True)
     fl = list(csv.DictReader((d / "faults.csv").open()))
-    # the step limit of the fault-free check and the power-up runs (REVIEW K9)
-    names, stat = fastsim.run_faults("cfgtest", stims, fl, jobs, nl=nl, quiet=True, limit_factor=200)
+    names, stat, todo = [st.name for st in stims], [{} for _ in fl], list(range(len(fl)))
+    for st in (stims[0], stims[2], stims[1]):   # a fault stops at its first detection
+        # the step limit of the fault-free check and the power-up runs (REVIEW K9)
+        _, got = fastsim.run_faults("cfgtest", [st], [fl[i] for i in todo], jobs, nl=nl, quiet=True, limit_factor=200)
+        for i, g in zip(todo, got):
+            stat[i].update(g)
+        print(f"fabtest cfgtest: {st.name}: {sum(stat[i][st.name] == 'D' for i in todo)} of {len(todo)} faults "
+              f"detected ({time.time() - t0:.0f} s)", flush=True)
+        todo = [i for i in todo if stat[i][st.name] != "D"]
 
     def any_(s):
         v = set(s.values())
         return "D" if "D" in v else "P" if "P" in v else "T" if "T" in v else "U"
-    xo = [f for f, s in zip(fl, stat) if any_(s) == "P" and s["CFG"] == "P"]
+    xo = [f for f, s in zip(fl, stat) if any_(s) == "P" and s["LOAD"] == "P"]
     t1 = time.time()
     pu = powerup_detected(nl, d / "netlist.json", stims[0], xo, jobs) if xo else set()
     print(f"fabtest cfgtest: power-up check of {len(xo)} X-only faults: {len(pu)} detected for every "
@@ -614,7 +718,7 @@ def run(spec, work: Path, run_dir: Path, configs: list[int] | None = None, jobs:
             b = "D" if a == "D" or f["id"] in pu else a
             cell = f["driver"].rsplit(".", 1)[0]
             p = "ports" if f["driver"].startswith("port:") else parts.get(cell, "?")
-            w.writerow([f["id"], f["path"], f["polarity"], p, *[s[c] for c in names],
+            w.writerow([f["id"], f["path"], f["polarity"], p, *[s.get(c, "-") for c in names],
                         "D" if f["id"] in pu else "-", a, b])
             for k in (p, "all"):
                 tot[k] += 1
@@ -622,7 +726,7 @@ def run(spec, work: Path, run_dir: Path, configs: list[int] | None = None, jobs:
                 best[k] += b == "D"
                 pos[k] += b == "P"
     L = [f"fabtest cfgtest: all {len(fl)} faults of the configuration logic, {time.time() - t0:.0f} s",
-         "  sequence: " + "; ".join(f"{n} ({k} frames)" for n, k in seq)]
+         "  sequence: " + "; ".join(f"{n} ({k})" for n, k in seq)]
     if left:
         L.append(f"  left out, not delivered by the fault-free netlist: {', '.join(left)}")
     L.append(f"  {'part':20s} {'faults':>7s}  strict  +power-up  X only left")
