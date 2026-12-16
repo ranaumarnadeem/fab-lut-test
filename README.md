@@ -37,11 +37,15 @@ built on it, and the options were tuned on another sample (seed 2):
 
 | other parts | coverage |
 |---|---|
-| configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 73.8% of 9,758 faults (63.5% without the power-up check) |
+| configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 78.6% of 9,758 faults (68.4% without the power-up check) |
 | clock network (`fabtest clockcheck`) | 252 of 278 faults (the 26 left are in W_IO) |
 
-The configuration-logic figure counts every config bit as observed after each load (the CFG
-column of `cfgtest/matrix.csv`); on a tester a wrong bit shows only through the fabric test.
+The configuration-logic figure counts every config bit as observed after each load (the LOAD
+and PORT columns of `cfgtest/matrix.csv`); on a tester a wrong bit shows only through the
+fabric test. Besides correct loads the test sends inputs with one wrong bit (sync words,
+bitbang control words, UART headers) that every port must refuse. The logic that loads the
+fabric reaches 93.6%; most of the rest is the UART's checksum and LED logic (26.5% of 1,562
+faults) and its hex mode (none of 438, see the findings).
 
 Per tile type against the defaults: LUT4AB 95.0% to 98.9%, RegFile 81.5% to 97.7%,
 top-level wiring 89.5% to 97.6%, RAM_IO 85.5% to 95.6%, DSP 95.7% to 98.2%; no part loses
@@ -223,7 +227,8 @@ counted as detections. The detailed history of the experiments is in the git log
 - config_UART's hex mode never delivers a word: in GET_DATA the nibble state goes back to
   HIGH_NIBBLE on every clock without a stop-bit tick, so the low nibble is never seen
   (demo and current template, Verilog and VHDL; Icarus on the RTL: binary 1 word, hex 0).
-  Binary mode works.
+  Binary mode works. Reported as
+  [FABulous issue 1298](https://github.com/FPGA-Research/FABulous/issues/1298).
 
 - After configuration FrameData keeps the last word written (`Frame_Data_Reg` is never
   cleared), and ConfigFSM addresses every frame explicitly, so the frame write order is
