@@ -34,7 +34,8 @@ The test, as the exported test program runs it:
            words, each with a frame of inverted data; bitbang control words; UART headers);
            the port frames with their true data through bitbang and the UART in binary, at
            the fastest and the slowest bit rate its receiver takes, while the ports of lower
-           priority carry other data; the UART in hex. Then the final config's fabric vectors
+           priority carry other data; the UART in hex, its letters in both cases and, between
+           the bytes, characters it must ignore. Then the final config's fabric vectors
            (here: every CM bit at the end). The fabric pads are not driven in the session.
 Only the config bits after a full load and at the end of the session are compared (a tester
 sees the config only through the fabric test of a complete config), and the status pins. A
@@ -66,6 +67,8 @@ from fabtest.util import atomic_open, atomic_write_json, atomic_write_text
 
 HERE = Path(__file__).resolve()
 SYNC, BB_ON, BB_OFF, UART_ID = 0xFAB0FAB1, 0xFAB1, 0xFAB0, (0x00, 0xAA, 0xFF)
+# no hex digits, each one bit off the first or the last of 0-9, A-F or a-f
+NOT_HEX = sorted({c ^ (1 << b) for c in b"09AFaf" for b in range(8)} - set(b"0123456789ABCDEFabcdef"))
 ASYNC2SYNC = "async2sync t:$_DFF_* t:$_DFFE_* t:$_DFFSR_* t:$_DFFSRE_*"
 
 
@@ -319,16 +322,24 @@ class Stim:
         for bit in [0] + [(b >> k) & 1 for k in range(8)] + [1]:
             self.clock(rate, Rx=bit)
 
-    def uart(self, words: list, hexmode: bool, rate: int, timeout: int):
+    def uart(self, words: list, hexmode: bool, rate: int, timeout: int, checks: bool = False):
+        """checks (hex mode): each letter in turn in upper and lower case, and after each byte
+        one of NOT_HEX."""
         for b in (*UART_ID, 0x81 if hexmode else 0x01):
             self.byte(b, rate)
+        seen, wrong = Counter(), list(NOT_HEX) if hexmode and checks else []
         for w in words:
             if w is None:
                 continue
             for k in (3, 2, 1, 0):
                 b = (w >> (8 * k)) & 0xFF
-                for c in f"{b:02X}".encode() if hexmode else (b,):
+                for c in f"{b:02X}" if hexmode else (b,):
+                    if hexmode:
+                        seen[c] += 1
+                        c = ord(c.lower() if checks and seen[c] % 2 == 0 else c)
                     self.byte(c, rate)
+                if wrong:
+                    self.byte(wrong.pop(0), rate)
         self.clock(timeout + 200, Rx=1)
 
 
@@ -390,14 +401,22 @@ def wrong_uart(st: Stim, rate: int) -> int:
     return len(heads)
 
 
-def port_frames(bits: list, ports, frames: dict) -> dict:
+def port_frames(bits: list, ports, frames: dict, digits=()) -> dict:
     """Port -> frames it writes: from different columns, each the frame that adds the most
     data bits with a value (0, 1) the port's frames had not yet, seen in a used config bit;
-    then the one with the most used bits (a frame without any would show nothing)."""
-    n, values = Counter(), {}
+    then the one with the most used bits (a frame without any would show nothing).
+    digits: ports that take the frame with the most hex digits first (letters count twice,
+    for both cases), seen in used config bits or sent in the sync word."""
+    n, values, nibbles = Counter(), {}, {}
     for x, f, y, d in bits:
         n[x, f] += 1
         values.setdefault((x, f), set()).add((d, frames[x, f].get(y, 0) >> d & 1))
+        nibbles.setdefault((x, f), Counter())[y, d // 4] += 1
+
+    def shown(k) -> int:
+        c = Counter(f"{SYNC:08X}")
+        c.update(f"{frames[k].get(y, 0) >> 4 * q & 15:X}" for (y, q), m in nibbles[k].items() if m == 4)
+        return sum(min(m, 2 if q in "ABCDEF" else 1) for q, m in c.items())
     left = sorted(n, key=lambda k: (-n[k], k))
     out, cols = {}, set()
     for name, m in ports:
@@ -405,7 +424,7 @@ def port_frames(bits: list, ports, frames: dict) -> dict:
         for _ in range(min(m, len(left))):
             if all(k[0] in cols for k in left):
                 cols = set()
-            k = max(left, key=lambda k: (k[0] not in cols, len(values[k] - got)))
+            k = max(left, key=lambda k: (shown(k) if name in digits else 0, k[0] not in cols, len(values[k] - got)))
             left.remove(k)
             cols.add(k[0])
             got |= values[k]
@@ -465,14 +484,15 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, unused=(), 
 
     st = Stim(ins)
     allp = list(ports) + [p for p in PORTS if p[0] in unused]
-    pf = port_frames(bits, [*sorted(allp, key=lambda p: [q[0] for q in PORTS].index(p[0])), ("wrong", WRONG)], fin)
+    names = [p[0] for p in ports]
+    pf = port_frames(bits, [*sorted(allp, key=lambda p: [q[0] for q in PORTS].index(p[0])), ("wrong", WRONG)], fin,
+                     {"uarthex"} & set(names))
     inverted = lambda ks: {k: {y: ~w & 0xFFFFFFFF for y, w in fin[k].items()} for k in ks}   # noqa: E731
     pre = {**fin, **inverted(k for p, _ in ports for k in pf[p])}
     st.reset()
     st.parallel(export.load_stream(ff, spec, pre, fin_order))
     written(pre)
     seq.append((f"final FF{pl['final']:02d}, port frames inverted", f"{len(pre)} frames"))
-    names = [p[0] for p in ports]
     if checks:
         seq.append(("wrong sync words", f"{wrong_sync(st, inverted(pf['wrong']), rows_n)} words"))
         if "bitbang" in names:
@@ -493,7 +513,7 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, unused=(), 
             st.back = [[parallel_busy(16), 0]] if checks else []
             st.bitbang(frame_stream(fr, rows_n))
         elif name == "uarthex":
-            st.uart(frame_stream(fr, rows_n), True, rate, timeout)
+            st.uart(frame_stream(fr, rows_n), True, rate, timeout, checks and name in names)
         else:
             for k, r in zip(sorted(fr), uart_limits(rate) if checks else (rate, rate)):
                 over = checks and "bitbang" in names and k == min(fr)
