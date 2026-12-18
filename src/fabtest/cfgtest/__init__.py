@@ -37,6 +37,10 @@ The test, as the exported test program runs it:
            priority carry other data; the UART in hex, its letters in both cases and, between
            the bytes, characters it must ignore. Then the final config's fabric vectors
            (here: every CM bit at the end). The fabric pads are not driven in the session.
+  led      (--led, off by default) a UART load in binary whose bytes add up to config_UART's
+           TEST_FILE_CHECKSUM (ReceiveLED stays off), a second load without data (the LED
+           follows the blink counter), then the wait until the counter's top bit turns, about
+           4.2 million clocks: the checksum adder and the blink counter, seen only on ReceiveLED.
 Only the config bits after a full load and at the end of the session are compared (a tester
 sees the config only through the fabric test of a complete config), and the status pins. A
 port the fault-free netlist does not deliver (FABulous's config_UART hex mode never completes
@@ -232,6 +236,41 @@ def uart_params(spec) -> tuple[int, int]:
     rate = re.search(r"ComRate\s*=\s*(?:\d+'d)?(\d+)", t)
     tmo = re.search(r"RX_TIMEOUT_VALUE\s*=\s*(?:\d+'d)?(\d+)", t)
     return int(rate.group(1)) if rate else 217, int(tmo.group(1)) if tmo else 16665
+
+
+def uart_checksum(spec) -> int | None:
+    """config_UART's TEST_FILE_CHECKSUM (None: not found, no LED test)."""
+    f = spec.proj / "Fabric" / "config_UART.v"
+    m = re.search(r"TEST_FILE_CHECKSUM\s*=\s*\d*'h([0-9A-Fa-f_]+)", f.read_text()) if f.exists() else None
+    return int(m.group(1).replace("_", ""), 16) if m else None
+
+
+def led_stim(spec, ins: list[str]):
+    """The LED session from a reset (see the module docstring); per clock ComActive and
+    ReceiveLED against the fault-free netlist."""
+    from fabtest.sim.fastsim import fastsim
+    want = uart_checksum(spec)
+    if want is None:
+        raise SystemExit("fabtest cfgtest --led: no TEST_FILE_CHECKSUM in Fabric/config_UART.v")
+    rate, timeout = uart_params(spec)
+    data = [0xFF ^ (1 << k) for k in range(8)] * 2   # every byte bit 0 once, twice
+    data = data if sum(data) <= want else []
+    left = want - sum(data)
+    data += [0xFF] * (left // 0xFF) + ([left % 0xFF] if left % 0xFF else [])
+    random.Random(2).shuffle(data)
+    st = Stim(ins)
+    st.reset()   # the blink counter counts from here
+    for b in (*UART_ID, 0x01, *data):
+        st.byte(b, rate)
+    st.clock(timeout + 400, Rx=1)
+    for b in (*UART_ID, 0x01):   # a load without data: the checksum is 0, the LED blinks
+        st.byte(b, rate)
+    st.clock(timeout + 400, Rx=1)
+    st.clock(max(1, 3 + 2 ** 22 + 2000 - st.clocks))
+    rows, _ = st.arrays()
+    every = np.zeros(len(rows), dtype=np.uint8)
+    every[1::2] = 1
+    return fastsim.Stim("LED", ins, rows, every, ["ComActive", "ReceiveLED"], None), len(data)
 
 
 def config_frames(ff, data: dict, c: int) -> tuple[dict, list[int]]:
@@ -605,19 +644,21 @@ def powerup_detected(nl, netlist: Path, load, faults: list[dict], jobs: int = 4)
 
 # ------------------------------------------------------------------ the run
 
-def inputs_key(work: Path, run_dir: Path, configs) -> str:
+def inputs_key(work: Path, run_dir: Path, configs, led: bool = False) -> str:
     """What a cfgtest run is made from: the netlist build, the run's configs, the choice."""
     h = hashlib.sha1(stamp_hash(work).encode())
     for f in (run_dir / "configs.json", run_dir / "faultsim" / "configs.json"):
         h.update(f.read_bytes() if f.exists() else b"-")
     h.update(json.dumps(configs).encode())
+    if led:
+        h.update(b"led")
     return h.hexdigest()
 
 
-def up_to_date(work: Path, run_dir: Path, configs=None) -> bool:
+def up_to_date(work: Path, run_dir: Path, configs=None, led: bool = False) -> bool:
     f = run_dir / "cfgtest" / "inputs.json"
     return f.exists() and (run_dir / "cfgtest" / "report.txt").exists() and \
-        json.loads(f.read_text()).get("key") == inputs_key(work, run_dir, configs)
+        json.loads(f.read_text()).get("key") == inputs_key(work, run_dir, configs, led)
 
 def _depths(srcs: list[Path]) -> dict:
     """Module file stem -> depth below cfg_top (instances found in the sources)."""
@@ -696,18 +737,26 @@ def setup(spec, work: Path, run_dir: Path, configs: list[int] | None = None):
     return d, bits, nl, pl, stims, seq, pf, ports, left
 
 
-def run(spec, work: Path, run_dir: Path, configs: list[int] | None = None, jobs: int = 4) -> str:
+def run(spec, work: Path, run_dir: Path, configs: list[int] | None = None, jobs: int = 4,
+        led: bool = False) -> str:
     from fabtest.sim.fastsim import fastsim
     t0 = time.time()
-    key = inputs_key(work, run_dir, configs)
+    key = inputs_key(work, run_dir, configs, led)
     d, bits, nl, pl, stims, seq, pf, ports, left = setup(spec, work, run_dir, configs)
+    if led:
+        st, n = led_stim(spec, stims[0].in_names)
+        pins = fastsim.outputs(nl, st)
+        if not ({p[1] for p in pins} >= {"0", "1"}):
+            raise SystemExit("fabtest cfgtest --led: ReceiveLED of the fault-free netlist does not turn on and off")
+        stims.append(st)
+        seq.append(("LED: checksum load, load without data, blink", f"{n} bytes, {len(st.rows) // 2} clocks"))
     steps = sum(st.rows.shape[0] for st in stims[:2])
     print(f"fabtest cfgtest: final FF{pl['final']:02d}, fill {', '.join(f'FF{c:02d}' for c in pl['fill'])}; "
           f"{steps} steps; fault-free load = the intended config bits"
           + (f" (left out, not delivered by the netlist: {', '.join(left)})" if left else ""), flush=True)
     fl = list(csv.DictReader((d / "faults.csv").open()))
     names, stat, todo = [st.name for st in stims], [{} for _ in fl], list(range(len(fl)))
-    for st in (stims[0], stims[2], stims[1]):   # a fault stops at its first detection
+    for st in (stims[0], stims[2], stims[1], *stims[3:]):   # a fault stops at its first detection
         # the step limit of the fault-free check and the power-up runs (REVIEW K9)
         _, got = fastsim.run_faults("cfgtest", [st], [fl[i] for i in todo], jobs, nl=nl, quiet=True, limit_factor=200)
         for i, g in zip(todo, got):
