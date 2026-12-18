@@ -228,7 +228,11 @@ counted as detections. The detailed history of the experiments is in the git log
   HIGH_NIBBLE on every clock without a stop-bit tick, so the low nibble is never seen
   (demo and current template, Verilog and VHDL; Icarus on the RTL: binary 1 word, hex 0).
   Binary mode works. Reported as
-  [FABulous issue 1298](https://github.com/FPGA-Research/FABulous/issues/1298).
+  [FABulous issue 1298](https://github.com/FPGA-Research/FABulous/issues/1298), fixed in
+  [FABulous PR 1301](https://github.com/FPGA-Research/FABulous/pull/1301). With that fix,
+  `fabtest cfgtest` on a copy of the demo finds 83.8% of the configuration logic (9,770
+  faults) and 442 of the 450 hex-mode faults; the 8 left sit in redundant logic or are
+  masked by the command byte. The figures above stay with the demo's current UART.
 
 - After configuration FrameData keeps the last word written (`Frame_Data_Reg` is never
   cleared), and ConfigFSM addresses every frame explicitly, so the frame write order is
