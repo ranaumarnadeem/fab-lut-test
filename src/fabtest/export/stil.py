@@ -1,0 +1,330 @@
+"""STIL (IEEE 1450) test program from an export (fabtest stil).
+
+results/<fabric>/<run>/export/stil/
+  fabtest.stil     every exported config as a pattern (reset, the bitstream load as vectors,
+                   then its fabric vectors), then the port test and the LED session when the
+                   export has them (export --port-test [--led]); the order of plan.csv
+  check.txt        the round trip: fabtest.stil read back, cycle by cycle equal to the export
+  tb/              with --replay: a testbench that applies the cycles of chosen patterns,
+                   read back from fabtest.stil, to the fabric RTL; one simulation per pattern
+                   (the export's testbenches also start each config from power-up: frames
+                   written over a live config pass through combinational loops, which a
+                   zero-delay simulation does not settle)
+
+One tester cycle per CLK period: inputs change at the falling CLK edge (t = 0), CLK rises at
+the half period, outputs are strobed before the next falling edge, as the export's
+testbenches do. A repeated cycle is a Loop; a V lists only the signal groups that change
+(STIL keeps the last value of the others).
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from fabtest.util import atomic_write_text
+
+PERIOD_NS = 1000
+RESET_CLOCKS, AFTER_RESET, AFTER_LOAD = 10, 20, 10   # as fabtest_tb.v
+CFG_IDLE = {"resetn": "1", "SelfWriteStrobe": "0", "Rx": "1", "s_clk": "0", "s_data": "0"}
+
+
+def read_vec(path: Path):
+    """INPUTS, OUTPUTS and [(inputs, outputs, clocks)] of a .vec (R n: n more clocks)."""
+    ins, outs, rows = [], [], []
+    for ln in path.read_text().splitlines():
+        if ln.startswith("INPUTS "):
+            ins = ln.split()[1:]
+        elif ln.startswith("OUTPUTS "):
+            outs = ln.split()[1:]
+        elif ln.startswith("V "):
+            _, i, o = ln.split()
+            rows.append([i, o, 1])
+        elif ln.startswith("R "):
+            rows[-1][2] += int(ln.split()[1])
+    return ins, outs, rows
+
+
+def lhx(o: str) -> str:
+    return o.replace("0", "L").replace("1", "H").replace("x", "X")
+
+
+class Program:
+    """The cycles of a test program, grouped as STIL signal groups: cfg (the configuration
+    port inputs), pin (the fabric pad inputs), pout (the fabric pad outputs), cout (ComActive,
+    ReceiveLED); per pattern [(values per group, clocks)]."""
+    def __init__(self, cfg_ins, pad_ins, pad_outs, cfg_outs):
+        self.groups = {"cfg": cfg_ins, "pin": pad_ins, "pout": pad_outs, "cout": cfg_outs}
+        self.patterns: list[tuple[str, list]] = []
+        self.state = {"cfg": "".join(CFG_IDLE.get(n, "0") for n in cfg_ins), "pin": "0" * len(pad_ins),
+                      "pout": "X" * len(pad_outs), "cout": "X" * len(cfg_outs)}
+
+    def cfg(self, **kw) -> str:
+        """The cfg group with the given pins changed (SelfWriteData=word sets all 32 bits)."""
+        v = list(self.state["cfg"])
+        names = self.groups["cfg"]
+        for n, x in kw.items():
+            if n == "SelfWriteData":
+                for k in range(32):
+                    v[names.index(f"SelfWriteData[{k}]")] = str((x >> k) & 1)
+            else:
+                v[names.index(n)] = str(x)
+        return "".join(v)
+
+    def add(self, cycles: list, n: int = 1, **groups):
+        self.state = {**self.state, **groups}
+        if n == 0:
+            return   # only the state: the next cycle starts from it
+        if cycles and cycles[-1][0] == self.state:
+            cycles[-1][1] += n
+        else:
+            cycles.append([dict(self.state), n])
+
+    def config(self, name: str, words: list[int], load: dict, vec: Path):
+        c: list = []
+        # every config from the testbench's start values: pads 0, config inputs idle (the
+        # fault simulation's assumption: the pads do not matter during the load)
+        self.state["cfg"] = "".join(CFG_IDLE.get(n, "0") for n in self.groups["cfg"])
+        self.add(c, RESET_CLOCKS, cfg=self.cfg(resetn=0), pin="0" * len(self.groups["pin"]),
+                 pout="X" * len(self.groups["pout"]), cout="X" * len(self.groups["cout"]))
+        self.add(c, AFTER_RESET, cfg=self.cfg(resetn=1))
+        hdr, frame, idle = load["header_words"], load["words_per_frame"], load["idle_clocks_after_frame"]
+        for w, x in enumerate(words):
+            self.add(c, 1, cfg=self.cfg(SelfWriteData=x, SelfWriteStrobe=1))
+            if w >= hdr and (w - hdr) % frame == frame - 1:
+                self.add(c, idle, cfg=self.cfg(SelfWriteStrobe=0))
+        self.add(c, AFTER_LOAD, cfg=self.cfg(SelfWriteStrobe=0))
+        self.vectors(c, vec)
+        self.patterns.append((name, c))
+
+    def vectors(self, c: list, vec: Path):
+        ins, outs, rows = read_vec(vec)
+        assert ins == self.groups["pin"] and outs == self.groups["pout"], vec
+        for i, o, n in rows:
+            self.add(c, n, pin=i, pout=lhx(o))
+        self.add(c, 0, pout="X" * len(self.groups["pout"]))
+
+    def port_session(self, name: str, vec: Path, then: Path | None):
+        ins, outs, rows = read_vec(vec)
+        assert ins == self.groups["cfg"] and outs == self.groups["cout"], vec
+        c: list = []
+        for i, o, n in rows:
+            self.add(c, n, cfg=i, cout=lhx(o))
+        self.add(c, AFTER_LOAD, cfg=self.cfg(SelfWriteStrobe=0), cout="X" * len(self.groups["cout"]))
+        if then is not None:   # the final config's fabric vectors, without another load
+            self.vectors(c, then)
+        self.patterns.append((name, c))
+
+
+def build(export: Path) -> Program:
+    from fabtest.export import PORT_INS, PORT_OUTS
+    m = json.loads((export / "manifest.json").read_text())
+    p = Program(PORT_INS, m["pins"]["inputs"], m["pins"]["outputs"], PORT_OUTS)
+    order = [r.split(",")[1] for r in (export / "plan.csv").read_text().splitlines()[1:]] \
+        if (export / "plan.csv").exists() else []
+    names = [n for n in order if n in m["configs"]] + sorted(n for n in m["configs"] if n not in order)
+    for n in names:
+        b = (export / m["configs"][n]["bin"]).read_bytes()
+        p.config(n, [int.from_bytes(b[i:i + 4], "big") for i in range(0, len(b), 4)], m["load"],
+                 export / m["configs"][n]["vec"])
+    pt = m.get("port_test")
+    if pt:
+        p.port_session("ports", export / pt["vec"], export / m["configs"][pt["final_config"]]["vec"])
+        if pt.get("led"):
+            p.port_session("led", export / pt["led"]["vec"], None)
+    return p
+
+
+def q(n: str) -> str:
+    return f'"{n}"'
+
+
+def write(p: Program, path: Path, title: str) -> None:
+    L = ["STIL 1.0;", "", "Header {", f"    Title {q(title)};",
+         '    Source "fabtest stil: from the export (bitstreams, vectors, ports)";', "}", "", "Signals {",
+         '    "CLK" In;']
+    for g, d in (("cfg", "In"), ("pin", "In"), ("pout", "Out"), ("cout", "Out")):
+        L += [f"    {q(n)} {d};" for n in p.groups[g]]
+    L += ["}", "", "SignalGroups {"]
+    for g in ("cfg", "pin", "pout", "cout"):
+        L.append(f"    {q(g)} = '" + " + ".join(q(n) for n in p.groups[g]) + "';")
+    h, s = PERIOD_NS // 2, PERIOD_NS * 95 // 100
+    L += ["}", "", "Timing {", '    WaveformTable "wft" {', f"        Period '{PERIOD_NS}ns';", "        Waveforms {",
+          f"            \"CLK\" {{ P {{ '0ns' D; '{h}ns' U; }} }}",
+          "            \"cfg\" { 01 { '0ns' D/U; } }", "            \"pin\" { 01 { '0ns' D/U; } }",
+          f"            \"pout\" {{ LHX {{ '0ns' X; '{s}ns' L/H/X; }} }}",
+          f"            \"cout\" {{ LHX {{ '0ns' X; '{s}ns' L/H/X; }} }}",
+          "        }", "    }", "}", "", 'PatternBurst "fabtest" {', "    PatList {"]
+    L += [f"        {q(n)};" for n, _ in p.patterns]
+    L += ["    }", "}", "", 'PatternExec { PatternBurst "fabtest"; }', ""]
+    with path.open("w") as fh:
+        fh.write("\n".join(L) + "\n")
+        for name, cycles in p.patterns:
+            fh.write(f'Pattern {q(name)} {{\n    W "wft";\n')
+            last = None
+            for st, n in cycles:
+                ch = [g for g in ("cfg", "pin", "pout", "cout") if last is None or st[g] != last[g]]
+                body = "V { " + ('"CLK" = P; ' if last is None else "") + " ".join(f"{q(g)} = {st[g]};" for g in ch) + " }"
+                fh.write(f"    Loop {n} {{ {body} }}\n" if n > 1 else f"    {body}\n")
+                last = st
+            fh.write("}\n")
+
+
+def read(path: Path) -> dict:
+    """fabtest.stil read back: {pattern: [(values per group, clocks)]} (the subset written)."""
+    text = path.read_text()
+    groups = {g: [s.strip('" ') for s in body.split("+")]
+              for g, body in re.findall(r'"(\w+)" = \'([^\']*)\';', text)}
+    out = {}
+    for name, body in re.findall(r'Pattern "([^"]+)" \{\n(.*?)\n\}', text, flags=re.S):
+        cur, cyc = {}, []
+        for ln in body.splitlines():
+            m = re.match(r"\s*(?:Loop (\d+) \{ )?V \{ (.*?) \}", ln)
+            if not m:
+                continue
+            for g, v in re.findall(r'"(\w+)" = (\w+);', m.group(2)):
+                if g != "CLK":
+                    assert len(v) == len(groups[g]), (name, g)
+                    cur[g] = v
+            cyc.append((dict(cur), int(m.group(1) or 1)))
+        out[name] = cyc
+    return out
+
+
+def expand(cycles) -> list:
+    return [tuple(sorted(st.items())) for st, n in cycles for _ in range(n)]
+
+
+TB = """`timescale 1ps/1ps
+// fabtest stil replay: the cycles of one pattern of fabtest.stil (+mem=: clocks, cfg, pin, expected pads,
+// their mask, expected ComActive / ReceiveLED, their mask), inputs at the falling CLK edge,
+// outputs compared at the next falling edge
+module fabtest_stil_tb;
+localparam NI = @NI@, NO = @NO@, NC = 37, NE_MAX = @NE@;
+@DECL@
+always #500000 CLK = ~CLK;
+eFPGA_top dut (
+@CONN@
+);
+reg [32 + NC + NI + 2 * NO + 4 - 1:0] mem [0:NE_MAX - 1];
+reg [32 + NC + NI + 2 * NO + 4 - 1:0] a;
+reg [NI - 1:0] v;
+reg [NO - 1:0] e, m;
+reg [1:0] ce, cm;
+wire [NO - 1:0] obs = @OBS@;
+integer i, j, bad, cyc, ne, ncyc;
+reg [1023:0] memf;
+initial begin
+    if (!$value$plusargs("mem=%s", memf)) $fatal(1, "+mem= missing");
+    if (!$value$plusargs("ne=%d", ne)) $fatal(1, "+ne= missing");
+    if (!$value$plusargs("ncyc=%d", ncyc)) $fatal(1, "+ncyc= missing");
+    $readmemb(memf, mem);
+    bad = 0; cyc = 0;
+    @(negedge CLK);
+    for (i = 0; i < ne; i = i + 1) begin
+        a = mem[i];
+        {s_data, s_clk, Rx, SelfWriteData, SelfWriteStrobe, resetn} = a[NC - 1:0];
+        v = a[NC + NI - 1:NC];
+        e = a[NC + NI + NO - 1:NC + NI];
+        m = a[NC + NI + 2 * NO - 1:NC + NI + NO];
+        ce = a[NC + NI + 2 * NO + 1:NC + NI + 2 * NO];
+        cm = a[NC + NI + 2 * NO + 3:NC + NI + 2 * NO + 2];
+@DRIVE@
+        for (j = 0; j < a[32 + NC + NI + 2 * NO + 4 - 1:NC + NI + 2 * NO + 4]; j = j + 1) begin
+            @(posedge CLK);
+            @(negedge CLK);
+            if (((obs ^ e) & m) !== {NO{1'b0}} || (({ReceiveLED, ComActive} ^ ce) & cm) !== 2'b00) begin
+                bad = bad + 1;
+                if (bad <= 10) $display("MISMATCH cycle %0d: pads %b want %b, port %b want %b", cyc, obs, e,
+                                        {ReceiveLED, ComActive}, ce);
+            end
+            cyc = cyc + 1;
+        end
+    end
+    if (cyc != ncyc) begin
+        bad = bad + 1;
+        $display("MISMATCH: %0d cycles replayed, %0d in fabtest.stil", cyc, ncyc);
+    end
+    if (bad == 0) $display("PASS %0d cycles", cyc);
+    else begin
+        $display("FAIL %0d mismatches in %0d cycles", bad, cyc);
+        $fatal(1, "fabtest_stil_tb: mismatches");
+    end
+    $finish;
+end
+endmodule
+"""
+
+
+def replay(spec, export: Path, prog: dict, names: list[str], out: Path, groups: dict) -> str:
+    """Icarus on the fabric RTL (the export's tb/files.f) with the cycles of the patterns
+    `names` read back from fabtest.stil."""
+    from fabtest.export import testbench
+    out.mkdir(parents=True, exist_ok=True)
+    ins, outs = groups["pin"], groups["pout"]
+    runs = []
+    for n in names:
+        rows, ncyc = [], 0
+        for st, c in prog[n]:
+            e = st["pout"].replace("X", "0").replace("L", "0").replace("H", "1")
+            k = "".join("0" if x == "X" else "1" for x in st["pout"])
+            ce = st["cout"].replace("X", "0").replace("L", "0").replace("H", "1")
+            ck = "".join("0" if x == "X" else "1" for x in st["cout"])
+            ncyc += c
+            rows.append(format(c, "032b") + (st["cfg"] + st["pin"] + e + k + ce + ck)[::-1])
+        (out / f"{n}.mem").write_text("\n".join(rows) + "\n")
+        runs.append((n, len(rows), ncyc))
+    tb = testbench(spec, ins, outs, extra=None).split("module fabtest_tb;", 1)[1]
+    decl = re.search(r"localparam HDR[^\n]*\n(.*?)\nalways", tb, flags=re.S).group(1)
+    conn = re.search(r"eFPGA_top dut \(\n(.*?)\n\);", tb, flags=re.S).group(1)
+    drive = "\n".join(f"        {p} = v[{k}];" for k, p in enumerate(ins))
+    obs = "{" + ", ".join(outs[::-1]) + "}"
+    t = TB
+    for k_, v_ in {"@NI@": str(len(ins)), "@NO@": str(len(outs)), "@NE@": str(max(r[1] for r in runs)), "@DECL@": decl,
+                   "@CONN@": conn, "@DRIVE@": drive, "@OBS@": obs}.items():
+        t = t.replace(k_, v_)
+    (out / "fabtest_stil_tb.v").write_text(t)
+    tbd = export / "tb"
+    for f in ("files.f", "sram_sim.v", "timescale.v"):
+        shutil.copy(tbd / f, out / f)
+    if (tbd / "rtl").exists() and not (out / "rtl").exists():
+        (out / "rtl").symlink_to((tbd / "rtl").resolve())
+    r = subprocess.run("iverilog -g2012 -s fabtest_stil_tb -o stil.vvp -c files.f sram_sim.v fabtest_stil_tb.v",
+                       shell=True, cwd=out, capture_output=True, text=True)
+    if r.returncode:
+        return "iverilog failed: " + (r.stdout + r.stderr)[-1500:]
+    res = []
+    for n, ne, ncyc in runs:
+        r = subprocess.run(["vvp", "-n", "stil.vvp", f"+mem={n}.mem", f"+ne={ne}", f"+ncyc={ncyc}"], cwd=out,
+                           capture_output=True, text=True)
+        got = [ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith(("PASS", "FAIL", "MISMATCH"))]
+        res.append(f"{n}: " + (" | ".join(got[:4]) or f"no result (vvp exit status {r.returncode})"))
+    return "\n".join(res)
+
+
+def stil(spec, work: Path, run: Path, replay_names: list[str] | None = None) -> str:
+    export = run / "export"
+    if not (export / "manifest.json").exists():
+        raise SystemExit("fabtest stil: no export (run fabtest export first)")
+    p = build(export)
+    out = export / "stil"
+    out.mkdir(exist_ok=True)
+    f = out / "fabtest.stil"
+    write(p, f, f"fabtest {spec.d.get('name', work.name)} {run.name}")
+    back = read(f)
+    bad = [n for n, c in p.patterns if expand(back.get(n, [])) != expand(c)]
+    clocks = {n: sum(k for _, k in c) for n, c in p.patterns}
+    L = [f"fabtest stil: {len(p.patterns)} patterns, {sum(clocks.values())} cycles, {f.stat().st_size} bytes -> {f}",
+         f"  round trip (read back, cycle by cycle): {'equal' if not bad else 'DIFFERS: ' + ', '.join(bad)}"]
+    failed = False
+    if replay_names:
+        r = replay(spec, export, back, replay_names, out / "tb", dict(p.groups))
+        failed = any(not ln.split(": ", 1)[-1].startswith("PASS") for ln in r.splitlines())
+        L.append("  replay on the fabric RTL, one simulation per pattern:\n    " + r.replace("\n", "\n    "))
+    text = "\n".join(L) + "\n"
+    atomic_write_text(out / "check.txt", text)
+    if bad or failed:
+        raise SystemExit(text)
+    return text

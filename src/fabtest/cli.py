@@ -23,6 +23,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport, memtest).
       [--kinds mux,carry,ensr] [--solver greedy|cpsat|hint] [--weights GAPS_JSON] [--opt KEY[=VAL] ...]
   python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test [--led]]
   python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs N] [--led]
+  python3 -m fabtest stil <work dir> [--run NAME] [--replay FF00,FF01]
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
   python3 -m fabtest xreport <work dir> [--run NAME] [--only 0,1] [--gates] [--json OUT]
   python3 -m fabtest memtest <work dir> [--run NAME] [--split] [--seed 1] [--inject N] [--ports] [--jobs N] [--force]
@@ -283,6 +284,14 @@ def cmd_cfgtest(a) -> None:
     print(cfgtest.run(s, w, run, _only(a.only), _jobs(a, s), a.led), end="")
 
 
+def cmd_stil(a) -> None:
+    from fabtest import spec
+    from fabtest.export import stil
+    w = _work(a.work)
+    run = _run(a, w)
+    print(stil.stil(spec.load(w), w, run, a.replay.split(",") if a.replay else None), end="")
+
+
 def cmd_bitgen_check(a) -> None:
     import sys
     from fabtest import export, spec
@@ -450,6 +459,10 @@ def main(argv=None) -> None:
     p.add_argument("--force", action="store_true", help="rebuild the netlist")
     p.add_argument("--led", action="store_true",
                    help="also the checksum and status LED (about 4.2 million clocks more)")
+    p = sub.add_parser("stil", help="the export as an IEEE 1450 STIL test program")
+    p.add_argument("work")
+    p.add_argument("--run", help="run name (default: the latest run)")
+    p.add_argument("--replay", help="patterns to replay from the STIL file on the fabric RTL, e.g. FF00,FF01")
     p = sub.add_parser("bitgen-check", help="canonical .bin = FABulous bit_gen of the FASM")
     p.add_argument("work")
     p.add_argument("--configs-from", help="a config JSON (default: the run's configs)")
@@ -489,6 +502,7 @@ def main(argv=None) -> None:
         "clockcheck": cmd_clockcheck,
         "export": cmd_export,
         "cfgtest": cmd_cfgtest,
+        "stil": cmd_stil,
         "bitgen-check": cmd_bitgen_check,
         "xreport": cmd_xreport,
         "gaps": cmd_gaps,
