@@ -307,6 +307,14 @@ Nothing a step made is deleted on its own:
   stages of another suite in `<run>/suite/` (kept as `suite.<time>/`).
 - `compact --to` never replaces another run.
 
+`fabtest stil` writes the export as one STIL file (`export/stil/fabtest.stil`) for a
+production tester: per config a pattern with the reset, the bitstream load as vectors and the
+fabric vectors, then the port test and the LED session when the export has them; repeat lines
+become Loops. It reads the file back and checks it cycle by cycle against the export;
+`--replay` applies chosen patterns to the fabric RTL in Icarus, one simulation per pattern as
+the export's testbench (demo, recommended configs FF00, FF01, FF95: pass). The STIL subset
+written has not been checked with a tester's own STIL reader.
+
 Every step writes its files atomically, so an interrupted step is redone, never trusted.
 The work dir argument of the steps can also be the FABulous project itself.
 Suites (`src/fabtest/suites/`): `default` (24 configs) and `demo` (96 configs), both
@@ -375,6 +383,7 @@ scripts/fabtest export build/fabtest/<fabric> --run r1  # bitstreams, vectors, t
 results/<fabric>/r1/export/tb/run_icarus.sh             # replay on the generated RTL
 scripts/fabtest cfgtest build/fabtest/<fabric> --run r1 # configuration logic, every fault (--led, --untestable)
 scripts/fabtest export build/fabtest/<fabric> --run r1 --port-test   # + the config-port test (--led: + LED)
+scripts/fabtest stil build/fabtest/<fabric> --run r1 --replay FF00,FF01   # the export as STIL (IEEE 1450)
 scripts/fabtest bitgen-check build/fabtest/<fabric> --run r1 --only 0,1,2,3
 scripts/fabtest memtest build/fabtest/<fabric>          # BlockRAM storage and port logic (see Memory test)
 ```

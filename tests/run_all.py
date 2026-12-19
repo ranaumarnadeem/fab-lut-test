@@ -36,6 +36,7 @@ QUICK = {
     "suite": [T / "cli" / "test_suite_tail.py"],   # F1 work dir, else SKIP
     "loops": [T / "patterns" / "test_loop_graph.py", "--moves", "10"],
     "export": [T / "export" / "test_export_demo.py"],
+    "stil": [T / "export" / "test_stil.py"],
     "cfgtest": [T / "cfgtest" / "test_cfgtest_demo.py"],
     "sat": [T / "sat" / "test_untestable.py"],
     "oracle": [T / "sim" / "test_kernel_oracle.py"],

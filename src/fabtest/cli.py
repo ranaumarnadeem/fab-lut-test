@@ -25,6 +25,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport, memtest).
   python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs N] [--led] [--untestable]
   python3 -m fabtest doctor
   python3 -m fabtest status <work dir>
+  python3 -m fabtest stil <work dir> [--run NAME] [--replay FF00,FF01]
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
   python3 -m fabtest xreport <work dir> [--run NAME] [--only 0,1] [--gates] [--json OUT]
   python3 -m fabtest memtest <work dir> [--run NAME] [--split] [--seed 1] [--inject N] [--ports] [--jobs N] [--force]
@@ -327,6 +328,14 @@ def cmd_status(a) -> None:
     print(status.status(_work(a.work)), end="")
 
 
+def cmd_stil(a) -> None:
+    from fabtest import spec
+    from fabtest.export import stil
+    w = _work(a.work)
+    run = _run(a, w)
+    print(stil.stil(spec.load(w), w, run, a.replay.split(",") if a.replay else None), end="")
+
+
 def cmd_bitgen_check(a) -> None:
     import sys
     from fabtest import export, spec
@@ -499,6 +508,9 @@ def main(argv=None) -> None:
     p = sub.add_parser("doctor", help="are the tools there that the steps need")
     p = sub.add_parser("status", help="what a work dir holds and the latest results of its runs")
     p.add_argument("work")
+    p = sub.add_parser("stil", help="the export as an IEEE 1450 STIL test program")
+    p.add_argument("--run", help="run name (default: the latest run)")
+    p.add_argument("--replay", help="patterns to replay from the STIL file on the fabric RTL, e.g. FF00,FF01")
     p = sub.add_parser("bitgen-check", help="canonical .bin = FABulous bit_gen of the FASM")
     p.add_argument("work")
     p.add_argument("--configs-from", help="a config JSON (default: the run's configs)")
@@ -540,6 +552,7 @@ def main(argv=None) -> None:
         "cfgtest": cmd_cfgtest,
         "doctor": cmd_doctor,
         "status": cmd_status,
+        "stil": cmd_stil,
         "bitgen-check": cmd_bitgen_check,
         "xreport": cmd_xreport,
         "gaps": cmd_gaps,
