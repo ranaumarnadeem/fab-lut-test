@@ -47,6 +47,13 @@ port the fault-free netlist does not deliver (FABulous's config_UART hex mode ne
 a byte: FPGA-Research/FABulous issue 1298) is reported; its frames are still sent, with data
 other than the memory holds, and must not arrive (a fault that makes that port write is seen).
 
+Untestable (--untestable, after a run): a SAT proof per missed fault on the whole netlist with
+every flip-flop and latch output free and every next state observed (a full-scan view, as
+fabtest untestable does per tile). UNSAT proves that no input sequence shows the fault;
+results/<fabric>/<run>/cfgtest/untestable.csv, and the report adds the coverage of the faults
+not proven untestable. Faults testable only in that view (state never reached from a reset)
+stay counted as missed.
+
 Power-up: a config bit the faulty run never possibly writes (its latch enable never 1 or X)
 keeps its power-up value p; when the fault-free value of that bit is 0 after one load and 1
 after another, the fault is seen for either p. The loads make most bits take both values (6
@@ -712,6 +719,45 @@ def part_map(netlist: Path, srcs: list[Path]) -> dict:
         part.update(got)
         left = [n for n in left if n not in part]
     return part
+
+
+def untestable(spec, work: Path, run_dir: Path) -> str:
+    """SAT proof of the faults a run misses (see the module docstring); appends its lines to
+    report.txt and returns them."""
+    from fabtest.sim import untestable as ut
+    from fabtest.sim.fastsim import fastsim
+    out = run_dir / "cfgtest"
+    if not (out / "matrix.csv").exists():
+        raise SystemExit("fabtest cfgtest --untestable: no results (run fabtest cfgtest first)")
+    d = work / "cfgtest"
+    t0 = time.time()
+    nl = fastsim.Netlist("cfgtest", d / "netlist.json")
+    ck = ut.Checker(nl)
+    ck.inst = np.zeros(len(nl.cell_names), dtype=np.int32)   # one window: the whole netlist
+    ck.cells_of = [np.arange(len(nl.cell_names))]
+    net = {r["id"]: r["net"] for r in csv.DictReader((d / "faults.csv").open())}
+    rows = list(csv.DictReader((out / "matrix.csv").open()))
+    res, n_det = [], 0
+    for r in rows:
+        if r["best"] == "D":
+            n_det += 1
+            continue
+        res.append((r, ck.check(nl.net_bit[net[r["id"]]], int(r["polarity"])), ck.why))
+    with atomic_open(out / "untestable.csv", "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["id", "path", "polarity", "part", "sat", "why"])
+        for r, s, why in res:
+            w.writerow([r["id"], r["path"], r["polarity"], r["part"], s, why])
+    c = Counter(s for _, s, _ in res)
+    n = len(rows)
+    L = [f"  untestable (SAT, every flip-flop free): {len(res)} missed faults: {c['U']} untestable, "
+         f"{c['T']} testable in that view, {c['C']} not decided ({time.time() - t0:.0f} s)",
+         f"  coverage of the faults not proven untestable: {100 * n_det / (n - c['U']):.1f}% "
+         f"({n_det} of {n - c['U']})"]
+    rep = (out / "report.txt").read_text().splitlines()
+    rep = [x for x in rep if not x.startswith(("  untestable (SAT", "  coverage of the faults not proven"))]
+    atomic_write_text(out / "report.txt", "\n".join(rep + L) + "\n")
+    return "\n".join(L) + "\n"
 
 
 def kept_configs(run_dir: Path) -> list[int]:
