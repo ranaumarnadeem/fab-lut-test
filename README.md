@@ -49,7 +49,10 @@ faults) and its hex mode (none of 438, see the findings). `cfgtest --led` adds a
 the checksum and the status LED: a UART load whose bytes add up to the checksum, a load
 without data, then the wait for the blink counter's top bit. It finds 95.1% of those faults
 and brings the configuration logic to 89.6%, for about 4.2 million more clocks (84 ms at
-50 MHz); it is off by default. `export --port-test --led` writes it as `ports/led.vec`, which
+50 MHz); it is off by default. `cfgtest --untestable` proves with SAT, every flip-flop free,
+which missed faults no input can show: 81 on the demo, so the run with `--led` finds 90.4% of
+the faults not proven untestable (95.4% with the UART hex fix). `export --port-test --led`
+writes the LED session as `ports/led.vec`, which
 passes the replay on the complete fabric RTL like the port test (`R n` lines in the port
 vectors: the line above holds for n more clocks).
 
@@ -275,6 +278,7 @@ is the likely route) will live in `package/`.
 
 ```bash
 . scripts/env.sh
+scripts/fabtest doctor        # which tools are there, and which steps a missing one stops
 ```
 
 ## Running
@@ -364,6 +368,7 @@ The steps one by one:
 
 ```bash
 scripts/fabtest init /path/to/fabulous_project          # copy + parse -> build/fabtest/<fabric>
+scripts/fabtest status build/fabtest/<fabric>           # what is built, the latest results of each run
 scripts/fabtest info build/fabtest/<fabric> --bels      # tiles, BELs and the plugin of each
 scripts/fabtest synth build/fabtest/<fabric>            # gate-level netlist and fault list
 scripts/fabtest route build/fabtest/<fabric> --run r1 --configs 24
@@ -376,7 +381,7 @@ scripts/fabtest pack build/fabtest/<fabric> --run r1 --configs 8 --kinds mux,car
 scripts/fabtest clockcheck build/fabtest/<fabric> --run r1   # clock network, random power-up states
 scripts/fabtest export build/fabtest/<fabric> --run r1  # bitstreams, vectors, testbench, plan
 results/<fabric>/r1/export/tb/run_icarus.sh             # replay on the generated RTL
-scripts/fabtest cfgtest build/fabtest/<fabric> --run r1 # configuration logic, every fault (--led: + LED)
+scripts/fabtest cfgtest build/fabtest/<fabric> --run r1 # configuration logic, every fault (--led, --untestable)
 scripts/fabtest export build/fabtest/<fabric> --run r1 --port-test   # + the config-port test (--led: + LED)
 scripts/fabtest stil build/fabtest/<fabric> --run r1 --replay FF00,FF01   # the export as STIL (IEEE 1450)
 scripts/fabtest bitgen-check build/fabtest/<fabric> --run r1 --only 0,1,2,3
@@ -385,7 +390,8 @@ scripts/fabtest memtest build/fabtest/<fabric>          # BlockRAM storage and p
 
 `scripts/run_demo.sh` does init, synth, faultsim, export and the Icarus replay on the demo
 fabric with a stored config set. Every run writes its own directory `results/<fabric>/<run>/`
-(`configs.json`, `faultsim/`, `report.txt`, `export/`); `faultsim` and `export` take
+(`configs.json`, `faultsim/`, `report.txt`, `export/`, and `run.json`: every command run on it,
+with its start, duration, result and versions); `faultsim` and `export` take
 `--configs-from JSON` to start a run from a stored config set. `results/` is local.
 
 Tests (the demo fabric; R1 compares the fault statuses of 10k sampled faults on the demo's
