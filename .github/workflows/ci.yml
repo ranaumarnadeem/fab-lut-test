@@ -1,0 +1,24 @@
+name: CI
+
+# the tests that need no FABulous project, no yosys and no local data (tests/run_all.py --ci);
+# the demo-fabric tests run locally (tests/run_all.py, --full)
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install numpy pybind11 "python-sat>=1.8.dev0"
+      - name: Tests
+        env:
+          PYTHONPATH: src
+          FABTEST_DEMO: /nonexistent
+        run: python3 tests/run_all.py --ci
