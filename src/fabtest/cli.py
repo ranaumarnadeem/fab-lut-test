@@ -21,7 +21,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport, memtest).
   python3 -m fabtest gaps <work dir> [--run NAME] [--jobs 2] [--limit N]
   python3 -m fabtest tail <work dir> [--run NAME] --to N [--round 8] [--mode router|pack|auto] [--pick 1|3]
       [--kinds mux,carry,ensr] [--solver greedy|cpsat|hint] [--weights GAPS_JSON] [--opt KEY[=VAL] ...]
-  python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test]
+  python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test [--led]]
   python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs N] [--led]
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
   python3 -m fabtest xreport <work dir> [--run NAME] [--only 0,1] [--gates] [--json OUT]
@@ -265,7 +265,7 @@ def cmd_export(a) -> None:
     w = _work(a.work)
     run = _run(a, w, create=bool(a.configs_from))
     pipeline.use_configs(run, None)
-    export.export(spec.load(w), w, run, _only(a.only), a.canonical, a.port_test)
+    export.export(spec.load(w), w, run, _only(a.only), a.canonical, a.port_test, a.led)
 
 
 def cmd_cfgtest(a) -> None:
@@ -439,6 +439,7 @@ def main(argv=None) -> None:
     p.add_argument("--only", help="config indices, e.g. 0,1 or 0-3")
     p.add_argument("--canonical", action="store_true", help="frames 0..F-1 (bit_gen order)")
     p.add_argument("--port-test", action="store_true", help="also the configuration-port test (bitbang, UART)")
+    p.add_argument("--led", action="store_true", help="with --port-test: also the checksum and status LED test")
     p = sub.add_parser("cfgtest", help="configuration logic (ConfigFSM, frame registers, UART, bitbang)")
     p.add_argument("work")
     p.add_argument("--configs-from", help="a stored config set: copied into the run")
