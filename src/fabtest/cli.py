@@ -22,7 +22,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport, memtest).
   python3 -m fabtest tail <work dir> [--run NAME] --to N [--round 8] [--mode router|pack|auto] [--pick 1|3]
       [--kinds mux,carry,ensr] [--solver greedy|cpsat|hint] [--weights GAPS_JSON] [--opt KEY[=VAL] ...]
   python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test [--led]]
-  python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs N] [--led]
+  python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs N] [--led] [--untestable]
   python3 -m fabtest doctor
   python3 -m fabtest status <work dir>
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
@@ -308,7 +308,10 @@ def cmd_cfgtest(a) -> None:
     from fabtest import pipeline
     run = _run(a, w, create=bool(a.configs_from))
     pipeline.use_configs(run, None)
-    print(cfgtest.run(s, w, run, _only(a.only), _jobs(a, s), a.led), end="")
+    if not (a.untestable and cfgtest.up_to_date(w, run, _only(a.only), a.led)):
+        print(cfgtest.run(s, w, run, _only(a.only), _jobs(a, s), a.led), end="")
+    if a.untestable:
+        print(cfgtest.untestable(s, w, run), end="")
 
 
 def cmd_doctor(a) -> None:
@@ -491,6 +494,8 @@ def main(argv=None) -> None:
     p.add_argument("--force", action="store_true", help="rebuild the netlist")
     p.add_argument("--led", action="store_true",
                    help="also the checksum and status LED (about 4.2 million clocks more)")
+    p.add_argument("--untestable", action="store_true",
+                   help="SAT proof of the missed faults (after the run; a run up to date is kept)")
     p = sub.add_parser("doctor", help="are the tools there that the steps need")
     p = sub.add_parser("status", help="what a work dir holds and the latest results of its runs")
     p.add_argument("work")
