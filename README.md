@@ -278,6 +278,7 @@ is the likely route) will live in `package/`.
 
 ```bash
 . scripts/env.sh
+scripts/fabtest doctor        # which tools are there, and which steps a missing one stops
 ```
 
 ## Running
@@ -359,6 +360,7 @@ The steps one by one:
 
 ```bash
 scripts/fabtest init /path/to/fabulous_project          # copy + parse -> build/fabtest/<fabric>
+scripts/fabtest status build/fabtest/<fabric>           # what is built, the latest results of each run
 scripts/fabtest info build/fabtest/<fabric> --bels      # tiles, BELs and the plugin of each
 scripts/fabtest synth build/fabtest/<fabric>            # gate-level netlist and fault list
 scripts/fabtest route build/fabtest/<fabric> --run r1 --configs 24
@@ -379,7 +381,8 @@ scripts/fabtest memtest build/fabtest/<fabric>          # BlockRAM storage and p
 
 `scripts/run_demo.sh` does init, synth, faultsim, export and the Icarus replay on the demo
 fabric with a stored config set. Every run writes its own directory `results/<fabric>/<run>/`
-(`configs.json`, `faultsim/`, `report.txt`, `export/`); `faultsim` and `export` take
+(`configs.json`, `faultsim/`, `report.txt`, `export/`, and `run.json`: every command run on it,
+with its start, duration, result and versions); `faultsim` and `export` take
 `--configs-from JSON` to start a run from a stored config set. `results/` is local.
 
 Tests (the demo fabric; R1 compares the fault statuses of 10k sampled faults on the demo's

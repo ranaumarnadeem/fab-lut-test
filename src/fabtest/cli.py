@@ -23,6 +23,8 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport, memtest).
       [--kinds mux,carry,ensr] [--solver greedy|cpsat|hint] [--weights GAPS_JSON] [--opt KEY[=VAL] ...]
   python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test [--led]]
   python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs N] [--led] [--untestable]
+  python3 -m fabtest doctor
+  python3 -m fabtest status <work dir>
   python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
   python3 -m fabtest xreport <work dir> [--run NAME] [--only 0,1] [--gates] [--json OUT]
   python3 -m fabtest memtest <work dir> [--run NAME] [--split] [--seed 1] [--inject N] [--ports] [--jobs N] [--force]
@@ -72,8 +74,9 @@ class _Version(argparse.Action):
 
 
 def cmd_run(a) -> None:
+    global _RUN
     from fabtest import pipeline
-    pipeline.run_all(Path(a.project), a.suite, a.run, a.configs, a.sample, a.jobs, not a.no_export,
+    _RUN = pipeline.run_all(Path(a.project), a.suite, a.run, a.configs, a.sample, a.jobs, not a.no_export,
                      Path(a.work) if a.work else None, a.cfgtest, a.force)
 
 
@@ -110,9 +113,34 @@ def cmd_synth(a) -> None:
     synth.build(s, w, _jobs(a, s), a.force)
 
 
+_RUN: Path | None = None   # the run a command worked on: main() records it in run.json
+
+
+def _record(run: Path, argv: list[str], t0: float, error: str | None) -> None:
+    """Append this command to <run>/run.json: what was run, when, how long, with what."""
+    import json
+    import sys
+    import time
+    from fabtest.util import atomic_write_json
+    from fabtest import synth
+    f = run / "run.json"
+    try:
+        hist = json.loads(f.read_text()) if f.exists() else []
+    except ValueError:
+        hist = []
+    hist.append({"command": "fabtest " + " ".join(argv), "start": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
+                 "seconds": round(time.time() - t0, 1), "result": error or "ok", "fabtest": _version(),
+                 "python": sys.version.split()[0],
+                 **({"yosys": synth._YOSYS_VERSION} if synth._YOSYS_VERSION else {})})
+    if run.exists():
+        atomic_write_json(f, hist)
+
+
 def _run(a, w: Path, create: bool = False) -> Path:
+    global _RUN
     from fabtest import pipeline
     run = pipeline.run_dir(w, a.run, create)
+    _RUN = run
     if getattr(a, "configs_from", None):
         pipeline.use_configs(run, Path(a.configs_from))
     print(f"fabtest: run {run}")
@@ -286,6 +314,19 @@ def cmd_cfgtest(a) -> None:
         print(cfgtest.untestable(s, w, run), end="")
 
 
+def cmd_doctor(a) -> None:
+    from fabtest import doctor
+    text, ok = doctor.doctor()
+    print(text, end="")
+    if not ok:
+        raise SystemExit(1)
+
+
+def cmd_status(a) -> None:
+    from fabtest import status
+    print(status.status(_work(a.work)), end="")
+
+
 def cmd_bitgen_check(a) -> None:
     import sys
     from fabtest import export, spec
@@ -455,6 +496,9 @@ def main(argv=None) -> None:
                    help="also the checksum and status LED (about 4.2 million clocks more)")
     p.add_argument("--untestable", action="store_true",
                    help="SAT proof of the missed faults (after the run; a run up to date is kept)")
+    p = sub.add_parser("doctor", help="are the tools there that the steps need")
+    p = sub.add_parser("status", help="what a work dir holds and the latest results of its runs")
+    p.add_argument("work")
     p = sub.add_parser("bitgen-check", help="canonical .bin = FABulous bit_gen of the FASM")
     p.add_argument("work")
     p.add_argument("--configs-from", help="a config JSON (default: the run's configs)")
@@ -494,10 +538,25 @@ def main(argv=None) -> None:
         "clockcheck": cmd_clockcheck,
         "export": cmd_export,
         "cfgtest": cmd_cfgtest,
+        "doctor": cmd_doctor,
+        "status": cmd_status,
         "bitgen-check": cmd_bitgen_check,
         "xreport": cmd_xreport,
         "gaps": cmd_gaps,
         "tail": cmd_tail,
         "memtest": cmd_memtest,
     }
-    cmds[a.cmd](a)
+    import sys
+    import time
+    t0, err = time.time(), None
+    try:
+        cmds[a.cmd](a)
+    except SystemExit as e:
+        err = None if e.code in (None, 0) else str(e.code)[:300]
+        raise
+    except BaseException as e:
+        err = f"{type(e).__name__}: {e}"[:300]
+        raise
+    finally:
+        if _RUN is not None:
+            _record(_RUN, list(argv if argv is not None else sys.argv[1:]), t0, err)
