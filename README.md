@@ -37,7 +37,7 @@ built on it, and the options were tuned on another sample (seed 2):
 
 | other parts | coverage |
 |---|---|
-| configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 78.6% of 9,758 faults (68.4% without the power-up check) |
+| configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 78.6% of 9,758 faults (68.4% without the power-up check); 89.6% with `--led` |
 | clock network (`fabtest clockcheck`) | 252 of 278 faults (the 26 left are in W_IO) |
 
 The configuration-logic figure counts every config bit as observed after each load (the LOAD
@@ -45,7 +45,11 @@ and PORT columns of `cfgtest/matrix.csv`); on a tester a wrong bit shows only th
 fabric test. Besides correct loads the test sends inputs with one wrong bit (sync words,
 bitbang control words, UART headers) that every port must refuse. The logic that loads the
 fabric reaches 93.6%; most of the rest is the UART's checksum and LED logic (26.5% of 1,562
-faults) and its hex mode (none of 438, see the findings).
+faults) and its hex mode (none of 438, see the findings). `cfgtest --led` adds a session for
+the checksum and the status LED: a UART load whose bytes add up to the checksum, a load
+without data, then the wait for the blink counter's top bit. It finds 95.1% of those faults
+and brings the configuration logic to 89.6%, for about 4.2 million more clocks (84 ms at
+50 MHz); it is off by default and not yet in the export.
 
 Per tile type against the defaults: LUT4AB 95.0% to 98.9%, RegFile 81.5% to 97.7%,
 top-level wiring 89.5% to 97.6%, RAM_IO 85.5% to 95.6%, DSP 95.7% to 98.2%; no part loses
@@ -231,8 +235,8 @@ counted as detections. The detailed history of the experiments is in the git log
   [FABulous issue 1298](https://github.com/FPGA-Research/FABulous/issues/1298), fixed in
   [FABulous PR 1301](https://github.com/FPGA-Research/FABulous/pull/1301). With that fix,
   `fabtest cfgtest` on a copy of the demo finds 83.8% of the configuration logic (9,770
-  faults) and 442 of the 450 hex-mode faults; the 8 left sit in redundant logic or are
-  masked by the command byte. The figures above stay with the demo's current UART.
+  faults) and 442 of the 450 hex-mode faults (94.6% with `--led`); the 8 left sit in
+  redundant logic or are masked by the command byte. The figures above stay with the demo's current UART.
 
 - After configuration FrameData keeps the last word written (`Frame_Data_Reg` is never
   cleared), and ConfigFSM addresses every frame explicitly, so the frame write order is
@@ -362,7 +366,7 @@ scripts/fabtest pack build/fabtest/<fabric> --run r1 --configs 8 --kinds mux,car
 scripts/fabtest clockcheck build/fabtest/<fabric> --run r1   # clock network, random power-up states
 scripts/fabtest export build/fabtest/<fabric> --run r1  # bitstreams, vectors, testbench, plan
 results/<fabric>/r1/export/tb/run_icarus.sh             # replay on the generated RTL
-scripts/fabtest cfgtest build/fabtest/<fabric> --run r1 # configuration logic, every fault
+scripts/fabtest cfgtest build/fabtest/<fabric> --run r1 # configuration logic, every fault (--led: + LED)
 scripts/fabtest export build/fabtest/<fabric> --run r1 --port-test   # + the config-port test
 scripts/fabtest bitgen-check build/fabtest/<fabric> --run r1 --only 0,1,2,3
 scripts/fabtest memtest build/fabtest/<fabric>          # BlockRAM storage and port logic (see Memory test)
