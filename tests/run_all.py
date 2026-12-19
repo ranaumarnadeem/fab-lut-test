@@ -9,6 +9,8 @@
                                       configs, Icarus replay (2 configs), R2 routing, the
                                       validation fabrics F1 / F2 end to end, `fabtest run` on the
                                       demo (2 configs), cfgtest on every fault; about 2 h
+  python3 tests/run_all.py --ci       the tests that need no FABulous project, no yosys and no
+                                      local data (CI on every push: .github/workflows/ci.yml)
   python3 tests/run_all.py NAME ...   only these (names below; r2_python: R2 without the
                                       native module)
 """
@@ -62,9 +64,15 @@ EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), abo
 }
 
 
+# no FABulous project, no yosys, no local data: numpy, pybind11, python-sat and a C compiler
+CI = ["vectors", "fgrade", "rfproto", "brproto", "sat", "oracle", "powerup", "guards", "stil"]
+
+
 def main() -> None:
     args = sys.argv[1:]
     tests = dict(QUICK, **FULL) if "--full" in args else dict(QUICK)
+    if "--ci" in args:
+        tests = {n: QUICK[n] for n in CI}
     names = [a for a in args if not a.startswith("--")]
     if names:
         allt = dict(QUICK, **FULL, **EXTRA)
