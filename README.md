@@ -37,21 +37,22 @@ built on it, and the options were tuned on another sample (seed 2):
 
 | other parts | coverage |
 |---|---|
-| configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 78.6% of 9,758 faults (68.4% without the power-up check); 89.6% with `--led` |
+| configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 78.8% of 9,758 faults (68.6% without the power-up check); 89.8% with `--led` |
 | clock network (`fabtest clockcheck`) | 252 of 278 faults (the 26 left are in W_IO) |
 
 The configuration-logic figure counts every config bit as observed after each load (the LOAD
 and PORT columns of `cfgtest/matrix.csv`); on a tester a wrong bit shows only through the
 fabric test. Besides correct loads the test sends inputs with one wrong bit (sync words,
-bitbang control words, UART headers) that every port must refuse. The logic that loads the
-fabric reaches 93.6%; most of the rest is the UART's checksum and LED logic (26.5% of 1,562
+bitbang control words, UART headers) that every port must refuse, and on each port a frame
+interrupted by a reset, whose rest must be ignored. The logic that loads the
+fabric reaches 93.9%; most of the rest is the UART's checksum and LED logic (26.2% of 1,562
 faults) and its hex mode (none of 438, see the findings). `cfgtest --led` adds a session for
 the checksum and the status LED: a UART load whose bytes add up to the checksum, a load
 without data, then the wait for the blink counter's top bit. It finds 95.1% of those faults
-and brings the configuration logic to 89.6%, for about 4.2 million more clocks (84 ms at
+and brings the configuration logic to 89.8%, for about 4.2 million more clocks (84 ms at
 50 MHz); it is off by default. `cfgtest --untestable` proves with SAT, every flip-flop free,
-which missed faults no input can show: 81 on the demo, so the run with `--led` finds 90.4% of
-the faults not proven untestable (95.4% with the UART hex fix). `export --port-test --led`
+which missed faults no input can show: 81 on the demo, so the run with `--led` finds 90.6% of
+the faults not proven untestable (95.6% with the UART hex fix). `export --port-test --led`
 writes the LED session as `ports/led.vec`, which
 passes the replay on the complete fabric RTL like the port test (`R n` lines in the port
 vectors: the line above holds for n more clocks).
@@ -239,8 +240,8 @@ counted as detections. The detailed history of the experiments is in the git log
   Binary mode works. Reported as
   [FABulous issue 1298](https://github.com/FPGA-Research/FABulous/issues/1298), fixed in
   [FABulous PR 1301](https://github.com/FPGA-Research/FABulous/pull/1301). With that fix,
-  `fabtest cfgtest` on a copy of the demo finds 83.8% of the configuration logic (9,770
-  faults) and 442 of the 450 hex-mode faults (94.6% with `--led`); the 8 left sit in
+  `fabtest cfgtest` on a copy of the demo finds 84.0% of the configuration logic (9,770
+  faults) and 442 of the 450 hex-mode faults (94.8% with `--led`); the 8 left sit in
   redundant logic or are masked by the command byte. The figures above stay with the demo's current UART.
 
 - After configuration FrameData keeps the last word written (`Frame_Data_Reg` is never
