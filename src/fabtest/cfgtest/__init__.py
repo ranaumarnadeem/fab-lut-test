@@ -35,7 +35,9 @@ The test, as the exported test program runs it:
            the port frames with their true data through bitbang and the UART in binary, at
            the fastest and the slowest bit rate its receiver takes, while the ports of lower
            priority carry other data; the UART in hex, its letters in both cases and, between
-           the bytes, characters it must ignore. Then the final config's fabric vectors
+           the bytes, characters it must ignore; then interrupted transfers: on each port a
+           frame of other data, with a reset halfway, whose rest must be ignored (the reset
+           of every register in the ports and ConfigFSM). Then the final config's fabric vectors
            (here: every CM bit at the end). The fabric pads are not driven in the session.
   led      (--led, off by default) a UART load in binary whose bytes add up to config_UART's
            TEST_FILE_CHECKSUM (ReceiveLED stays off), a second load without data (the LED
@@ -447,6 +449,48 @@ def wrong_uart(st: Stim, rate: int) -> int:
     return len(heads)
 
 
+def interrupted(st: Stim, frames: dict, rows: int, names: list[str], rate: int, timeout: int) -> int:
+    """On each port a frame of other data, with a reset halfway through it: what follows the
+    reset must be ignored (it has no sync word), so a register the reset misses writes it."""
+    ks = sorted(frames)
+    fr = frame_stream({ks[0]: frames[ks[0]]}, rows)
+    h = 2 + rows // 2   # sync, address and half the rows
+    st.parallel(fr[:h])
+    st.reset()
+    st.parallel(fr[h:])
+    n = 1
+    if "bitbang" in names:
+        bb = [x for x in frame_stream({ks[1]: frames[ks[1]]}, rows) if x is not None]
+        st.bitbang_word(0, 0)
+        for x in bb[:3]:
+            st.bitbang_word(x, BB_ON)
+        steps = list(bitbang_bits(bb[3], BB_ON))   # the fourth word: reset after half of it
+        for values, k in steps[:len(steps) // 2]:
+            st.clock(k, **values)
+        st.reset()
+        for values, k in steps[len(steps) // 2:]:
+            st.clock(k, **values)
+        for x in bb[4:]:
+            st.bitbang_word(x, BB_ON)
+        st.bitbang_word(0, BB_OFF)
+        st.clock(8, s_data=0, s_clk=0)
+        n += 1
+    if "uart" in names:
+        uw = [x for x in frame_stream({ks[2]: frames[ks[2]]}, rows) if x is not None]
+        by = [(x >> s) & 0xFF for x in uw for s in (24, 16, 8, 0)]
+        for b in (*UART_ID, 0x01, *by[:10]):
+            st.byte(b, rate)
+        for b in ([0] + [(by[10] >> k) & 1 for k in range(8)])[:5]:   # reset inside a byte
+            st.clock(rate, Rx=b)
+        st.reset()
+        st.clock(rate * 5, Rx=1)
+        for b in by[11:]:
+            st.byte(b, rate)
+        st.clock(timeout + 200, Rx=1)
+        n += 1
+    return n
+
+
 def port_frames(bits: list, ports, frames: dict, digits=()) -> dict:
     """Port -> frames it writes: from different columns, each the frame that adds the most
     data bits with a value (0, 1) the port's frames had not yet, seen in a used config bit;
@@ -579,6 +623,9 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, unused=(), 
         send(name, fr)
         written(fr)
         seq.append((name, f"{len(fr)} frames"))
+    if checks:
+        n = interrupted(st, inverted(pf["wrong"][:3]), rows_n, names, rate, timeout)
+        seq.append(("interrupted transfers", f"{n} ports"))
     for name in unused:   # sent with inverted data; the memory keeps the final config
         fr = inverted(pf[name])
         send(name, fr)

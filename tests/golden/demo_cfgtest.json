@@ -1,13 +1,13 @@
 {
  "any": {
-  "D": 6675,
+  "D": 6691,
   "P": 1087,
-  "U": 1996
+  "U": 1980
  },
  "best": {
-  "D": 7670,
+  "D": 7686,
   "P": 92,
-  "U": 1996
+  "U": 1980
  },
  "bits": "9e2c5991f87df1a751df2db2a2ac27aca04ee05b",
  "cfg_top": "fb9bce99c10db9bf51532b17c0a08b0824a41381",
@@ -62,13 +62,17 @@
    "2 frames"
   ],
   [
+   "interrupted transfers",
+   "3 ports"
+  ],
+  [
    "uarthex (not delivered: must not arrive)",
    "1 frames"
   ]
  ],
- "statuses": "7fb8e6c0af136d0ae6b67503f62e360c579ad2a8",
+ "statuses": "4423dd289d1a5b391b5bd3722f80907c9f0752b9",
  "steps": [
   36200,
-  2096694
+  2462468
  ]
 }
