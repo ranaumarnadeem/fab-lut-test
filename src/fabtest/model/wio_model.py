@@ -15,8 +15,8 @@ matrix holds ConfigBits[113:8] (sm_base 8), frames 0..3.
 
 BEL ops (tile-local nets): A_O <- A_O_top, A_I_top <- A_I, A_T_top <- NOT A_T,
 A_config_C_bit<k> <- config bit k (B: bit 4 + k). A_Q / B_Q (registered pad
-inputs, X until clocked) are never selected by the combinational flow
-(Q_SOURCES).
+inputs, X until clocked) are never selected (Q_SOURCES), except with route
+--opt wioreg, where the model has them as the pad of the edge before (op r).
 """
 from __future__ import annotations
 

@@ -101,6 +101,8 @@ def config_x(ff, data: dict, c: int, nl=None) -> dict:
                 memo[m] = label_c(m)
             elif op == "Q":
                 memo[m] = frozenset({f"BRAM {a[1][0]}"})
+            elif op == "r":   # W_IO A_Q / B_Q before the first edge
+                memo[m] = frozenset({f"W_IO register {m}"})
             elif op == "F" and not any(_isx(v[p]) for p in a[0][1:]):
                 memo[m] = frozenset({f"RegFile {ff.tn(a[1][0])}"})
             else:

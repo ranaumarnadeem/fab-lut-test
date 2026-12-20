@@ -30,6 +30,7 @@ QUICK = {
     "model": [T / "model" / "test_model_demo.py", "--quick"],
     "vectors": [T / "model" / "test_vectors.py"],
     "fgrade": [T / "model" / "test_fgrade.py"],
+    "wioreg": [T / "model" / "test_wioreg.py"],
     "rfproto": [T / "patterns" / "test_rfproto.py"],
     "brproto": [T / "patterns" / "test_brproto.py"],
     "stall": [T / "patterns" / "test_route_stall.py"],
@@ -65,7 +66,7 @@ EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), abo
 
 
 # no FABulous project, no yosys, no local data: numpy, pybind11, python-sat and a C compiler
-CI = ["vectors", "fgrade", "rfproto", "brproto", "sat", "oracle", "powerup", "guards", "stil"]
+CI = ["vectors", "fgrade", "wioreg", "rfproto", "brproto", "sat", "oracle", "powerup", "guards", "stil"]
 
 
 def main() -> None:

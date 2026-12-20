@@ -496,7 +496,7 @@ def evaluate(arr, ops: list, loop: set, L: Lanes, flip: dict, base=None, cone=No
         if cone is not None and n not in cone:
             continue
         x = 0
-        if op == "b":
+        if op == "b" or op == "r":   # r: W_IO register, the pad itself (two-valued grade)
             r = v[a]
             x = xm.get(a, 0)
         elif op == "M":

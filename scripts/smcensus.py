@@ -451,7 +451,7 @@ def _reach(ops, ff, luts, bel: bool) -> set:
     br = getattr(ff, "bram_pins", {})
     pred = {}
     for n, op, a in ops:
-        if op in ("b", "n"):
+        if op in ("b", "n", "r"):
             d = [a]
         elif op in ("x", "m", "s"):
             d = list(a)

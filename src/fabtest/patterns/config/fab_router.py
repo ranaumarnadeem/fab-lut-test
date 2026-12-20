@@ -161,6 +161,8 @@ class Graph:
     def __init__(self, arr: fabric.Array, carry: bool = False, ensr: bool = False, dsppass=None):
         global _ARR
         _ARR = self.arr = arr
+        if hasattr(arr, "io_tiles"):   # --opt wioreg: W_IO A_Q / B_Q selectable (fabric.Array.wq)
+            arr.wq = bool(int(opt("wioreg")))
         self.dsppass = bool(int(opt("dsppass"))) if dsppass is None else dsppass
         self.kinds = {"carry": carry, "ensr": ensr}   # lutmodes.graph_for: the same graph without dsppass
         cn = arr.canon
@@ -185,6 +187,8 @@ class Graph:
         for t in arr.io_tiles:   # W_IO BELs: pad in -> A_O, A_I / A_T -> pad out
             for p in "AB":
                 edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_O"), 0.0)
+                if getattr(arr, "wq", False):   # the registered pad input, one edge later
+                    edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_Q"), 0.0)
                 edge(cn(t, f"{p}_I"), cn(t, f"{p}_I_top"), 0.0)
                 edge(cn(t, f"{p}_T"), cn(t, f"{p}_T_top"), 0.0)
         for t in getattr(arr, "other_tiles", []):   # full fabric: other tile types
@@ -766,6 +770,8 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
     sels = sels_of(g, cfg.sel)
     for t in g.arr.io_tiles:
         sels[t]["__cbits"] = CBITS_PATTERN[bias % len(CBITS_PATTERN)]
+        if getattr(g.arr, "wq", False):   # --opt wioreg: A_Q / B_Q modelled (fabric.Array.ops, op r)
+            sels[t]["__wq"] = 1
     for t, c in getattr(cfg, "lut_const", {}).items():   # before the loop check: constants
         sels[t]["__lut"] = dict(c)
     for t, xs in getattr(cfg, "lut_ci", {}).items():     # carry-mode LUTs (fabtest pack)

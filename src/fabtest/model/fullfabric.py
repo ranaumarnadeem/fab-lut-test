@@ -207,6 +207,9 @@ class FullFabric(fabric.Array):
         self.invec["XU"] = 0   # undriven inputs (tainted: never selected, never observed)
         self.rf_pins = self._rf_pins()
         self.bram_pins = self._bram_pins() if bram else {}
+        # route --opt wioreg (Array.wq): the W_IO A_Q / B_Q known (op r), the rest as tainted;
+        # x_seeds, rings and x_muxes stay those of the default (the second call)
+        self.tainted_wq = self._taint(wq=True)
         self.tainted = self._taint()
         self.route_max_pop = 3000   # fab_router: cap the Dijkstra exploration per route
         self.route_max_reach = 10000  # and the incremental loop check (exact check per config)
@@ -274,7 +277,7 @@ class FullFabric(fabric.Array):
         c[t] = {pin[f"Q{k}"]: ("M", (ins, k)) for k in range(20)}
         return c[t]
 
-    def _taint(self) -> set:
+    def _taint(self, wq: bool = False) -> set:
         """Nets that carry an unknown value whatever the selects: the BEL outputs of the
         unmodelled tile types (registers X at power-up) and the W_IO registered pad
         inputs, and every net they reach through fixed wiring (direct wires,
@@ -295,7 +298,8 @@ class FullFabric(fabric.Array):
                 edge(self.canon(t, i), self.canon(t, o))
         seeds = [self.canon(t, n) for t in self.other_tiles for n in self.gen[self.types[t]].bel_out
                  if n not in self.bel_ops(t)]
-        seeds += [self.canon(t, q) for t in self.io_tiles for q in wm.Q_SOURCES]
+        if not wq:
+            seeds += [self.canon(t, q) for t in self.io_tiles for q in wm.Q_SOURCES]
         # the seeds ops() models as ("c", 0): X in the three-valued model (seq_expected), never a 0
         self.x_seeds = set(seeds)
         if any(v is None for v in self.in_drv.values()):
