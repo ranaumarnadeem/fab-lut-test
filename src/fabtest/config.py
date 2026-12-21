@@ -38,6 +38,7 @@ top of the configs of the passes before it:
   [[pass]]
   configs = 96
   chains = 2
+  [pass.opts]             # optional: this pass's options over [opts] (e.g. en = 1)
 
 A pass with `tail` is a tail step (fabtest tail): `configs` more configs in rounds, built on
 a drop-mode fault simulation of its own sample, which must not be the report's
@@ -183,12 +184,18 @@ def suite(name: str) -> dict:
                 raise SystemExit(f"fabtest: {p}: pass 0: a tail step needs configs before it")
             out.append(_tail_pass(p, i, ps))
             continue
-        extra = set(ps) - {"configs", "chains"}
+        extra = set(ps) - {"configs", "chains", "opts"}
         chains = ps.get("chains", 2)
         if extra or type(ps.get("configs")) is not int or ps["configs"] < 1 or \
                 type(chains) is not int or chains < 1:
-            raise SystemExit(f"fabtest: {p}: pass {i}: configs and chains (ints >= 1) only, or a tail step")
-        out.append({"configs": ps["configs"], "chains": chains, **copy.deepcopy(ropt)})
+            raise SystemExit(f"fabtest: {p}: pass {i}: configs, chains (ints >= 1) and opts only, or a tail step")
+        po = ps.get("opts", {})
+        if not isinstance(po, dict) or any(type(v) is not int for v in po.values()):
+            raise SystemExit(f"fabtest: {p}: pass {i}: [pass.opts]: integer values only")
+        q = copy.deepcopy(ropt)
+        if po:   # the pass's own options over the suite's [opts]
+            q["opts"] = {**q.get("opts", {}), **po}
+        out.append({"configs": ps["configs"], "chains": chains, **q})
     return {"name": d.get("name", p.stem), "passes": out}
 
 

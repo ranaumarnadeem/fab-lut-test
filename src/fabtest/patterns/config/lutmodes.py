@@ -18,6 +18,10 @@
               enoff=K: the EN configs K earlier in each period (off the carry configs).
               enfix=1: the EN tree routes with the BlockRAM far-route cap (BRAM_MAX_POP)
               instead of the route cap (on F4 the route cap leaves 4-6 of 15 tiles unreached).
+              enrot=1: the tree enters each tile through a J_EN_BEG0 leg rotated by the EN
+              config and the tile (the 8:1 mux's legs are otherwise those of the nearest route,
+              so most legs are never selected with EN routed); a leg it cannot reach falls back
+              to the nearest route.
               enpads=N: the helper takes 1 to enk other pads from the first N of the rotation,
               skipping a pad it cannot reach (default: exactly the first enk, and one pad it
               cannot reach drops the EN tree of the config: on the demo 1 of the 6 EN configs
@@ -409,6 +413,28 @@ def en_helper(cfg, bias: int) -> bool:
     return False
 
 
+def _en_leg(cfg, src: str, t) -> bool:
+    """enrot: route src (wires only) to the source of the tile's J_EN_BEG0 leg rotated by the
+    EN config and the tile, and select that leg. False (nothing kept) when the leg's source
+    is a constant, forbidden or not reachable, or the mux is taken."""
+    from fabtest.patterns.config import fab_router as fr
+    g = cfg.g
+    jm = (t, "J_EN_BEG0")
+    if jm not in g.pos or jm in cfg.sel:
+        return False
+    n = len(fr.MM(jm).inputs)
+    p = max(1, int(_opt("en")))
+    k = (cfg.bias // p + 3 * t[0] + 5 * t[1]) % n
+    s = g.src(jm, k)
+    if s is None or g.forbidden(jm, k):
+        return False
+    before = set(cfg.sel)
+    if (s == src or fr.route_to(cfg, src, {s}, True)) and cfg.assign(jm, k):
+        return True
+    fr._undo(cfg, before)
+    return False
+
+
 def en_tree(cfg) -> tuple[int, int]:
     """Route cfg.en_src to J_EN_END0 of every LUT4AB tile (wires only, nearest first) and select
     it (code 1) on the tile's eight EN muxes; a tile it does not reach keeps EN = VCC. The
@@ -429,7 +455,7 @@ def en_tree(cfg) -> tuple[int, int]:
         if tgt is None:
             continue
         before = set(cfg.sel)
-        if not fr.route_to(cfg, src, {tgt}, True):
+        if not (int(_opt("enrot")) and _en_leg(cfg, src, t)) and not fr.route_to(cfg, src, {tgt}, True):
             miss += 1
             continue
         for i in ens:
