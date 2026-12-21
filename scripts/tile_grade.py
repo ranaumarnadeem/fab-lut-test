@@ -5,6 +5,11 @@ Writes <out>.csv (id, path, polarity, status: D detected by some config, P / U o
 first detecting config) for a paired comparison of two runs.
 
   python3 scripts/tile_grade.py <work dir> <run dir> --type W_IO [--jobs 8] [--out file]
+                                [--only prior.csv] [--from N]
+
+--only prior.csv: only the faults another grade left undetected (status other than D);
+--from N: only the run's configs from index N (e.g. the configs an extension added to the
+run that prior.csv graded).
 """
 import csv
 import json
@@ -31,6 +36,10 @@ t0 = time.time()
 pat = re.compile(rf"^Tile_X\d+Y\d+_{re.escape(TYPE)}\.")
 with (W / "synth" / "faults.csv").open() as fh:
     faults = [r for r in csv.DictReader(fh) if pat.match(r["path"])]
+if arg("--only"):
+    with open(arg("--only")) as fh:
+        left = {r["id"] for r in csv.DictReader(fh) if r["status"] != "D"}
+    faults = [f for f in faults if f["id"] in left]
 print(len(faults), f"faults in the {TYPE} tiles", flush=True)
 nl = fastsim.Netlist("fabtest", W / "synth" / "netlist.json")
 s = specmod.load(W)
@@ -39,6 +48,7 @@ data = json.loads((RUN / "configs.json").read_text())
 fs = RUN / "faultsim" / "configs.json"
 idx = [int(n[2:]) for n in json.loads(fs.read_text())["kept"]] if fs.exists() else \
     list(range(len(data["configs"])))
+idx = [i for i in idx if i >= int(arg("--from", 0))]
 best = {f["id"]: ("U", "") for f in faults}
 rank = {"D": 2, "P": 1}
 for b in range(0, len(idx), 8):

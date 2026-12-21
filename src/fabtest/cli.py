@@ -13,7 +13,7 @@ compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport, memtest).
   python3 -m fabtest report <work dir> [--run NAME]
   python3 -m fabtest powerup <work dir> [--run NAME] [--sample 400] [--max-u 10]
   python3 -m fabtest untestable <work dir> [--run NAME] [--jobs N]
-  python3 -m fabtest clockcheck <work dir> [--run NAME] [--states 4] [--configs 8]
+  python3 -m fabtest clockcheck <work dir> [--run NAME] [--states 4] [--configs 8] [--from 0]
   python3 -m fabtest compact <work dir> [--run NAME] [--target 99 | --configs N] [--to NAME] [--by items]
       [--opt fgrade=1]
   python3 -m fabtest pack <work dir> [--run NAME] [--configs 8] [--types LUT4AB,DSP_top] [--to NAME] [--solver cpsat|greedy]
@@ -231,7 +231,7 @@ def cmd_untestable(a) -> None:
 def cmd_clockcheck(a) -> None:
     from fabtest import pipeline, spec
     w = _work(a.work)
-    print(pipeline.clockcheck(spec.load(w), w, _run(a, w), a.states, a.configs), end="")
+    print(pipeline.clockcheck(spec.load(w), w, _run(a, w), a.states, a.configs, start=a.start), end="")
 
 
 def cmd_compact(a) -> None:
@@ -428,7 +428,8 @@ def main(argv=None) -> None:
     p.add_argument("work")
     p.add_argument("--run", help="run name (default: the latest run)")
     p.add_argument("--states", type=int, default=4, help="random power-up states per fault")
-    p.add_argument("--configs", type=int, default=8, help="the run's first N configs")
+    p.add_argument("--configs", type=int, default=8, help="N of the run's configs (default: the first 8)")
+    p.add_argument("--from", dest="start", type=int, default=0, help="the first config index (default 0)")
     p = sub.add_parser("compact", help="fewer configs: greedy set cover of the fault simulation")
     p.add_argument("work")
     p.add_argument("--run", help="run name (default: the latest run)")

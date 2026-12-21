@@ -1116,8 +1116,10 @@ def clock_nets(nl) -> set:
     return out
 
 
-def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8, seed: int = 4) -> str:
-    """Every fault of the clock network (clock_nets) in the run's first n_configs configs,
+def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8, seed: int = 4,
+               start: int = 0) -> str:
+    """Every fault of the clock network (clock_nets) in n_configs of the run's configs from
+    index start (default the first),
     each with `states` random power-up states of the fabric's flops (Tile_* storage, not the
     latches) that no config possibly writes in the faulty run (the others start each config
     with what the one before left: X): a stuck clock freezes the flops after it, which the
@@ -1132,7 +1134,7 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     cn = clock_nets(nl)
     faults = [f for f in csv.DictReader((work / "synth" / "faults.csv").open()) if nl.net_bit.get(f["net"]) in cn]
     n_all = len(json.loads((run / "configs.json").read_text())["configs"])
-    stims = _stims(spec, run / "configs.json", only=list(range(min(n_configs, n_all))))
+    stims = _stims(spec, run / "configs.json", only=list(range(min(start, n_all), min(start + n_configs, n_all))))
     pu = pu_mod.PowerUp(nl, stims, netlist, limit_factor=200)
     flops = [k for k in range(len(nl.store)) if not nl.store_is_latch[k] and nl.store_names[k].startswith("Tile_")]
     rnd = random.Random(seed)
@@ -1163,7 +1165,7 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
         by[typ][1] += int(d)
     from fabtest import synth
     atomic_write_text(run / "clock.json", json.dumps({
-        "faults": len(faults), "detected": int(every.sum()), "states": states, "configs": len(stims),
+        "faults": len(faults), "detected": int(every.sum()), "states": states, "configs": len(stims), "start": start,
         "configs_sha": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
         "netlist": synth.netlist_key(work), "kernel": fastsim.kernel_key(),
         "by_tile": {k: v for k, v in sorted(by.items())},
