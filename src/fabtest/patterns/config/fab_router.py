@@ -644,8 +644,19 @@ def sels_of(g: Graph, sel: dict) -> dict:
     return out
 
 
+TIMES: list = []   # route_all: seconds per phase of every config built (pipeline: route_times.json)
+_PHASE: dict = {}  # build_config: the phases of the config being built
+
+
+def _phase(name: str, t0: float) -> float:
+    t = time.perf_counter()
+    _PHASE[name] = _PHASE.get(name, 0.0) + t - t0
+    return t
+
+
 def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) -> dict:
     g0 = g
+    tp = time.perf_counter()
     if OPTS:   # --opt carry: the carry graph in the carry configs (lutmodes)
         g = lutmodes.graph_for(g, bias)
     if g is not g0 and (opt("novel") or opt("fillnovel") or opt("order") or opt("reobs")):
@@ -663,6 +674,7 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
     if OPTS and seed is not None:   # --opt carrylate=2: carry setup late if early cost pin routes
         cfg, rep = lutmodes.carry_auto(cfg, g.last_seed, seed, bias)
         g0.last_seed = g.last_seed = rep
+    tp = _phase("backbone", tp)
 
     def work(i):
         return sum(len(open_work.get((*i, k), ())) for k in range(MM(i).fan_in))
@@ -701,7 +713,9 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
     if opt("rlog"):   # observe.py route log: the free muxes the fill gets, observed ones among them
         free = [i for i in g.real if i not in cfg.sel]
         nfree, nfree_obs = len(free), sum(1 for i in free if cfg.obs_has(g.net_of[i]))
+    tp = _phase("covers", tp)
     sels = fill(g, cfg, open_work, bias)
+    _phase("fill", tp)
     if opt("order") or opt("rlog") or opt("reobs"):   # observe.py: after the fill, whose codes observe more
         from fabtest.patterns.config import observe
         if opt("rlog"):
@@ -1965,6 +1979,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
         print(f"  {len(prior)} prior configs: {sum(len(v) for v in open_work.values())} of {total} items open",
               flush=True)
     configs, log, stall = [], [], 0
+    TIMES.clear()
     # configs in a row without gain that end the route: 3, or a whole period of the config
     # kinds (every P-th config a carry, EN, m8, .. config), so that each kind has had its try
     stall_max = max([3] + [int(opt(k)) for k in KIND_OPTS])
@@ -1973,6 +1988,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
         return route_state(arr, hist)
     while len(configs) < max_configs and any(open_work.values()):
         t0 = time.time()
+        _PHASE.clear()
         scores = None
         b = idx0 + len(configs) + RETRY_STEP * stall
         if int(opt("bestof")) > 1:   # observe.py: the best of K candidates
@@ -1980,7 +1996,9 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
             sels, shown, scores = observe.best_of(g, arr, open_work, hist, b, seed, int(opt("bestof")))
         else:
             sels = build_config(g, open_work, hist, b, seed)
+            tp = time.perf_counter()
             shown = grade_as_driven(arr, sels)   # the reset pulse, the BlockRAM init values
+            _phase("grade", tp)
         for t, o in g.ids:
             k = sels[t].get(o, 0) if arr.MT(t)[o].model != "direct" else 0
             key = (t, o, k)
@@ -1991,6 +2009,8 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
             if key in open_work:
                 gained += _take(open_work, key, items, seen)
         left = sum(len(v) for v in open_work.values())
+        TIMES.append({"index": idx0 + len(configs), "kept": gained > 0, "seconds": round(time.time() - t0, 2),
+                      **{k: round(v, 2) for k, v in _PHASE.items()}})
         if verbose:
             print(f"  config {len(configs):2d}: +{gained} items, {left} of {total} open "
                   f"({time.time() - t0:.0f} s)", flush=True)

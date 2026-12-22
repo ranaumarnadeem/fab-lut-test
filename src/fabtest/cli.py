@@ -120,17 +120,19 @@ _RUN: Path | None = None   # the run a command worked on: main() records it in r
 def _record(run: Path, argv: list[str], t0: float, error: str | None) -> None:
     """Append this command to <run>/run.json: what was run, when, how long, with what."""
     import json
+    import resource
     import sys
     import time
     from fabtest.util import atomic_write_json
     from fabtest import synth
     f = run / "run.json"
+    rss = max(resource.getrusage(w).ru_maxrss for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))   # KB
     try:
         hist = json.loads(f.read_text()) if f.exists() else []
     except ValueError:
         hist = []
     hist.append({"command": "fabtest " + " ".join(argv), "start": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
-                 "seconds": round(time.time() - t0, 1), "result": error or "ok", "fabtest": _version(),
+                 "seconds": round(time.time() - t0, 1), "max_rss_mb": rss // 1024, "result": error or "ok", "fabtest": _version(),
                  "python": sys.version.split()[0],
                  **({"yosys": synth._YOSYS_VERSION} if synth._YOSYS_VERSION else {})})
     if run.exists():
