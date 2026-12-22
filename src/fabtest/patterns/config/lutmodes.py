@@ -873,19 +873,6 @@ def dsp_xdrop(arr, sels: dict, bias: int, after: int, rounds: int = 4) -> bool:
     return dropped
 
 
-def _reaches(deps: dict, out: str) -> bool:
-    """out depends on itself (a combinational loop through out)."""
-    seen, stack = set(), list(deps.get(out, ()))
-    while stack:
-        q = stack.pop()
-        if q == out:
-            return True
-        if q not in seen:
-            seen.add(q)
-            stack.extend(deps.get(q, ()))
-    return False
-
-
 # ---------------------------------------------------------------- SR = GND on some LUTs
 
 def sr_mix(cfg, bias: int) -> int:

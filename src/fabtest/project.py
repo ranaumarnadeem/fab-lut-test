@@ -22,7 +22,8 @@ from pathlib import Path
 from fabtest.paths import REPO as ROOT  # noqa: E402
 from fabtest.paths import ext_tool  # noqa: E402
 from fabtest.util import atomic_write_json, atomic_write_text  # noqa: E402
-IGNORE = shutil.ignore_patterns(".git", "*.json", "__pycache__", "*.vcd", "*.fst")
+# macro/: the hardened tiles and fabric (GDS, gate-level netlists), not read by fabtest
+IGNORE = shutil.ignore_patterns(".git", "*.json", "__pycache__", "*.vcd", "*.fst", "macro")
 
 
 def fabulous_python() -> str:
@@ -41,7 +42,8 @@ def project_hash(proj: Path) -> str:
     """Hash of the files fabtest reads: fabric.csv, Tile/ and Fabric/ sources."""
     h = hashlib.sha1()
     files = [proj / "fabric.csv"] + sorted(p for d in ("Tile", "Fabric") for p in (proj / d).rglob("*")
-                                           if p.is_file() and p.suffix in (".csv", ".v", ".list", ".sv"))
+                                           if p.is_file() and p.suffix in (".csv", ".v", ".list", ".sv")
+                                           and "macro" not in p.relative_to(proj).parts)
     for f in files:
         if f.exists():
             h.update(str(f.relative_to(proj)).encode())

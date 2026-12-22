@@ -10,9 +10,9 @@ Per config: one fault-free kernel run (W = 1) over the load rows with the net du
 configuration latches' values after the load and the flops clocked during it (their D / E
 fan-in then joins the configuration path). A latch is a constant of the config when its
 enable is constant 0 given the other constant latches (fixpoint). prune.c propagates the
-constants and classifies the faults; the fault-free status comes from lane 0 of the fault
-batches (run_one). A fault in the fan-in of a latch E / D or a flop clock is always
-simulated (it can change what is loaded).
+constants and classifies the faults; a pruned fault is U, since it cannot change a sampled
+output (pipeline._drop_group_pruned). A fault in the fan-in of a latch E / D or a flop
+clock is always simulated (it can change what is loaded).
 
 Checked against stored statuses with results/s4/prunecheck.py (exp/speed); every build with
 pruning on can re-simulate a seeded share of the pruned pairs (FABTEST_PRUNE_CANARY, per mille).
@@ -174,12 +174,3 @@ def classify(nl, st, items: list[tuple[int, int]], limit_factor: int, ncfg: int)
     cls = np.zeros(max(1, len(items)), dtype=np.uint8)
     _call(nl, S, val, kmask, outs, fnet, fpol, cls[:len(items)] if items else cls[:0])
     return cls[:len(items)]
-
-
-def run_one(eng, batch: list[tuple[int, int]], ci: int) -> tuple[list[str], str]:
-    """fastsim.Engine.run_one, also returning the status of every pruned pair of this
-    config: U. A pruned fault cannot change a sampled output, and P needs an X where the
-    fault-free output is a definite value (REVIEW 1.4)."""
-    return eng.run_one(batch, ci), "U"
-
-
