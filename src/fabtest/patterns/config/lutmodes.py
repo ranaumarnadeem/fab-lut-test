@@ -311,7 +311,7 @@ def carry_setup(cfg, bias: int, late: bool = False) -> None:
     kk = max(1, int(_opt("carryk", 2)))
     rot = bias // max(1, int(_opt("carry")))
     want = {k for k, d in depth.items() if 0 < d < _cap() and (d + rot) % kk == 0}
-    before = set(cfg.sel)
+    before = cfg.sel.mark()
     stopped, failed = set(), set()
     sv = rot % 2 if int(_opt("carrysv")) else 0   # carrysv=1: stopper value 0 / 1 alternating
     for r in sorted({root[k] for k in want}):
@@ -324,7 +324,7 @@ def carry_setup(cfg, bias: int, late: bool = False) -> None:
             failed.add(r)
     ci = {k for k in want if (root[k] in stopped or depth[k] >= fr.CI_MIN_DEPTH)
           and k[1] not in cfg.lut_const.get(k[0], {})}
-    cfg.t2_pin = set(cfg.sel) - before
+    cfg.t2_pin = cfg.sel.since(before)
     cuts = set()
     for k, (a, b) in g.ci_nodes.items():
         cuts.add(a if k in ci else b)
@@ -380,14 +380,14 @@ def en_helper(cfg, bias: int) -> bool:
     srcs = [cfg.sr_pad] + others[:ntry]   # the pads no route reaches
     from fabtest.model import wio_model as wm
     py = arr.io_tiles[arr.border_in.index(cfg.sr_pad) // len(wm.PADS_IN)][1]
-    before0 = set(cfg.sel)
+    before0 = cfg.sel.mark()
     # helper tiles: the westmost LUT4AB tiles near the reset pad's row (the pads are west)
     cand = sorted(arr.lut_tiles, key=lambda t: (t[0], abs(t[1] - py), t[1]))[:3]
     # sources per helper LUT: the reset pad and nk others; with enpads a second pass takes a
     # LUT with fewer others (at least 1) when no LUT gets all nk
     for need in ([nk + 1, 2] if ntry > nk and nk > 1 else [nk + 1]):
         for t, x in fr._free_luts(cfg, fr._rot(cand, bias), bias):
-            before = set(cfg.sel)
+            before = cfg.sel.mark()
             n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
             pins = [arr.canon(t, f"L{x}_I{i}") for i in range(4)]
             ok = True
@@ -409,7 +409,7 @@ def en_helper(cfg, bias: int) -> bool:
                 cfg.lut_const.setdefault(t, {})[x] = {"tt": OR_TT}
                 cfg.en_src = arr.canon(t, f"L{x}_O")
                 cfg.en_lut = (t, x)
-                cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
+                cfg.pinned = set(getattr(cfg, "pinned", ())) | (cfg.sel.since(before0))
                 return True
             fr._undo(cfg, before)
             fr._drop_consts(cfg, n_before)
@@ -432,7 +432,7 @@ def _en_leg(cfg, src: str, t) -> bool:
     s = g.src(jm, k)
     if s is None or g.forbidden(jm, k):
         return False
-    before = set(cfg.sel)
+    before = cfg.sel.mark()
     if (s == src or fr.route_to(cfg, src, {s}, True)) and cfg.assign(jm, k):
         return True
     fr._undo(cfg, before)
@@ -447,7 +447,7 @@ def en_tree(cfg) -> tuple[int, int]:
     arr, g = cfg.g.arr, cfg.g
     src = cfg.en_src
     t0 = cfg.en_lut[0]
-    before0 = set(cfg.sel)
+    before0 = cfg.sel.mark()
     got = miss = 0
     cap = g.max_pop
     if int(_opt("enfix")):   # the far-route cap of the BlockRAM pins (as T4's srfix for the SR tree)
@@ -458,7 +458,7 @@ def en_tree(cfg) -> tuple[int, int]:
         tgt = g.src(ens[0], 1) if ens[0] in g.pos else None   # J_EN_END0 (code 0: VCC)
         if tgt is None:
             continue
-        before = set(cfg.sel)
+        before = cfg.sel.mark()
         if not (int(_opt("enrot")) and _en_leg(cfg, src, t)) and not fr.route_to(cfg, src, {tgt}, True):
             miss += 1
             continue
@@ -476,7 +476,7 @@ def en_tree(cfg) -> tuple[int, int]:
         fr._undo(cfg, before)
         miss += 1
     g.max_pop = cap
-    cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
+    cfg.pinned = set(getattr(cfg, "pinned", ())) | (cfg.sel.since(before0))
     return got, miss
 
 
@@ -614,7 +614,7 @@ def dsp_clr(cfg, bias: int) -> int:
     ntry = max(1, int(_opt("dspclrtry", 4)))
     npad = max(1, int(_opt("dspclrpads", 3)))
     pads = [x for x in arr.border_in if x != getattr(cfg, "sr_pad", None)]
-    before0 = set(cfg.sel)
+    before0 = cfg.sel.mark()
     got = 0
     cap = g.max_pop
     g.max_pop = fr.BRAM_MAX_POP   # the far-route cap of the BlockRAM pins (as enfix)
@@ -628,7 +628,7 @@ def dsp_clr(cfg, bias: int) -> int:
         start = (r0 + 5 * n) % len(ks)
         for j in range(min(ntry, len(ks))):
             k = ks[(start + j) % len(ks)]
-            before = set(cfg.sel)
+            before = cfg.sel.mark()
             if not any(fr.route_to(cfg, pad, {g.src(i, k)}, True) for pad in fr._rot(pads, bias + n)[:npad]):
                 continue
             old = cfg.sel[i] if i in cfg.sel else None
@@ -641,7 +641,7 @@ def dsp_clr(cfg, bias: int) -> int:
             if old is not None:
                 cfg.sel[i] = old
     g.max_pop = cap
-    cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
+    cfg.pinned = set(getattr(cfg, "pinned", ())) | (cfg.sel.since(before0))
     return got
 
 

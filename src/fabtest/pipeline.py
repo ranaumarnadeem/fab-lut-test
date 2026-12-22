@@ -340,6 +340,21 @@ def _retire(fdir: Path, why: str) -> Path | None:
     return dest
 
 
+def sample_faults(work: Path, sample: int, seed: int) -> tuple[int, list[int], dict[int, dict]]:
+    """The fault list's length, the sampled indices (sample 0: all) and {index: fault} of those
+    only: a large fabric's whole list as dicts takes gigabytes."""
+    p = work / "synth" / "faults.csv"
+    with p.open(newline="") as fh:
+        of = sum(1 for _ in csv.reader(fh)) - 1
+    n = min(sample, of) if sample else of
+    smp = sorted(random.Random(seed).sample(range(of), n)) if n < of else list(range(n))
+    want = set(smp)
+    with p.open(newline="") as fh:
+        r = csv.reader(fh)
+        head = next(r)
+        return of, smp, {j: dict(zip(head, row)) for j, row in enumerate(r) if j in want}
+
+
 def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chunk: int = 2000, jobs: int = 4,
              force: bool = False, drop: bool = False, ff=None, nl=None) -> Path:
     """Sampled fault simulation of every config that passes the fault-free check. A chunk
@@ -354,10 +369,9 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
     if faultsim_done(work, run, sample, seed, chunk, drop):
         print(f"fabtest faultsim: {fdir} is up to date")
         return fdir
-    with (work / "synth" / "faults.csv").open() as fh:
-        faults = list(csv.DictReader(fh))
-    n = min(sample, len(faults)) if sample else len(faults)
-    meta = {"seed": seed, "n": n, "of": len(faults), "chunk": chunk,
+    of, smp, faults = sample_faults(work, sample, seed)
+    n = len(smp)
+    meta = {"seed": seed, "n": n, "of": of, "chunk": chunk,
             **_inputs_meta(work, run, spec.cfg["vectors"]["random"]), **({"drop": True} if drop else {})}
     if drop:
         meta["cfg_shas"] = cfg_shas(json.loads((run / "configs.json").read_text()))
@@ -374,7 +388,6 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
             _retire(fdir, why[1])
     atomic_write_json(old, meta)
     if drop:
-        smp = sorted(random.Random(seed).sample(range(len(faults)), n)) if n < len(faults) else list(range(n))
         return _faultsim_drop(spec, work, run, meta, faults, smp, jobs, ff=ff, nl=nl)
     stims = _stims(spec, run / "configs.json", jobs=jobs)
     nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
@@ -391,7 +404,6 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
         raise SystemExit("fabtest faultsim: no config passes the fault-free check (see above)")
     atomic_write_json(fdir / "configs.json", {"kept": [s.name for s in keep],
                                               "left_out": [s.name for s in stims if s not in keep]})
-    smp = sorted(random.Random(seed).sample(range(len(faults)), n)) if n < len(faults) else list(range(n))
     names = [s.name for s in keep]
     for i in range(0, n, chunk):
         path = fdir / f"chunk_{i // chunk:04d}.csv"
@@ -412,7 +424,7 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
 BATCH = 64 * 8 - 1   # faults per kernel batch (fastsim.run_faults, W = 8)
 
 
-def _prior_cols(fdir: Path, meta: dict, faults: list, smp: list) -> list[dict]:
+def _prior_cols(fdir: Path, meta: dict, faults: dict, smp: list) -> list[dict]:
     """Append (drop mode): the columns the run's chunks already hold, when faultsim/
     configs.json names them by cfg_shas and those are a prefix of meta's; [] otherwise.
     Read per chunk by column name (a chunk rewritten by an append that was killed has more
@@ -444,7 +456,7 @@ def _prior_cols(fdir: Path, meta: dict, faults: list, smp: list) -> list[dict]:
              "status": None if nm in left else "".join(st[nm])} for nm in names]
 
 
-def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: list, jobs: int,
+def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: dict, smp: list, jobs: int,
                    ff=None, nl=None) -> Path:
     """Fault simulation with fault dropping, config-major: per config (in order) its stimulus
     and the fault-free check as in full mode, then only the sampled faults that no earlier
@@ -559,13 +571,12 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: l
 
 
 def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -> tuple[dict, list]:
-    """_drop_group, with FABTEST_PRUNE=1 (sim/fsim2/prune.py) when the faults fill at least two
+    """_drop_group, pruned (sim/fsim2/prune.py; FABTEST_PRUNE=0: not) when the faults fill at least two
     kernel batches: per config of the group, the pairs that cannot change a sampled output take
     the fault-free lane's status and are not simulated; each config gets its own fault list.
     FABTEST_PRUNE_CANARY=N (per mille, default 10) of them are simulated anyway and must give
-    that status (else the run stops). The classifying runs (W = 1 over the load, net dump: a
-    global of the kernel) run one at a time; the fault batches of classified configs run
-    meanwhile and give the fault-free lane's status."""
+    that status (else the run stops). The fault batches of the classified configs run while
+    the next ones are classified (W = 1 over the load)."""
     from concurrent.futures import ThreadPoolExecutor
     import numpy as np
     from fabtest.sim.fsim2 import prune
@@ -575,7 +586,7 @@ def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -
     items = [(nl.net_bit[f["net"]], int(f["polarity"])) for f in fl]
     observed = {nl.port_bits[n] for st in stims for n in st.out_names}
     per = int(os.environ.get("FABTEST_PRUNE_CANARY", "10") or 0)
-    W = 8
+    W = fastsim.lane_words(len(fl), len(stims), jobs)
     eng = fastsim.Engine(nl, stims, W, limit_factor=LIMIT_FACTOR)
     prune._lib()
     prune._static(nl)
@@ -584,7 +595,7 @@ def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -
     def run(ci, batch):
         return eng.run_one([items[k] for k in batch], ci)
 
-    def plan(ci):   # classify config ci (one at a time: px)
+    def plan(ci):   # classify config ci
         st = stims[ci]
         ncfg = int(np.asarray(st.rows).shape[0]) - 3 * ff.NS
         cls = prune.classify(nl, st, items, LIMIT_FACTOR, ncfg)
@@ -599,7 +610,7 @@ def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -
         return bl
 
     try:
-        with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex, ThreadPoolExecutor(max_workers=1) as px:
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex, ThreadPoolExecutor(max_workers=max(1, jobs // 4)) as px:
             futs = []
             for ci, bl in zip(range(len(stims)), px.map(plan, range(len(stims)))):
                 futs += [((ci, b), ex.submit(run, ci, b)) for b in bl]
@@ -1507,11 +1518,13 @@ def _route_stages(spec, run: Path, passes: list, recipe: dict, work: Path, jobs:
 
 def run_all(proj: Path, suite_name: str = "default", run_name: str | None = None, n_configs: int | None = None,
             sample: int | None = None, jobs: int | None = None, do_export: bool = True,
-            work: Path | None = None, do_cfgtest: bool = False, force: bool = False) -> Path:
+            work: Path | None = None, do_cfgtest: bool = False, force: bool = False,
+            full_sim: bool = False) -> Path:
     """fabtest run: init, synth, route (the suite), faultsim, report, export; a step whose
     inputs did not change is skipped, so a second run (or one after a crash) only does
     what is left. A run that holds other configs or another fault sample is refused
-    (force: they are moved aside)."""
+    (force: they are moved aside). The fault simulation is in drop mode (the coverage is that
+    of a full one) unless full_sim, or unless the run holds a full one already."""
     from fabtest import config, export, project, spec as specmod, synth
     t0 = time.time()
     su = config.suite(suite_name)
@@ -1527,7 +1540,8 @@ def run_all(proj: Path, suite_name: str = "default", run_name: str | None = None
           f"{sample or 'all'}, run {run}", flush=True)
     synth.build(s, w, jobs)
     route_suite(s, run, passes, force, work=w, jobs=jobs)
-    faultsim(s, w, run, sample, fs["seed"], fs["chunk"], jobs, force)
+    drop = not full_sim and (is_drop(run / "faultsim") or not (run / "faultsim" / "sample.json").exists())
+    faultsim(s, w, run, sample, fs["seed"], fs["chunk"], jobs, force, drop=drop)
     print(report(s, run), end="")
     if do_export:   # with --cfgtest also the port test
         if export.up_to_date(run, ports=do_cfgtest, work=w):

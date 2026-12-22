@@ -71,7 +71,7 @@ def main() -> None:
         if f"fabtest {step}: " not in r.stdout or "up to date" not in r.stdout.split(f"fabtest {step}: ", 1)[1].split("\n")[0]:
             fails.append(f"second run: {step} not up to date")
 
-    r = fabtest("faultsim", w, "--run", "t_sep", "--configs-from", run / "configs.json", "--sample", sample)
+    r = fabtest("faultsim", w, "--run", "t_sep", "--configs-from", run / "configs.json", "--sample", sample, "--drop")
     a, b = rows(run / "faultsim"), rows(OUT / w.name / "t_sep" / "faultsim")
     if r.returncode != 0 or a != b or len(a) != sample:
         fails.append(f"faultsim on its own: {len(b)} rows, {sum(x != y for x, y in zip(a, b))} differ")

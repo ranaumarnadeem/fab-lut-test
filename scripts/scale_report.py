@@ -86,7 +86,8 @@ def size(d: Path) -> dict:
 
 def table(a) -> None:
     import pstats
-    ds = sorted((d for d in Path(a.out).iterdir() if (d / "steps.json").exists()), key=lambda d: size(d)["tiles"])
+    ds = sorted((d for d in Path(a.out).iterdir() if (d / "steps.json").exists()
+                 and next((d / "work").rglob("faults.csv"), None)), key=lambda d: size(d)["tiles"])
     sz = [size(d) for d in ds]
     st = [json.loads((d / "steps.json").read_text()) for d in ds]
     rows = [(k, [s[k] for s in sz]) for k in ("tiles", "faults")]

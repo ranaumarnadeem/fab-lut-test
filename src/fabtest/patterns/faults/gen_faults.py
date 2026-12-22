@@ -19,6 +19,7 @@ import argparse
 import csv
 import json
 import re
+import sys
 from pathlib import Path
 
 SIMPLE_ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
@@ -30,8 +31,23 @@ def vref(name: str) -> str:
     return name if SIMPLE_ID.match(name) else f"\\{name} "
 
 
+_DIRS: dict = {}   # one port_directions dict per kind of cell
+
+
+def _slim(o: dict) -> dict:
+    """Of a cell and of a net name only what the fault list and the kernel read: a large
+    fabric's netlist takes a fraction of the memory."""
+    if "connections" in o and "type" in o:
+        d = o.get("port_directions") or {}
+        return {"type": sys.intern(o["type"]), "port_directions": _DIRS.setdefault(tuple(d.items()), d),
+                "connections": o["connections"]}
+    if "hide_name" in o and "bits" in o:
+        return {k: o[k] for k in ("bits", "offset", "upto") if k in o}
+    return o
+
+
 def load_top(path: Path, top: str | None) -> tuple[str, dict]:
-    design = json.loads(path.read_text())
+    design = json.loads(path.read_bytes(), object_hook=_slim)
     mods = design["modules"]
     if top is None:
         tops = [n for n, m in mods.items() if m.get("attributes", {}).get("top")]
@@ -165,7 +181,12 @@ def main() -> None:
                                    vfile.read_text(), re.M):
             alias_src[lhs.strip()] = rhs.strip()
 
-    rows = []
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    fields = ["id", "path", "polarity", "type", "net", "force_ref", "driver", "fanout", "pin"]
+    seen, dup, count = set(), set(), {"stem": 0, "branch": 0}
+    fh = args.out.open("w", newline="")   # written as it goes: millions of rows on a large fabric
+    w = csv.writer(fh)
+    w.writerow(fields)
     skipped = {"no_sink": [], "excluded": []}
     for b in sorted(bits):
         e = bits[b]
@@ -184,30 +205,16 @@ def main() -> None:
             src = alias_src[ref.strip()]
             ref = src + " " if src.startswith("\\") else src
         ftype = "branch" if BRANCH_RE.search(label) else "stem"
+        (dup if label in seen else seen).add(label)
+        pin = e["sinks"][0] if ftype == "branch" else ""
+        path = label if ftype == "stem" else f"{label}->{pin}"
         for pol in (0, 1):
-            rows.append({
-                "net": label, "force_ref": ref, "polarity": pol, "type": ftype,
-                "driver": e["drivers"][0], "fanout": len(e["sinks"]),
-                "pin": e["sinks"][0] if ftype == "branch" else "",
-            })
-
-    seen: dict[str, int] = {}
-    for r in rows:
-        if r["polarity"] == 0:
-            seen[r["net"]] = seen.get(r["net"], 0) + 1
-    dup = sorted(n for n, k in seen.items() if k > 1)
+            w.writerow([sum(count.values()), path, pol, ftype, label, ref, e["drivers"][0], len(e["sinks"]), pin])
+            count[ftype] += 1
+    fh.close()
     if dup:
-        raise SystemExit(f"{len(dup)} fault labels name more than one net, e.g. {dup[:5]}")
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    fields = ["id", "path", "polarity", "type", "net", "force_ref", "driver", "fanout", "pin"]
-    with args.out.open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        for i, r in enumerate(rows):
-            path = r["net"] if r["type"] == "stem" else f"{r['net']}->{r['pin']}"
-            w.writerow({"id": i, "path": path, **r})
-    nstem = sum(r["type"] == "stem" for r in rows)
-    print(f"{args.out}: {len(rows)} faults ({nstem} stem, {len(rows) - nstem} branch); "
+        raise SystemExit(f"{len(dup)} fault labels name more than one net, e.g. {sorted(dup)[:5]}")
+    print(f"{args.out}: {sum(count.values())} faults ({count['stem']} stem, {count['branch']} branch); "
           f"skipped no_sink={skipped['no_sink']} excluded={skipped['excluded']}")
 
 

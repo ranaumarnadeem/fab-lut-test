@@ -220,7 +220,7 @@ def load_codes(arr, gaps_json) -> dict:
 
 def _clone(c):
     n = copy.copy(c)
-    n.sel, n.obs, n.cut, n._obs_saved = dict(c.sel), set(c.obs), set(c.cut), []
+    n.sel, n.obs, n.cut, n._obs_saved = fr.Sel(c.sel), set(c.obs), set(c.cut), []
     n.lut_const = {t: dict(v) for t, v in c.lut_const.items()}
     n.consts = {v: list(lst) for v, lst in c.consts.items()}
     n.__dict__["_ctrl_set"] = set(c.__dict__["_ctrl_set"])
@@ -241,7 +241,7 @@ def _python_cfg(nc):
     c = fr.Cfg.__new__(fr.Cfg)
     skip = {"_r", "_nid", "_names", "sel", "_open_src", "_om_src", "_om"}
     c.__dict__.update({k: v for k, v in nc.__dict__.items() if k not in skip})
-    c.sel = dict(nc.sel)
+    c.sel = fr.Sel(nc.sel)
     names = nc._names
     c.obs = {names[j] for j in r.obs_list()}
     c.cut = {names[j] for j in r.cut_list()}
@@ -502,7 +502,7 @@ def pack(arr: fabric.Array, prior: list, nl, faults: list, K: int, time_limit: f
             rep = fr.backbone(cfg, bias, ci=ci_b)   # the carry-mode LUTs cut from the start
             placed = 0
             for key in chosen:
-                before, freed, ok = set(cfg.sel), {}, True
+                before, freed, ok = cfg.sel.mark(), {}, True
                 for m, code in cand[(key, b)].items():
                     if is_ci(m):
                         continue   # set by the backbone

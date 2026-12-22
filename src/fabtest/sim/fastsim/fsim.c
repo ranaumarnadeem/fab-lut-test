@@ -33,12 +33,22 @@ enum { MAXW = 16 };
 
 typedef uint64_t u64;
 
+/* What one evaluation reads and writes sits together: an evaluation is a handful of cache
+ * misses, and they are most of its cost on a netlist of a million nets. */
+typedef struct {
+    int type, a, b, c, out, rank;                /* LATCH: a=E b=D; DFF: a=C b=E c=D */
+    int rd0, rd1;                                /* the output net's readers in rd_idx */
+    int fslot;                                   /* the output net's fault mask slot or -1 */
+    int inq, bnext;                              /* event queue: queued, next cell of the rank */
+    int pad;
+} Cell;
+
 typedef struct {
     int n_nets, n_cells, W;
-    const int *type, *a, *b, *c, *out, *rank;   /* LATCH: a=E b=D; DFF: a=C b=E c=D */
+    Cell *cell;
     const int *rd_off, *rd_idx;                  /* readers of a net (cells) */
     const int *dff_slot;                         /* cell -> dff index or -1 */
-    u64 *H, *L;                                  /* n_nets * W */
+    u64 *V;                                      /* n_nets * 2 W: H words, then L words */
     u64 *CQH, *CQL;                              /* n_dff * W : previous clock value */
     u64 *PH, *PL;                                /* n_dff * W : new value not yet applied */
     char *ispend;                                /* n_dff : a new value is held back */
@@ -46,14 +56,14 @@ typedef struct {
     int *fidx;                                   /* net -> fault mask slot or -1 */
     u64 *M0, *M1;                                /* slot * W */
     /* event queue (rank buckets) */
-    int hn, *inq, *bhead, *bnext, minr, nr;
+    int hn, *bhead, minr, nr;
     u64 *bmap;
     u64 *dead;                                   /* lanes given up (oscillation): kept X */
     /* power-up enumeration: written tracking (after the deposits, as the testbench) */
     const int *st_slot;                          /* cell -> storage slot or -1 (NULL: off) */
     u64 *wr;                                     /* n_store * W: lanes definitely written */
     u64 *pw;                                     /* n_store * W: lanes possibly written (or NULL) */
-    int track;
+    int track, nomem;
     /* local oscillation model: only the nets that keep changing go X */
     int osc_local;
     u64 *oscx;                                   /* n_nets * W: lanes held at X (sticky) */
@@ -62,14 +72,18 @@ typedef struct {
     u64 *osc;                                    /* W: lanes that oscillated (reported as T) */
 } Sim;
 
+#define VH(s, n) ((s)->V + (size_t)(n) * 2 * (s)->W)
+#define VL(s, n) (VH(s, n) + (s)->W)
+
 /* Event queue: one bucket per topological rank, a bitmap of non-empty
  * buckets, and the lowest possibly non-empty rank. Push and pop are O(1)
  * apart from a word scan of the bitmap. Cells of one rank are popped LIFO. */
 static inline void hpush(Sim *s, int cell) {
-    if (s->inq[cell]) return;
-    s->inq[cell] = 1;
-    int r = s->rank[cell];
-    s->bnext[cell] = s->bhead[r];
+    Cell *c = s->cell + cell;
+    if (c->inq) return;
+    c->inq = 1;
+    int r = c->rank;
+    c->bnext = s->bhead[r];
     s->bhead[r] = cell;
     s->bmap[r >> 6] |= (u64)1 << (r & 63);
     if (r < s->minr) s->minr = r;
@@ -83,10 +97,10 @@ static inline int hpop(Sim *s) {   /* caller ensures hn > 0 */
     int r = (w << 6) + __builtin_ctzll(x);
     s->minr = r;
     int cell = s->bhead[r];
-    s->bhead[r] = s->bnext[cell];
+    s->bhead[r] = s->cell[cell].bnext;
     if (s->bhead[r] < 0) s->bmap[r >> 6] &= ~((u64)1 << (r & 63));
     s->hn--;
-    s->inq[cell] = 0;
+    s->cell[cell].inq = 0;
     return cell;
 }
 
@@ -94,10 +108,10 @@ static inline void push_readers(Sim *s, int net) {
     for (int k = s->rd_off[net]; k < s->rd_off[net + 1]; k++) hpush(s, s->rd_idx[k]);
 }
 
-/* write a value into a net (with its fault masks); returns 1 if it changed */
-static int set_net(Sim *s, int net, const u64 *h, const u64 *l, u64 *chg) {
-    int W = s->W, f = s->fidx[net], any = 0;
-    u64 *H = s->H + (size_t)net * W, *L = s->L + (size_t)net * W;
+/* write a value into a net with fault mask slot f (-1: none); returns 1 if it changed */
+static inline int set_net_f(Sim *s, int net, int f, const u64 *h, const u64 *l, u64 *chg) {
+    int W = s->W, any = 0;
+    u64 *H = VH(s, net), *L = H + W;
     for (int w = 0; w < W; w++) {
         u64 nh = h[w], nl = l[w];
         if (f >= 0) {
@@ -123,6 +137,14 @@ static int set_net(Sim *s, int net, const u64 *h, const u64 *l, u64 *chg) {
     return any;
 }
 
+static int set_net(Sim *s, int net, const u64 *h, const u64 *l, u64 *chg) {
+    return set_net_f(s, net, s->fidx[net], h, l, chg);
+}
+
+static inline void push_out(Sim *s, const Cell *c) {
+    for (int k = c->rd0; k < c->rd1; k++) hpush(s, s->rd_idx[k]);
+}
+
 /* keep Q where Q == D is a defined value, else X */
 static inline void keep_or_x(u64 qh, u64 ql, u64 dh, u64 dl, u64 *rh, u64 *rl) {
     u64 eq = (qh & ~ql & dh & ~dl) | (ql & ~qh & dl & ~dh);
@@ -139,22 +161,24 @@ static int flush(Sim *s, u64 *chg) {
     for (int k = 0; k < n; k++) {
         int ci = s->pend[k], j = s->dff_slot[ci];
         s->ispend[j] = 0;
-        if (set_net(s, s->out[ci], s->PH + (size_t)j * W, s->PL + (size_t)j * W, chg)) push_readers(s, s->out[ci]);
+        const Cell *c = s->cell + ci;
+        if (set_net_f(s, c->out, c->fslot, s->PH + (size_t)j * W, s->PL + (size_t)j * W, chg)) push_out(s, c);
     }
     return s->hn > 0;
 }
 
 static void eval_cell(Sim *s, int ci, u64 *chg) {
-    int W = s->W, t = s->type[ci];
+    const Cell *c = s->cell + ci;
+    int W = s->W, t = c->type;
     u64 nh[MAXW], nl[MAXW];
-    const u64 *AH = s->H + (size_t)s->a[ci] * W, *AL = s->L + (size_t)s->a[ci] * W;
+    const u64 *AH = VH(s, c->a), *AL = AH + W;
     switch (t) {
     case C_AND: {
-        const u64 *BH = s->H + (size_t)s->b[ci] * W, *BL = s->L + (size_t)s->b[ci] * W;
+        const u64 *BH = VH(s, c->b), *BL = BH + W;
         for (int w = 0; w < W; w++) { nh[w] = AH[w] & BH[w]; nl[w] = AL[w] | BL[w]; }
         break; }
     case C_OR: {
-        const u64 *BH = s->H + (size_t)s->b[ci] * W, *BL = s->L + (size_t)s->b[ci] * W;
+        const u64 *BH = VH(s, c->b), *BL = BH + W;
         for (int w = 0; w < W; w++) { nh[w] = AH[w] | BH[w]; nl[w] = AL[w] & BL[w]; }
         break; }
     case C_NOT:
@@ -164,8 +188,8 @@ static void eval_cell(Sim *s, int ci, u64 *chg) {
         for (int w = 0; w < W; w++) { nh[w] = AH[w]; nl[w] = AL[w]; }
         break;
     case C_LATCH: {   /* a = E, b = D, out = Q */
-        const u64 *DH = s->H + (size_t)s->b[ci] * W, *DL = s->L + (size_t)s->b[ci] * W;
-        const u64 *QH = s->H + (size_t)s->out[ci] * W, *QL = s->L + (size_t)s->out[ci] * W;
+        const u64 *DH = VH(s, c->b), *DL = DH + W;
+        const u64 *QH = VH(s, c->out), *QL = QH + W;
         int slot = s->track ? s->st_slot[ci] : -1;
         for (int w = 0; w < W; w++) {
             u64 e1 = AH[w] & ~AL[w], e0 = AL[w] & ~AH[w], ex = AH[w] & AL[w];
@@ -180,9 +204,9 @@ static void eval_cell(Sim *s, int ci, u64 *chg) {
         break; }
     case C_DFF: {     /* a = C, b = E, c = D, out = Q: the new value is held back (flush) */
         int k = s->dff_slot[ci], slot = s->track ? s->st_slot[ci] : -1;
-        const u64 *EH = s->H + (size_t)s->b[ci] * W, *EL = s->L + (size_t)s->b[ci] * W;
-        const u64 *DH = s->H + (size_t)s->c[ci] * W, *DL = s->L + (size_t)s->c[ci] * W;
-        u64 *AQH = s->H + (size_t)s->out[ci] * W, *AQL = s->L + (size_t)s->out[ci] * W;
+        const u64 *EH = VH(s, c->b), *EL = EH + W;
+        const u64 *DH = VH(s, c->c), *DL = DH + W;
+        u64 *AQH = VH(s, c->out), *AQL = AQH + W;
         u64 *PH = s->PH + (size_t)k * W, *PL = s->PL + (size_t)k * W;
         const u64 *QH = s->ispend[k] ? PH : AQH, *QL = s->ispend[k] ? PL : AQL;
         u64 *CQH = s->CQH + (size_t)k * W, *CQL = s->CQL + (size_t)k * W;
@@ -215,7 +239,7 @@ static void eval_cell(Sim *s, int ci, u64 *chg) {
     default:
         return;
     }
-    if (set_net(s, s->out[ci], nh, nl, chg)) push_readers(s, s->out[ci]);
+    if (set_net_f(s, c->out, c->fslot, nh, nl, chg)) push_out(s, c);
 }
 
 /* settle: until no event and no held-back flop value is left. Lanes that keep changing
@@ -236,6 +260,12 @@ static void settle(Sim *s, u64 *dead, long limit) {
         if (!s->hn && !s->npend) return;   /* it did settle after all */
         if (s->osc_local) {
             /* record which nets still change, per lane, in one more round */
+            if (!s->oscx) {   /* the first oscillation of this run */
+                s->oscx = calloc((size_t)s->n_nets * W, 8);
+                s->netchg = calloc((size_t)s->n_nets * W, 8);
+                s->touched = malloc((size_t)s->n_nets * sizeof(int));
+                if (!s->oscx || !s->netchg || !s->touched) { s->nomem = 1; return; }
+            }
             for (int k = 0; k < s->ntouched; k++) memset(s->netchg + (size_t)s->touched[k] * W, 0, (size_t)W * 8);
             s->ntouched = 0;
             s->rec = 1;
@@ -257,8 +287,8 @@ static void settle(Sim *s, u64 *dead, long limit) {
                     u64 m = nc[w] & ~(w == 0 ? (u64)1 : 0);
                     s->oscx[(size_t)n * W + w] |= m;
                     s->osc[w] |= m;
-                    h[w] = s->H[(size_t)n * W + w] | m;
-                    l[w] = s->L[(size_t)n * W + w] | m;
+                    h[w] = VH(s, n)[w] | m;
+                    l[w] = VL(s, n)[w] | m;
                     any |= m != 0;
                 }
                 if (any && set_net(s, n, h, l, NULL)) push_readers(s, n);
@@ -277,8 +307,8 @@ static void settle(Sim *s, u64 *dead, long limit) {
         for (int w = 0; w < W; w++) dead[w] |= chg[w];
         for (int n = 0; n < s->n_nets; n++)
             for (int w = 0; w < W; w++) {
-                s->H[(size_t)n * W + w] |= chg[w];
-                s->L[(size_t)n * W + w] |= chg[w];
+                VH(s, n)[w] |= chg[w];
+                VL(s, n)[w] |= chg[w];
             }
         for (int k = 0; k < s->n_cells; k++) hpush(s, k);
         pops = 0;
@@ -286,9 +316,9 @@ static void settle(Sim *s, u64 *dead, long limit) {
 }
 
 static void sim_free(Sim *s) {
-    free(s->H); free(s->L); free(s->CQH); free(s->CQL); free(s->PH); free(s->PL);
+    free(s->V); free(s->cell); free(s->CQH); free(s->CQL); free(s->PH); free(s->PL);
     free(s->ispend); free(s->pend); free(s->fidx); free(s->M0); free(s->M1);
-    free(s->inq); free(s->bhead); free(s->bnext); free(s->bmap);
+    free(s->bhead); free(s->bmap);
     free(s->oscx); free(s->netchg); free(s->touched);
 }
 
@@ -329,38 +359,33 @@ int fsim_run(int n_nets, int n_cells, int W,
     Sim s;
     memset(&s, 0, sizeof s);
     s.n_nets = n_nets; s.n_cells = n_cells; s.W = W;
-    s.type = type; s.a = a; s.b = b; s.c = c; s.out = out; s.rank = rank;
     s.rd_off = rd_off; s.rd_idx = rd_idx; s.dff_slot = dff_slot;
     s.osc_local = osc_local;
     size_t nd = (size_t)(n_dff ? n_dff : 1);
-    s.H = malloc((size_t)n_nets * W * 8); s.L = malloc((size_t)n_nets * W * 8);
+    size_t nc = (size_t)(n_cells ? n_cells : 1);
+    if (posix_memalign((void **)&s.V, 64, (size_t)n_nets * 2 * W * 8)) s.V = NULL;
+    if (posix_memalign((void **)&s.cell, 64, nc * sizeof(Cell))) s.cell = NULL;
     s.CQH = malloc(nd * W * 8); s.CQL = malloc(nd * W * 8);
     s.PH = malloc(nd * W * 8); s.PL = malloc(nd * W * 8);
     s.ispend = calloc(nd, 1); s.pend = malloc(nd * sizeof(int));
     s.fidx = malloc((size_t)n_nets * sizeof(int));
     s.M0 = calloc((size_t)(n_faults + 1) * W, 8); s.M1 = calloc((size_t)(n_faults + 1) * W, 8);
-    s.inq = calloc(n_cells ? n_cells : 1, sizeof(int));
     s.nr = 1;
     for (int k = 0; k < n_cells; k++) if (rank[k] + 1 > s.nr) s.nr = rank[k] + 1;
     s.bhead = malloc((size_t)s.nr * sizeof(int));
-    s.bnext = malloc((size_t)(n_cells ? n_cells : 1) * sizeof(int));
     s.bmap = calloc((size_t)(s.nr >> 6) + 2, 8);
-    if (osc_local) {
-        s.oscx = calloc((size_t)n_nets * W, 8);
-        s.netchg = calloc((size_t)n_nets * W, 8);
-        s.touched = malloc((size_t)n_nets * sizeof(int));
-    }
-    if (!s.H || !s.L || !s.CQH || !s.CQL || !s.PH || !s.PL || !s.ispend || !s.pend || !s.fidx ||
-        !s.M0 || !s.M1 || !s.inq || !s.bhead || !s.bnext || !s.bmap ||
-        (osc_local && (!s.oscx || !s.netchg || !s.touched))) {
+    if (!s.V || !s.cell || !s.CQH || !s.CQL || !s.PH || !s.PL || !s.ispend || !s.pend || !s.fidx ||
+        !s.M0 || !s.M1 || !s.bhead || !s.bmap) {
         sim_free(&s);
         return -2;
     }
     for (int k = 0; k < s.nr; k++) s.bhead[k] = -1;
+    for (int k = 0; k < n_cells; k++)
+        s.cell[k] = (Cell){type[k], a[k], b[k], c[k], out[k], rank[k], rd_off[out[k]], rd_off[out[k] + 1], -1, 0, -1, 0};
     s.minr = 0;
     int lanes = 64 * W;
     u64 allX = ~(u64)0;
-    for (size_t i = 0; i < (size_t)n_nets * W; i++) { s.H[i] = allX; s.L[i] = allX; }
+    memset(s.V, 0xff, (size_t)n_nets * 2 * W * 8);   /* all X */
     for (size_t i = 0; i < nd * W; i++) { s.CQH[i] = allX; s.CQL[i] = allX; }
     for (int n = 0; n < n_nets; n++) s.fidx[n] = -1;
     u64 ones[MAXW], zeros[MAXW], dead[MAXW];
@@ -372,8 +397,8 @@ int fsim_run(int n_nets, int n_cells, int W,
     for (int k = 0; k < n_const; k++) {
         int n = const_net[k], v = const_val[k];
         for (int w = 0; w < W; w++) {
-            s.H[(size_t)n * W + w] = (v == 1 || v == 2) ? allX : 0;
-            s.L[(size_t)n * W + w] = (v == 0 || v == 2) ? allX : 0;
+            VH(&s, n)[w] = (v == 1 || v == 2) ? allX : 0;
+            VL(&s, n)[w] = (v == 0 || v == 2) ? allX : 0;
         }
     }
     /* t = 0: inputs 0, everything evaluated once */
@@ -388,10 +413,11 @@ int fsim_run(int n_nets, int n_cells, int W,
         u64 *m = fpol[k] ? s.M1 : s.M0;
         m[(size_t)s.fidx[n] * W + w] |= (u64)1 << bit;
     }
+    for (int k = 0; k < n_cells; k++) s.cell[k].fslot = s.fidx[out[k]];
     for (int n = 0; n < n_nets; n++) {
         if (s.fidx[n] < 0) continue;
         u64 h[MAXW], l[MAXW];
-        memcpy(h, s.H + (size_t)n * W, (size_t)W * 8); memcpy(l, s.L + (size_t)n * W, (size_t)W * 8);
+        memcpy(h, VH(&s, n), (size_t)W * 8); memcpy(l, VL(&s, n), (size_t)W * 8);
         if (set_net(&s, n, h, l, NULL)) push_readers(&s, n);
     }
     settle(&s, dead, limit);
@@ -401,8 +427,8 @@ int fsim_run(int n_nets, int n_cells, int W,
         u64 h[MAXW], l[MAXW];
         for (int w = 0; w < W; w++) {
             u64 m = init_m[(size_t)k * W + w];
-            h[w] = (s.H[(size_t)n * W + w] & ~m) | (init_h[(size_t)k * W + w] & m);
-            l[w] = (s.L[(size_t)n * W + w] & ~m) | (init_l[(size_t)k * W + w] & m);
+            h[w] = (VH(&s, n)[w] & ~m) | (init_h[(size_t)k * W + w] & m);
+            l[w] = (VL(&s, n)[w] & ~m) | (init_l[(size_t)k * W + w] & m);
         }
         if (set_net(&s, n, h, l, NULL)) push_readers(&s, n);
     }
@@ -427,10 +453,11 @@ int fsim_run(int n_nets, int n_cells, int W,
         }
         prev = row;
         settle(&s, dead, limit);
+        if (s.nomem) { rc = -2; break; }
         if (dead[0] & 1) { rc = -1; break; }
         if (sample[t]) {
             for (int o = 0; o < n_out; o++) {
-                const u64 *H = s.H + (size_t)out_nets[o] * W, *L = s.L + (size_t)out_nets[o] * W;
+                const u64 *H = VH(&s, out_nets[o]), *L = H + W;
                 int g1 = (H[0] & 1) && !(L[0] & 1), g0 = (L[0] & 1) && !(H[0] & 1);
                 gold[(size_t)ns * n_out + o] = g1 ? 1 : g0 ? 0 : 2;
                 if (!g1 && !g0) continue;   /* no definite fault-free value: nothing to see */
@@ -449,12 +476,13 @@ int fsim_run(int n_nets, int n_cells, int W,
         int w = lane >> 6; u64 bit = (u64)1 << (lane & 63);
         res[lane] = ((det[w] & bit) ? 1 : 0) | ((xs[w] & bit) ? 2 : 0) | (((dead[w] | osc[w]) & bit) ? 4 : 0);
     }
-    if (dump_h && dump_l && W == 1) { memcpy(dump_h, s.H, (size_t)n_nets * 8); memcpy(dump_l, s.L, (size_t)n_nets * 8); }
+    if (dump_h && dump_l && W == 1) 
+        for (int n = 0; n < n_nets; n++) { dump_h[n] = VH(&s, n)[0]; dump_l[n] = VL(&s, n)[0]; }
     if (stq_h && stq_l)
         for (int k = 0; k < n_store; k++)
             for (int w = 0; w < W; w++) {
-                stq_h[(size_t)k * W + w] = s.H[(size_t)st_net[k] * W + w];
-                stq_l[(size_t)k * W + w] = s.L[(size_t)st_net[k] * W + w];
+                stq_h[(size_t)k * W + w] = VH(&s, st_net[k])[w];
+                stq_l[(size_t)k * W + w] = VL(&s, st_net[k])[w];
             }
     sim_free(&s);
     return rc;
