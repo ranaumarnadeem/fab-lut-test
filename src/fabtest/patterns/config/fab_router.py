@@ -297,6 +297,40 @@ class Graph:
         return {i for i in self.ids if self.net_of[i] in seen}
 
 
+class Sel(dict):
+    """(tile, mux) -> code, in the order the router chose them. mark() and since(mark) tell what
+    was added in between, at a cost that does not grow with the config (a copy of the keys per
+    attempted route took a third of the routing time)."""
+    __slots__ = ("_log",)
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self._log: list = []   # (key, added or deleted)
+
+    def __setitem__(self, i, k):
+        if i not in self:
+            self._log.append((i, True))
+        dict.__setitem__(self, i, k)
+
+    def __delitem__(self, i):
+        dict.__delitem__(self, i)
+        self._log.append((i, False))
+
+    def mark(self) -> int:
+        return len(self._log)
+
+    def since(self, mark: int) -> set:
+        """The keys here now that were not here at the mark."""
+        first: dict = {}   # the first change after the mark tells whether the key was there
+        for i, added in self._log[mark:]:
+            first.setdefault(i, added)
+        return {i for i, added in first.items() if added and i in self}
+
+    def _no(self, *a, **k):
+        raise NotImplementedError("cfg.sel: only [] =, del and reads")
+    pop = popitem = update = setdefault = clear = __ior__ = _no
+
+
 class Cfg:
     """One config under construction (pure Python; NativeCfg keeps the same state in C++).
     sel: (tile, mux) -> code, in the order the router chose them; obs: the observed nets
@@ -305,7 +339,7 @@ class Cfg:
 
     def __init__(self, g: Graph):
         self.g = g
-        self.sel: dict = {}
+        self.sel = Sel()
         self.obs = set(g.out_nets)
         self.cut: set = set()
         self._obs_saved: list = []
@@ -513,8 +547,8 @@ class Cfg:
         return False
 
 
-class _Sel(dict):
-    """cfg.sel of a NativeCfg: a dict (the router's order) that writes through to C++."""
+class _Sel(Sel):
+    """cfg.sel of a NativeCfg: writes through to C++."""
     __slots__ = ("_r", "_pos")
 
     def __init__(self, r, pos):
@@ -522,16 +556,12 @@ class _Sel(dict):
         self._r, self._pos = r, pos
 
     def __setitem__(self, i, k):
-        dict.__setitem__(self, i, k)
+        Sel.__setitem__(self, i, k)
         self._r.sel_set(self._pos[i], k)
 
     def __delitem__(self, i):
-        dict.__delitem__(self, i)
+        Sel.__delitem__(self, i)
         self._r.sel_del(self._pos[i])
-
-    def _no(self, *a, **k):
-        raise NotImplementedError("cfg.sel: only [] =, del and reads")
-    pop = popitem = update = setdefault = clear = _no
 
 
 def _native_router(g: Graph):
@@ -984,7 +1014,7 @@ def drive_input(cfg, net: str, avoid=frozenset(), take_open: bool = True) -> boo
             steps.append(step)
         edges.append((n, nn, lut))
         n = nn
-    before = set(cfg.sel)
+    before = cfg.sel.mark()
     for i, k in steps:
         if not cfg.assign(i, k):
             _undo(cfg, before)
@@ -1112,8 +1142,9 @@ def letters(bias: int) -> list:
     return _rot("HGFEDCBA", 3 * bias)
 
 
-def _undo(cfg, before: set) -> None:
-    for q in set(cfg.sel) - before:
+def _undo(cfg, before: int) -> None:
+    """Remove the selects made since the mark before (cfg.sel.mark())."""
+    for q in cfg.sel.since(before):
         del cfg.sel[q]
 
 
@@ -1158,7 +1189,7 @@ def route_const(cfg, val: int, targets: list, near, bias: int) -> bool:
         return abs(t[0] - near[0]) + abs(t[1] - near[1])
 
     def to_all(src):
-        before = set(cfg.sel)
+        before = cfg.sel.mark()
         if all(route_to(cfg, src, {n}, True) for n in targets):
             return True
         _undo(cfg, before)
@@ -1169,7 +1200,7 @@ def route_const(cfg, val: int, targets: list, near, bias: int) -> bool:
     ranked = _rot(lut_rank(arr, near, -1, 3), bias)
     for t, x in _free_luts(cfg, ranked, bias):
         out = arr.canon(t, f"L{x}_O")
-        before = set(cfg.sel)
+        before = cfg.sel.mark()
         n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
         if not to_all(out):   # the targets first, before the LUT's own inputs take the wires
             continue
@@ -1202,7 +1233,7 @@ def sr_tree(cfg) -> tuple[int, int]:
     arr, g = cfg.g.arr, cfg.g
     j = arr.border_in.index(cfg.sr_pad)
     py = arr.io_tiles[j // len(wm.PADS_IN)][1]
-    before0 = set(cfg.sel)
+    before0 = cfg.sel.mark()
     miss = 0
     cap = g.max_pop
     if opt("srfix", 1):   # the far-route cap of the BlockRAM pins: the route cap alone leaves most
@@ -1212,7 +1243,7 @@ def sr_tree(cfg) -> tuple[int, int]:
         tgt = g.src(srs[0], 1) if srs[0] in g.pos else None   # J_SR_END0 (code 0: GND)
         if tgt is None:
             continue
-        before = set(cfg.sel)
+        before = cfg.sel.mark()
         if not route_to(cfg, cfg.sr_pad, {tgt}, True):
             miss += 1
             continue
@@ -1229,7 +1260,7 @@ def sr_tree(cfg) -> tuple[int, int]:
         _undo(cfg, before)
         miss += 1
     g.max_pop = cap
-    cfg.pinned = set(getattr(cfg, "pinned", ())) | (set(cfg.sel) - before0)
+    cfg.pinned = set(getattr(cfg, "pinned", ())) | (cfg.sel.since(before0))
     return len(cfg.sr_tiles), miss
 
 
@@ -1382,7 +1413,7 @@ def rf_proto_pins(cfg: Cfg, r, p: dict, bias: int, ri: int, wsrc: list, rffix, s
         nets = [p[port][i] for port in "WAB"]
         got = None
         for src in fits(f"a{j}")[:6]:
-            before = set(cfg.sel)
+            before = cfg.sel.mark()
             if all(route_to(cfg, src, {n}, True) for n in nets):
                 got = src
                 break
@@ -1547,7 +1578,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                     cfg.assign((t, f"L{x}_{pin}"), k)
     if OPTS:   # --opt carry: X stoppers and carry-mode LUTs (lutmodes, T2 carry graph only)
         lutmodes.carry_setup(cfg, bias)
-    sel0 = set(cfg.sel)
+    sel0 = cfg.sel.mark()
     # RegFile: W_en = 1, address bit 0 / 1 = pad on W, NOT pad on A and B (a NAND helper LUT:
     # 4 words per config, a read never returns a word before it is written once), bits 2..4
     # the config index on all three ports, data from pads: the RegFile is a 4-bit register
@@ -1578,7 +1609,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             got = False
             for src in pads[2 * i:2 * i + 6]:
                 for t, x in _free_luts(cfg, helpers_t, bias + ri):
-                    before = set(cfg.sel)
+                    before = cfg.sel.mark()
                     n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
                     if route_to(cfg, src, {p["W"][i]}, True):
                         kin = next((kk for kk in range(4)
@@ -1645,7 +1676,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         cap_c = cfg.g.max_pop
         if opt("rfinit") >= 2:   # C bits and address constants with the far cap (F4: C4 failed, a WE pad)
             cfg.g.max_pop = BRAM_MAX_POP
-        before_c, nb_c = set(cfg.sel), {v: len(cfg.consts[v]) for v in (0, 1)}
+        before_c, nb_c = cfg.sel.mark(), {v: len(cfg.consts[v]) for v in (0, 1)}
         cval = [int(bool(want[j_]) and route_const(cfg, 1, [bp["C"][j_]], near, bias + k)) for j_ in range(6)]
         if not all(gnd(n) for j_, n in enumerate(bp["C"]) if not cval[j_]):
             fails += 1
@@ -1662,7 +1693,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         def bit0(cands):   # write address bit 0 from a pad, read bit 0 its NOT (a 0x5555 helper LUT)
             for src in cands:
                 for t, x in _free_luts(cfg, helpers_t, bias + k):
-                    before = set(cfg.sel)
+                    before = cfg.sel.mark()
                     n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
                     if route_to(cfg, src, {bp["wr_addr"][0]}, True) and \
                             route_to(cfg, src, {arr.canon(t, f"L{x}_I0")}, True) and \
@@ -1696,7 +1727,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 cap_a, cfg.g.max_pop = cfg.g.max_pop, BRAM_MAX_POP
                 got = None
                 for src in br_fits(cfg, bcand, rl)[:6]:
-                    before = set(cfg.sel)
+                    before = cfg.sel.mark()
                     if all(route_to(cfg, src, {bp[port][i]}, True) for port in ("wr_addr", "rd_addr")):
                         got = src
                         break
@@ -1736,7 +1767,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         for par in (0, 1):
             bits = [i for i in range(par, 32, 2) if not (we_pad and i == 20)]
             for src in [x for x in (br_fits(cfg, bcand, ("bf", "bn")[par]) if bpo else pads) if x not in used]:
-                before = set(cfg.sel)
+                before = cfg.sel.mark()
                 got = [route_to(cfg, src, {bp["wr_data"][i]}, True) for i in bits]
                 if sum(got) >= len(bits) - 4:
                     links += sum(got)
@@ -1773,7 +1804,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         cfg.g.max_pop = cap
     rf_miss = rf_init_roles(cfg, rf_wsrc, bram_init) if opt("rfinit") and MEM_INIT and cfg.sr_pad is not None \
         else None
-    cfg.pinned = set(cfg.sel) - sel0 if (rf or br) else set()   # RegFile / BRAM routes: never moved
+    cfg.pinned = cfg.sel.since(sel0) if (rf or br) else set()   # RegFile / BRAM routes: never moved
     if OPTS:   # --opt carry / en: the X stoppers pinned, the EN helper LUT (leaves the chains)
         lutmodes.after_pins(cfg, bias, fails + cfail)   # T4's cfail: C bits at GND against the plan
     if opt("chainvar"):   # observe.py: chain variety per config
