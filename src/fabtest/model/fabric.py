@@ -31,7 +31,7 @@ MBIT = [_mbit_idx(k) for k in range(20)]
 
 
 def _deps(op: str, a) -> list[str]:
-    if op in ("b", "n"):
+    if op in ("b", "n", "r"):   # r: W_IO A_Q / B_Q, the pad of the edge before (its only input)
         return [a]
     if op in ("c", "q", "Q"):   # Q: BRAM read data, state (the read address is registered)
         return []
@@ -102,12 +102,12 @@ class Array:
         s = self.MT(t)[o].inputs[k]
         if s.kind == "const":
             return False
-        tainted = getattr(self, "tainted", None)
+        tainted = getattr(self, "tainted_wq" if getattr(self, "wq", False) else "tainted", None)
         if tainted is not None and self.canon(t, s.net) in tainted:
             return True
         if self.generic(t) is not None:
             return s.kind == "bel_output" and s.net not in self.bel_ops(t)
-        if t[0] < 0:
+        if t[0] < 0 and not getattr(self, "wq", False):
             from fabtest.model import wio_model
             return s.net in wio_model.Q_SOURCES
         return False
@@ -163,9 +163,12 @@ class Array:
                 continue
             if self.ttype(t) == "W_IO":   # W_IO BELs (model/wio_model.py)
                 from fabtest.model import wio_model as wm
+                wq = sel.get("__wq") or getattr(self, "wq", False)
                 for p in "AB":
                     raw[cn(f"{p}_O")] = ("b", cn(f"{p}_O_top"))
-                    raw[cn(f"{p}_Q")] = ("c", 0)          # never selected (X until clocked)
+                    # A_Q / B_Q: the pad of the edge before (op r) in a config marked "__wq"
+                    # (route --opt wioreg), else unknown and never selected (X until clocked)
+                    raw[cn(f"{p}_Q")] = ("r", cn(f"{p}_O_top")) if wq else ("c", 0)
                     raw[cn(f"{p}_I_top")] = ("b", cn(f"{p}_I"))
                     raw[cn(f"{p}_T_top")] = ("n", cn(f"{p}_T"))
                 cb = sel.get("__cbits", 0)
@@ -247,7 +250,7 @@ class Array:
         for n, op, a in ops:
             if n == forced:
                 continue
-            if op == "b":
+            if op == "b" or op == "r":   # r: two-valued model, the pad itself (one edge later)
                 v[n] = v[a]
             elif op == "M":
                 key = tuple(a[0])
@@ -448,7 +451,7 @@ def grade_chunk(arr: Array, sels: dict, only: list, ops=None) -> dict:
     v = {n: val * REP for n, val in arr.invec.items()}
     mc: dict = {}
     for n, op, a in ops:
-        if op == "b":
+        if op == "b" or op == "r":
             r = v[a]
         elif op == "M":
             key = tuple(a[0])
@@ -543,7 +546,7 @@ def _drop_copies(ops: list, need: set, preset: set) -> list:
             if n in need or n in called:
                 out.append((n, op, root[n]))
             continue
-        if op in ("b", "n"):
+        if op in ("b", "n", "r"):
             a = r(a)
         elif op in ("x", "m", "s"):
             a = [r(p) for p in a]
@@ -580,6 +583,8 @@ def _seq_gen(ops: list, unknown: set, flop_of: dict, need: set | None = None, pr
             lines.append(f" v[{N}] = v[{a!r}][::-1]")
         elif op == "Q":
             lines.append(f" v[{N}] = Q({k(a)})")
+        elif op == "r":   # W_IO register (comb_Q)
+            lines.append(f" v[{N}] = Q({k(('w', n))})")
         elif op == "F":
             lines.append(f" v[{N}] = F(v, {k(a)})")
         elif op == "M":
@@ -658,6 +663,11 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     ireg = {key: (1, 1) for key in p_in}
     oreg = {n: (1, 1) for n in p_out}
 
+    # W_IO registered pad inputs (op r, "__wq" markers, route --opt wioreg): A_Q / B_Q <= the
+    # pad on each edge, X at power-up
+    wsrc = {n: a for n, op, a in ops if op == "r"}
+    wreg = {n: (1, 1) for n in wsrc}
+
     # MULADD modes ("__bel" markers on DSP tiles, route --opt dspmode): ConfigBits 0..2 operand
     # registers (A, B, C of the edge before), 3 ACC (sum_in = accumulator), 4 signExtension,
     # 5 ACCout (Q = accumulator); accumulator <= clr ? 0 : sum (X clr: X); registers X at power-up;
@@ -727,6 +737,8 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                 v[n] = _muladd_bit3(v, a)
             elif op == "q":
                 v[n] = q[flop_of[n]]
+            elif op == "r":
+                v[n] = wreg[n]
             elif op == "b":
                 v[n] = v[a]
             elif op == "c":
@@ -771,6 +783,8 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
         return mc[key][a[1]]
 
     def comb_Q(a):
+        if a[0] == "w":   # W_IO A_Q / B_Q (op r)
+            return wreg[a[1]]
         k, i = a[1]
         return ireg[(k, i)] if (k, i) in ireg else bst[k]["q"][i]
 
@@ -920,7 +934,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     # the nets read between the steps (below): only their wire copies are made
     need = None
     if gen_mode != "full" and (trace is None or reads is not None):
-        need = set(arr.border_out) | set(reads or ()) | set(oreg)
+        need = set(arr.border_out) | set(reads or ()) | set(oreg) | set(wsrc.values())
         for _tt, _rv, idx, srn, enn in flops:
             need.update(idx, (srn, enn))
         for p in rf.values():
@@ -948,6 +962,8 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             oreg.update(live)
         if ireg:
             ireg.update(i_next)
+        if wreg:
+            wreg.update({n: v[a] for n, a in wsrc.items()})
         nq = {}
         for (key, old), (tt, rv, idx, srn, enn) in zip(q.items(), flops):
             d = _lut3(tt, [v[n] for n in idx])

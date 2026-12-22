@@ -31,14 +31,14 @@ built on it, and the options were tuned on another sample (seed 2):
 | | without memories | all faults |
 |---|---|---|
 | defaults (`route --mem-init`, no options) | 92.48% | 92.28% |
-| recommended options (below) | **98.54%** | 98.23% |
-| plus X-only faults detected for every power-up state (`fabtest powerup`, estimated) | | 98.33% |
-| over testable faults only (`fabtest untestable`) | | 98.27% |
+| recommended options (below) | **98.66%** | 98.35% |
+| plus X-only faults detected for every power-up state (`fabtest powerup`, estimated) | | 98.45% |
+| over testable faults only (`fabtest untestable`) | | 98.39% |
 
 | other parts | coverage |
 |---|---|
 | configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 78.8% of 9,758 faults (68.6% without the power-up check); 89.8% with `--led` |
-| clock network (`fabtest clockcheck`) | 252 of 278 faults (the 26 left are in W_IO) |
+| clock network (`fabtest clockcheck`) | 278 of 278 faults |
 
 The configuration-logic figure counts every config bit as observed after each load (the LOAD
 and PORT columns of `cfgtest/matrix.csv`); on a tester a wrong bit shows only through the
@@ -57,17 +57,17 @@ writes the LED session as `ports/led.vec`, which
 passes the replay on the complete fabric RTL like the port test (`R n` lines in the port
 vectors: the line above holds for n more clocks).
 
-Per tile type against the defaults: LUT4AB 95.0% to 98.9%, RegFile 81.5% to 97.7%,
-top-level wiring 89.5% to 97.6%, RAM_IO 85.5% to 95.6%, DSP 95.7% to 98.2%; no part loses
-coverage (607 faults gained, 12 lost). The mean X share at the pads is 9.6% (defaults:
-43.6%). On the sample the options were tuned on, the recipe gives 98.41% (98.74% without
-memories) and the defaults 92.66% (92.86%). Every config passes a fault-free check against the
-gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous `bit_gen` (96 of 96
-each).
+Per tile type against the defaults: LUT4AB 95.0% to 99.1%, RegFile 81.5% to 97.7%, top-level
+wiring 89.5% to 97.0%, RAM_IO 85.5% to 95.0%, DSP 95.7% to 98.2%, W_IO 92.2% to 100%; no
+part loses coverage (620 faults gained, 13 lost). The mean X share at the pads is 11.0%
+(defaults: 43.6%). On the sample the options were tuned on, the recipe gives 98.55% (98.88%
+without memories) and the defaults 92.66% (92.86%). Every config passes a fault-free check
+against the gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous
+`bit_gen` (96 of 96 each).
 Validated on four more fabrics built with FABulous (F1 to F4: other layouts, generic
 multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.86%
-without memories with the recommended recipe (exact, on all 61,428 faults outside the
-tail's 10,000-fault sample; 66 configs, where the router runs out of items).
+without memories with the recommended recipe (exact, on all 61,428 faults outside the tail's
+10,000-fault sample; 66 configs, where the router runs out of items).
 
 "Without memories" leaves the BlockRAM macros (`fabtest memtest`, below) and the RegFile
 storage to memory BIST; their port logic, switch matrices and pass-throughs stay in
@@ -95,8 +95,11 @@ option is off by default except two that are on when the route has an SR pulse
 | `passreg=4 passoff=2 passkind=3` | RAM_IO input and output pass registers in every 4th config |
 | `dspmode=4 dspoff=3 dspbits=63` | DSP MULADD modes (registers, accumulator, sign extension) in every 4th config |
 | `xpulse=1` | a second SR pulse where it leaves the fewest X outputs (includes `dspxfix`) |
+| `en=1 enoff=0 enpads=8 enrot=1` (last 8 configs) | an EN tree in every config, its pads tried as sources, entering each tile through a J_EN_BEG0 leg that turns per config and tile |
+| `wioreg=1` (last 8 configs) | the W_IO registered pad inputs (A_Q / B_Q) |
 
-The recipe: 24 router configs, a pack tail to 48, then the router extension to 96. In one
+The recipe: 24 router configs, a pack tail to 48, the router extension to 88, then 8 more
+with the EN and W_IO options of the last two rows. In one
 command: `fabtest run <project> --suite recommended` (see Running). Step by step:
 
 ```bash
@@ -109,7 +112,9 @@ S="$S --opt carrytop=1 --opt xpulse=1"
 scripts/fabtest route $W --run s --configs 24 $S
 scripts/fabtest faultsim $W --run s --drop --sample 10000
 scripts/fabtest tail $W --run s --to 48 --mode pack --round 8 --kinds mux,carry --solver greedy --name h
-scripts/fabtest route $W --run h --extend --configs 48 $S     # 48 more: 96 configs
+scripts/fabtest route $W --run h --extend --configs 40 $S     # 40 more: 88 configs
+scripts/fabtest route $W --run h --extend --configs 8 $S --opt en=1 --opt enoff=0 \
+    --opt enpads=8 --opt enrot=1 --opt wioreg=1                # 8 more: 96 configs
 scripts/fabtest faultsim $W --run h --drop --sample 10000     # only the new configs are simulated
 ```
 
@@ -130,29 +135,35 @@ outputs X in the first 4 configs, against 65% without it).
 The suite builds the tail on its own fault sample (seed 3), so the report's sample stays
 unseen. On the demo it gives 98.40% (98.73% without memories) on the seed-2 sample, the
 same as the commands within the noise (18 faults gained, 19 lost); with the tail on the
-commands' sample (seed 1) it builds the same 96 configs. On the fresh sample it gives 98.20%
-(98.51% without memories), again the same as the commands. `fabtest run` takes about an hour
-there, half of it the report's fault simulation.
+commands' sample (seed 1) it builds the same 96 configs. On the fresh sample it gave 98.20%
+(98.51% without memories), again the same as the commands. These figures are from before the
+last pass (all 48 extension configs with the options above). The last 8 configs with the EN
+and W_IO options replace 8 of them: 98.35% (98.66% without memories) on the fresh sample
+(z +3.0, 20 faults gained, 5 lost: EN / SR +9, W_IO +4, MUX8LUT +2) and 98.55% on the tuning
+sample (z +3.4); the clock network goes from 252 to 278 of 278 faults. `fabtest run` takes
+about an hour there, half of it the report's fault simulation.
 
 Experimental, no proven gain (off by default, default output unchanged): the route options
-`comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8), `cutfix` (z +1.2), `enpads=8` (z +0.4:
-an EN tree in 17 of the 24 EN configs instead of 3, 8 more EN / SR faults, the rest within
-the noise), `dspclr` (z +0.4: every MULADD's clr from a pad in the DSP-mode configs, 8 of
-the 9 missed clr faults found, the rest within the noise) and `dsppass=2` (z 0.0: routes
-through the MULADDs outside the DSP-mode configs, 14 of the 29 missed DSP faults found, 11 of
-them the JW2BEG7 / J2MID jump legs, the rest within the noise), and the pack kind `ensr`.
-`dspclr` and `dsppass=2` together find 22 of the 29 but lose as many elsewhere (z 0.0,
-RAM_IO -6, pad X share 9.6% to 11.6%): the MULADD registers take no reset, and their
-power-up X loops through the LUT flops to the end of a DSP-mode config. `dspxdrop=1` builds
-those configs again without the MULADD state that stays X. With `dspclr` and `dsppass=2` it
-gives 98.60% (z +2.4, 23 of the 29 found, pad X share 8.6%) but RAM_IO still falls (-5, also against
-the same recipe re-routed without the options), so it stays off; alone it loses (z -1.9, DSP -8, most of
-them found before by DSP-mode configs, whose MULADD state it drops). On the fresh sample the
-three together gain nothing that can be told from noise: 98.27% (z +0.5) with the commands,
-98.29% (z +1.0) with the suite. With them 71 of the 96 configs also fail the Icarus replay
-with X outputs (no wrong value): `dsppass=2` routes MULADD outputs back to MULADD inputs, and
-the RTL's `+` and `*` turn the whole word X on one X bit, so the X never leaves. The gates
-resolve it.
+`comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8), `cutfix` (z +1.2), `enpads=8` in every 4th
+config (z +0.4: an EN tree in 17 of the 24 EN configs instead of 3, 8 more EN / SR faults,
+the rest within the noise; the recipe uses it only in its last 8 configs), `wioreg=1` in
+every config (z -6.0, net -71 faults: the W_IO flops are found, but more is lost elsewhere,
+most in the LUT4AB switch matrices), `dspclr` (z +0.4: every MULADD's clr from a pad in the
+DSP-mode configs, 8 of the 9 missed clr faults found, the rest within the noise) and
+`dsppass=2` (z 0.0: routes through the MULADDs outside the DSP-mode configs, 14 of the 29
+missed DSP faults found, 11 of them the JW2BEG7 / J2MID jump legs, the rest within the
+noise), and the pack kind `ensr`. `dspclr` and `dsppass=2` together find 22 of the 29 but
+lose as many elsewhere (z 0.0, RAM_IO -6, pad X share 9.6% to 11.6%): the MULADD registers
+take no reset, and their power-up X loops through the LUT flops to the end of a DSP-mode
+config. `dspxdrop=1` builds those configs again without the MULADD state that stays X. With
+`dspclr` and `dsppass=2` it gives 98.60% (z +2.4, 23 of the 29 found, pad X share 8.6%) but
+RAM_IO still falls (-5, also against the same recipe re-routed without the options), so it
+stays off; alone it loses (z -1.9, DSP -8, most of them found before by DSP-mode configs,
+whose MULADD state it drops). On the fresh sample the three together gain nothing that can
+be told from noise: 98.27% (z +0.5) with the commands, 98.29% (z +1.0) with the suite. With
+them 71 of the 96 configs also fail the Icarus replay with X outputs (no wrong value):
+`dsppass=2` routes MULADD outputs back to MULADD inputs, and the RTL's `+` and `*` turn the
+whole word X on one X bit, so the X never leaves. The gates resolve it.
 
 **Scope: the fabric without memories.** With
 
@@ -321,7 +332,7 @@ The work dir argument of the steps can also be the FABulous project itself.
 Suites (`src/fabtest/suites/`): `default` (24 configs) and `demo` (96 configs), both
 without route options, and `recommended` (the recommended recipe, 96 configs). A suite file
 lists routing passes, each on top of the passes before it, with the route options of all
-of them. A pass with `tail` is a tail step (`fabtest tail`) on a drop-mode fault simulation
+of them; `[pass.opts]` adds or overrides options for one pass (integers only). A pass with `tail` is a tail step (`fabtest tail`) on a drop-mode fault simulation
 of its own sample; `fabtest run` refuses a report sample of the same seed, or every fault,
 since the configs were chosen for those faults. A suite with a tail step is built in
 stages in `<run>/suite/`, as the commands one by one.
@@ -342,6 +353,10 @@ kinds = ["mux", "carry"]
 solver = "greedy"
 sample = 10000
 seed = 3
+[[pass]]
+configs = 8
+[pass.opts]                # route options of this pass only, over [opts]
+en = 1
 ```
 
 An optional `fabtest.toml` in the FABulous project sets the fabric's knobs (unknown keys
@@ -379,7 +394,7 @@ scripts/fabtest untestable build/fabtest/<fabric> --run r1   # SAT: undetected f
 scripts/fabtest compact build/fabtest/<fabric> --run r1 --target 99 --by items   # fewest configs
 scripts/fabtest pack build/fabtest/<fabric> --run r1 --configs 8   # configs for the undetected faults
 scripts/fabtest pack build/fabtest/<fabric> --run r1 --configs 8 --kinds mux,carry,ensr   # also LUT carry, EN / SR
-scripts/fabtest clockcheck build/fabtest/<fabric> --run r1   # clock network, random power-up states
+scripts/fabtest clockcheck build/fabtest/<fabric> --run r1   # clock network, random power-up states (--from N: configs from N)
 scripts/fabtest export build/fabtest/<fabric> --run r1  # bitstreams, vectors, testbench, plan
 results/<fabric>/r1/export/tb/run_icarus.sh             # replay on the generated RTL
 scripts/fabtest cfgtest build/fabtest/<fabric> --run r1 # configuration logic, every fault (--led, --untestable)
@@ -433,12 +448,12 @@ and must agree), `FABTEST_GRADE_CACHE=0` / `check` and `FABTEST_GRADE_CONE=0` / 
 
 ## Not covered yet
 
-the RegFile storage on its own (the BlockRAM storage has `fabtest memtest`), most
-faults that only reach a pad as X (power-up values, words not yet written: `fabtest
-powerup` decides the few it can prove for every power-up state), the registered
-modes of W_IO, fanout-branch faults (only stem faults are counted), several clock
-domains, the configuration logic together with the fabric in one simulation (it is tested
-against a model of the config memory), bridging faults and timing.
+the RegFile storage on its own (the BlockRAM storage has `fabtest memtest`), most faults
+that only reach a pad as X (power-up values, words not yet written: `fabtest powerup`
+decides the few it can prove for every power-up state), fanout-branch faults (only stem
+faults are counted), several clock domains, the configuration logic together with the fabric
+in one simulation (it is tested against a model of the config memory), bridging faults and
+timing.
 
 ## License
 
