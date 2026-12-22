@@ -213,6 +213,9 @@ def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool 
                                                         state0=state0)
     done = total - sum(len(v) for v in open_work.values())
     save(configs, log, total, total - done, fr.route_state(ff, hist), done=True)
+    tf = run / "route_times.json"   # seconds per phase and config (scripts/scale_report.py)
+    old = json.loads(tf.read_text()) if prior and tf.exists() else []
+    atomic_write_json(tf, old + fr.TIMES)
     print(f"fabtest route: {len(prior) + len(configs)} configs, {done} of {total} items "
           f"({100 * done / total:.2f}%), {time.time() - t0:.0f} s -> {out}")
     return out
