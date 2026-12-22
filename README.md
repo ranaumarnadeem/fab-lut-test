@@ -57,10 +57,9 @@ writes the LED session as `ports/led.vec`, which
 passes the replay on the complete fabric RTL like the port test (`R n` lines in the port
 vectors: the line above holds for n more clocks).
 
-Per tile type against the defaults: LUT4AB 95.0% to 99.1%, RegFile 81.5% to 97.7%, top-level
-wiring 89.5% to 97.0%, RAM_IO 85.5% to 95.0%, DSP 95.7% to 98.2%, W_IO 92.2% to 100%; no
-part loses coverage (620 faults gained, 13 lost). The mean X share at the pads is 11.0%
-(defaults: 43.6%). On the sample the options were tuned on, the recipe gives 98.55% (98.88%
+Per tile type (recommended / defaults): LUT4AB 99.1% / 95.0%, RegFile 97.7% / 81.5%,
+top-level wiring 97.0% / 89.5%, RAM_IO 95.0% / 85.5%, DSP 98.2% / 95.7%, W_IO 100% / 92.2%.
+The mean X share at the pads is 11.0% (defaults: 43.6%). On the sample the options were tuned on, the recipe gives 98.55% (98.88%
 without memories) and the defaults 92.66% (92.86%). Every config passes a fault-free check
 against the gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous
 `bit_gen` (96 of 96 each).
@@ -118,52 +117,25 @@ scripts/fabtest route $W --run h --extend --configs 8 $S --opt en=1 --opt enoff=
 scripts/fabtest faultsim $W --run h --drop --sample 10000     # only the new configs are simulated
 ```
 
-On the demo this takes about half an hour. `faultsim --drop` simulates the configs in
-order, each on the faults no earlier config detects, and writes the coverage after every
-config to `faultsim/curve.json`. 96 configs and 64 vectors are the recommended budget.
-Measured on an earlier recipe, 256 configs add about 0.3 points for 2.7 times the tester time;
-256 vectors add 0.06 points for 6% more tester time (loading the bitstream dominates) but about
-5 times the fault-simulation time. The option figures from here on are on the seed-2 sample.
-`xpulse` was measured as an overlay on the routed configs (+0.11 points); the other options
-were measured in full re-routes against the same sample. `loopedges` adds 0.38 points on
-top of the others (98.03% to 98.41%, z +4.3, no part loses coverage). With the defaults,
-`srfix` and `loopedges` together raise the coverage from 90.56% to 92.66% (z +10.6, no part
-loses coverage; `srfix` alone 91.77%). Without an SR pulse `loopedges` stays off: no flop is
-reset, and its longer loop-free paths carry the X of the flops to the pads (99% of the pad
-outputs X in the first 4 configs, against 65% without it).
+On the demo the commands take about half an hour; `fabtest run` about an hour, half of it
+the report's fault simulation. `faultsim --drop` simulates the configs in order, each on the
+faults no earlier config detects, and writes the coverage after every config to
+`faultsim/curve.json`. 96 configs and 64 vectors are the recommended budget: 256 configs add
+about 0.3 points for 2.7 times the tester time, 256 vectors 0.06 points for 6% more tester
+time and 5 times the fault-simulation time.
 
 The suite builds the tail on its own fault sample (seed 3), so the report's sample stays
-unseen. On the demo it gives 98.40% (98.73% without memories) on the seed-2 sample, the
-same as the commands within the noise (18 faults gained, 19 lost); with the tail on the
-commands' sample (seed 1) it builds the same 96 configs. On the fresh sample it gave 98.20%
-(98.51% without memories), again the same as the commands. These figures are from before the
-last pass (all 48 extension configs with the options above). The last 8 configs with the EN
-and W_IO options replace 8 of them: 98.35% (98.66% without memories) on the fresh sample
-(z +3.0, 20 faults gained, 5 lost: EN / SR +9, W_IO +4, MUX8LUT +2) and 98.55% on the tuning
-sample (z +3.4); the clock network goes from 252 to 278 of 278 faults. `fabtest run` takes
-about an hour there, half of it the report's fault simulation.
+unseen; with the tail on the commands' sample (seed 1) it builds the same 96 configs.
+Without an SR pulse `loopedges` stays off: no flop is reset, and its longer loop-free paths
+carry the X of the flops to the pads.
 
-Experimental, no proven gain (off by default, default output unchanged): the route options
-`comb`, `combcfg`, `srmix`, `bidirfix` (z +0.8), `cutfix` (z +1.2), `enpads=8` in every 4th
-config (z +0.4: an EN tree in 17 of the 24 EN configs instead of 3, 8 more EN / SR faults,
-the rest within the noise; the recipe uses it only in its last 8 configs), `wioreg=1` in
-every config (z -6.0, net -71 faults: the W_IO flops are found, but more is lost elsewhere,
-most in the LUT4AB switch matrices), `dspclr` (z +0.4: every MULADD's clr from a pad in the
-DSP-mode configs, 8 of the 9 missed clr faults found, the rest within the noise) and
-`dsppass=2` (z 0.0: routes through the MULADDs outside the DSP-mode configs, 14 of the 29
-missed DSP faults found, 11 of them the JW2BEG7 / J2MID jump legs, the rest within the
-noise), and the pack kind `ensr`. `dspclr` and `dsppass=2` together find 22 of the 29 but
-lose as many elsewhere (z 0.0, RAM_IO -6, pad X share 9.6% to 11.6%): the MULADD registers
-take no reset, and their power-up X loops through the LUT flops to the end of a DSP-mode
-config. `dspxdrop=1` builds those configs again without the MULADD state that stays X. With
-`dspclr` and `dsppass=2` it gives 98.60% (z +2.4, 23 of the 29 found, pad X share 8.6%) but
-RAM_IO still falls (-5, also against the same recipe re-routed without the options), so it
-stays off; alone it loses (z -1.9, DSP -8, most of them found before by DSP-mode configs,
-whose MULADD state it drops). On the fresh sample the three together gain nothing that can
-be told from noise: 98.27% (z +0.5) with the commands, 98.29% (z +1.0) with the suite. With
-them 71 of the 96 configs also fail the Icarus replay with X outputs (no wrong value):
-`dsppass=2` routes MULADD outputs back to MULADD inputs, and the RTL's `+` and `*` turn the
-whole word X on one X bit, so the X never leaves. The gates resolve it.
+Experimental, off by default (no gain that can be told from noise): the route options
+`comb`, `combcfg`, `srmix`, `bidirfix`, `cutfix`, `dspclr`, `dsppass=2`, `dspxdrop=1` and the
+pack kind `ensr`. `wioreg=1` in every config loses coverage elsewhere (most in the LUT4AB
+switch matrices), so the recipe uses it only in its last 8 configs. With `dsppass=2` most
+configs fail the Icarus replay with X outputs (no wrong value): it routes MULADD outputs back
+to MULADD inputs, and the RTL's `+` and `*` turn the whole word X on one X bit. The gates
+resolve it.
 
 **Scope: the fabric without memories.** With
 
