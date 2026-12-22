@@ -1,6 +1,8 @@
 # The recommended recipe (README): 24 router configs with the recommended options, a pack
-# tail to 48 built on its own fault sample (seed 3, not the report's), then 48 more router
-# configs: 96 configs. On the demo about half an hour.
+# tail to 48 built on its own fault sample (seed 3, not the report's), 40 more router
+# configs, then 8 with an EN tree in every config entering each tile through a rotated
+# J_EN_BEG0 leg and the W_IO registered pad inputs (enrot, wioreg): 96 configs. On the demo
+# about half an hour.
 name = "recommended"
 sr_pulse = true
 mem_init = true
@@ -46,5 +48,15 @@ sample = 10000
 seed = 3
 
 [[pass]]
-configs = 48
+configs = 40
 chains = 2
+
+[[pass]]
+configs = 8
+chains = 2
+[pass.opts]
+en = 1
+enoff = 0
+enpads = 8
+enrot = 1
+wioreg = 1
