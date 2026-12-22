@@ -14,6 +14,7 @@ From the spec (fabtest/spec.py) and the project copy:
      SRAM model's read during a write of the same address); every net bit with more than
      one name keeps one (the name inside the instance that drives it), as gen_faults needs;
   4. patterns/faults/gen_faults.py; faults inside models and on the X sources left out.
+With --netlist the tiles come from their hardened netlists instead of step 1 (hardened.py).
 Outputs in <work>/synth/: netlist.json (+ netlist.key.json, its content hash), faults.csv,
 tiles/*.json, logs.
 """
@@ -31,6 +32,7 @@ from pathlib import Path
 
 from fabtest.paths import REPO as ROOT  # noqa: E402
 from fabtest.paths import SYNTH, ext_tool  # noqa: E402
+from fabtest.synth import hardened  # noqa: E402
 from fabtest.util import atomic_open, atomic_write_json, sha1_file  # noqa: E402
 TEMPLATE = SYNTH / "synth_generic.ys.in"
 MODELS = {"sram_1rw1r_32_256_8_sky130": ROOT / "rtl" / "bram" / "sram_model.v"}
@@ -183,11 +185,13 @@ def _script(top: str, sources: list[Path], out: Path) -> str:
     return "\n".join(lines)
 
 
-def _run(top: str, sources: list[Path], outdir: Path) -> Path:
+def _run(top: str, sources: list[Path], outdir: Path, spec=None) -> Path:
+    """One module to generic gates; spec: a hardened tile, from <work>/hardened/ instead."""
     out = outdir / top
     j = out.with_suffix(".json")
     ys = outdir / f"{top}.ys"
-    script = _script(top, sources, out)
+    script = _script(top, sources, out) if spec is None else \
+        f"# {yosys_version()}\n" + hardened.script(top, spec.work, SYNTH / "xor_decompose.v", out)
     if j.exists() and ys.exists() and ys.read_text() == script and \
             all(j.stat().st_mtime > p.stat().st_mtime for p in sources):
         return j   # up to date: the same script, newer than its sources
@@ -201,8 +205,11 @@ def _run(top: str, sources: list[Path], outdir: Path) -> Path:
     if r.returncode != 0:
         log = (outdir / f"{top}.log").read_text()[-3000:] if (outdir / f"{top}.log").exists() else r.stderr
         raise SystemExit(f"fabtest synth: yosys failed on {top}:\n{log}")
+    if spec is not None:
+        t = spec.types.get(top)
+        hardened.tidy(j, top, t["config_bits"] if t else None)
     tmp.replace(ys)
-    return out.with_suffix(".json")
+    return j
 
 
 def _top_modules(spec) -> list[str]:
@@ -434,12 +441,25 @@ def stamp_hash(work: Path) -> str:
             h.update(f.read_bytes())
     if KEEP_CLKBUF:
         h.update(b"keep clk_buf")
+    for f in hardened.files(work):
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
     return h.hexdigest()
 
 
-def build(spec, work: Path, jobs: int = 4, force: bool = False) -> Path:
+def build(spec, work: Path, jobs: int = 4, force: bool = False, netlist: str | None = None,
+          cells: Path | None = None) -> Path:
+    """netlist: a hardened project (its tiles replace the RTL ones, also in later calls), or
+    "rtl" to go back to the RTL; cells: the PDK's liberty file."""
     from fabtest import project
     out = work / "synth"
+    if netlist == "rtl":
+        shutil.rmtree(hardened.folder(work), ignore_errors=True)
+    elif netlist is not None:
+        if cells is None:
+            raise SystemExit("fabtest synth: --netlist needs --cells LIB, the PDK's liberty file")
+        hardened.store(work, Path(netlist), Path(cells), _top_modules(spec), yosys())
+    hard = hardened.active(work)
     h = stamp_hash(work)
     if not force and project.stamp_ok(work, "synth", h) and (out / "netlist.json").exists() \
             and (out / "faults.csv").exists():
@@ -448,7 +468,9 @@ def build(spec, work: Path, jobs: int = 4, force: bool = False) -> Path:
     tiles = out / "tiles"
     tiles.mkdir(parents=True, exist_ok=True)
     mods = _top_modules(spec)
-    jobs_l = [(m, _sources(spec, m)) for m in mods]
+    # a hardened tile's sources: its netlist and the gates of the PDK's cells
+    jobs_l = [(m, [hardened.folder(work) / f"{m}.v", hardened.folder(work) / "cells.json"], spec) if hard
+              else (m, _sources(spec, m)) for m in mods]
     macro_src = {}
     for m in spec.d["top"]["macros"]:
         src = spec.proj / "Fabric" / f"{m['module']}.v"
@@ -459,9 +481,10 @@ def build(spec, work: Path, jobs: int = 4, force: bool = False) -> Path:
     for name, model in MODELS.items():
         if any(name in p.read_text() for p in macro_src.values()):
             jobs_l.append((name, [model]))
-    print(f"fabtest synth: {len(jobs_l)} modules ({', '.join(m for m, _ in jobs_l)})", flush=True)
+    print(f"fabtest synth: {len(jobs_l)} modules ({', '.join(j[0] for j in jobs_l)})"
+          + (", tiles from the hardened netlists" if hard else ""), flush=True)
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        res = list(ex.map(lambda j: _run(j[0], j[1], tiles), jobs_l))
+        res = list(ex.map(lambda j: _run(j[0], j[1], tiles, *j[2:]), jobs_l))
     # a macro's json also holds its blackboxes: the models replace them
     for mod in macro_src:
         p = tiles / f"{mod}.json"
@@ -507,9 +530,9 @@ def faults(out: Path) -> Path:
         r, w = csv.reader(src), csv.writer(fh)
         w.writerow(next(r))
         for n, row in enumerate(r, 1):   # id, path, ...
-            if not model_inst.search(row[1]) and not row[1].startswith("XSRC"):
+            if not model_inst.search(row[1]) and not row[1].startswith("XSRC") and not hardened.CELLINT.search(row[1]):
                 w.writerow([kept, *row[1:]])
                 kept += 1
     allf.unlink()
-    print(f"fabtest synth: {kept} faults (of {n}; models and X sources left out)", flush=True)
+    print(f"fabtest synth: {kept} faults (of {n}; nets inside models or cells and X sources left out)", flush=True)
     return out / "faults.csv"
