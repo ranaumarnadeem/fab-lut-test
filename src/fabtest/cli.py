@@ -78,7 +78,7 @@ def cmd_run(a) -> None:
     global _RUN
     from fabtest import pipeline
     _RUN = pipeline.run_all(Path(a.project), a.suite, a.run, a.configs, a.sample, a.jobs, not a.no_export,
-                     Path(a.work) if a.work else None, a.cfgtest, a.force)
+                     Path(a.work) if a.work else None, a.cfgtest, a.force, a.full_sim)
 
 
 def cmd_init(a) -> None:
@@ -374,6 +374,9 @@ def main(argv=None) -> None:
     p.add_argument("--work", help="work dir (default: build/fabtest/<project>-<hash>)")
     p.add_argument("--force", action="store_true",
                    help="a run holding other configs or another fault sample: move them aside and redo")
+    p.add_argument("--full-sim", action="store_true",
+                   help="simulate every fault under every config (default: a fault is dropped once "
+                        "detected; same coverage). For compact, and the best config order in export's plan")
     p = sub.add_parser("init", help="copy and parse a FABulous project")
     p.add_argument("project")
     p.add_argument("--work")

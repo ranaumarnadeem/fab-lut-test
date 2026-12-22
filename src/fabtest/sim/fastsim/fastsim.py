@@ -479,11 +479,17 @@ def fault_free(nl: Netlist, stims: list, jobs: int = os.cpu_count() or 1, limit_
         return dict(ex.map(one, stims))
 
 
+def lane_words(n_faults: int, n_stims: int, jobs: int) -> int:
+    """Lane words per kernel run: 16 (a quarter less time per fault than 8, twice the memory per
+    thread) when that still leaves two runs per thread, else 8. The statuses do not depend on it."""
+    return 16 if -(-n_faults // (64 * 16 - 1)) * n_stims >= 2 * jobs else 8
+
+
 def run_faults(netlist: str, stims: list[Stim], faults: list[dict], jobs: int = os.cpu_count() or 1,
-               W: int = 8, do_collapse: bool = True, nl: Netlist | None = None, quiet: bool = False,
+               W: int | None = None, do_collapse: bool = True, nl: Netlist | None = None, quiet: bool = False,
                limit_factor: int = 20):
     """Fault-simulate `faults` (dicts with net, polarity) under every stimulus.
-    Returns (config names, per fault {config: status})."""
+    W: lane words (default lane_words). Returns (config names, per fault {config: status})."""
     nl = nl or Netlist(netlist)
     missing = [f["net"] for f in faults if f["net"] not in nl.net_bit]
     if missing:
@@ -496,6 +502,7 @@ def run_faults(netlist: str, stims: list[Stim], faults: list[dict], jobs: int = 
     observed = {nl.port_bits[n] for st in stims for n in st.out_names}
     reps = collapse(nl, items, observed) if do_collapse else list(range(len(items)))
     todo = sorted(set(reps))
+    W = W or lane_words(len(todo), len(stims), jobs)
     per = 64 * W - 1
     batches = [todo[k:k + per] for k in range(0, len(todo), per)]
     eng = Engine(nl, stims, W, limit_factor=limit_factor)

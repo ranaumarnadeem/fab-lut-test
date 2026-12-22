@@ -1,4 +1,4 @@
-"""Fault pruning for drop-mode fault simulation (FABTEST_PRUNE=1, off by default).
+"""Fault pruning for drop-mode fault simulation (on by default; FABTEST_PRUNE=0: off).
 
 Under one config, most (fault, config) pairs cannot change a sampled output: the fault's net
 is held at its stuck value by the loaded configuration (class N), or no path of non-constant
@@ -37,7 +37,7 @@ _LIB = None
 
 
 def enabled() -> bool:
-    return os.environ.get("FABTEST_PRUNE", "0") not in ("", "0")
+    return os.environ.get("FABTEST_PRUNE", "1") not in ("", "0")
 
 
 def _lib():
