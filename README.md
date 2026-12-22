@@ -130,6 +130,12 @@ unseen; with the tail on the commands' sample (seed 1) it builds the same 96 con
 Without an SR pulse `loopedges` stays off: no flop is reset, and its longer loop-free paths
 carry the X of the flops to the pads.
 
+**Parallel routing** (`--opt batch=4`, off by default): four configs are routed at the same time,
+each on its own share of the uncovered targets. Routing 24 configs on the demo takes 100 s instead
+of 244 s. The 96 configs cover the same within the sampling error (paired z +1.34 and -1.00 on two
+samples of 10,000 faults, -1.00 on 10,000 more in RAM_IO, the tile type that varied most), but they are
+other configs than the sequential router's: the result depends on `batch`, not on timing.
+
 Experimental, off by default (no gain that can be told from noise): the route options
 `comb`, `combcfg`, `srmix`, `bidirfix`, `cutfix`, `dspclr`, `dsppass=2`, `dspxdrop=1` and the
 pack kind `ensr`. `wioreg=1` in every config loses coverage elsewhere (most in the LUT4AB

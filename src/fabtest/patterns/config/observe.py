@@ -569,7 +569,7 @@ def set_novel(g, cfg) -> list:
     return cc
 
 
-def best_of(g, arr, open_work: dict, hist: dict, bias: int, seed, k: int):
+def best_of(g, arr, open_work: dict, hist: dict, bias: int, seed, k: int, fill_work: dict | None = None):
     """opt bestof=K: K candidates of the config (CAND 0..K-1), each graded as route_all grades
     a config; the one with the most newly shown open items is kept (the first on a tie).
     Nothing of the others reaches hist / open_work / the novelty counts (route_all commits the
@@ -582,9 +582,10 @@ def best_of(g, arr, open_work: dict, hist: dict, bias: int, seed, k: int):
     try:
         for j in range(k):
             CAND = j
-            sels = fr.build_config(g, open_work, hist, bias, seed)
+            sels = fr.build_config(g, open_work, hist, bias, seed, fill_work)
             shown = fr.grade_as_driven(arr, sels)
-            sc = sum(len(open_work[key] & items) for key, items in shown.items() if key in open_work)
+            full = open_work if fill_work is None else fill_work
+            sc = sum(len(full[key] & items) for key, items in shown.items() if key in full)
             scores.append(sc)
             if best is None or sc > best[0]:
                 best = (sc, sels, shown, getattr(g, "last_seed", None), getattr(g, "last_rlog", None),

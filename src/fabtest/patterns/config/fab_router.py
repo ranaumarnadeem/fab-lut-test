@@ -117,6 +117,9 @@ MEM_INIT_N = 8
 #             address bits 1..7 (rotating) from role pads on both ports, bit 0 and the data from
 #             role pads, all 8 words written in the init vectors, then the 7 vectors of
 #             br_proto_roles after the pulse; the role pads are shared with rfproto's role map
+#   batch=P   (batch.py) P configs at a time in P processes, each on its own share of the open
+#             codes; the result depends on P, not on timing. batchtail=N: the last N configs of the
+#             pass one after another again
 OPTS: dict = {}
 
 MEM_INIT_LEN = {0: 2, 1: 4, 2: 8}   # meminit=2: init vectors by write width code (C0 C1)
@@ -684,7 +687,8 @@ def _phase(name: str, t0: float) -> float:
     return t
 
 
-def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) -> dict:
+def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None, fill_work: dict | None = None) -> dict:
+    """fill_work (batch.py): the open work the fill prefers, when open_work is only this config's share."""
     g0 = g
     tp = time.perf_counter()
     if OPTS:   # --opt carry: the carry graph in the carry configs (lutmodes)
@@ -744,7 +748,7 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
         free = [i for i in g.real if i not in cfg.sel]
         nfree, nfree_obs = len(free), sum(1 for i in free if cfg.obs_has(g.net_of[i]))
     tp = _phase("covers", tp)
-    sels = fill(g, cfg, open_work, bias)
+    sels = fill(g, cfg, open_work if fill_work is None else fill_work, bias)
     _phase("fill", tp)
     if opt("order") or opt("rlog") or opt("reobs"):   # observe.py: after the fill, whose codes observe more
         from fabtest.patterns.config import observe
@@ -2014,19 +2018,9 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
 
     def state() -> dict:   # (stall is 0 at every checkpoint; the n-detect counts follow from prior)
         return route_state(arr, hist)
-    while len(configs) < max_configs and any(open_work.values()):
-        t0 = time.time()
-        _PHASE.clear()
-        scores = None
-        b = idx0 + len(configs) + RETRY_STEP * stall
-        if int(opt("bestof")) > 1:   # observe.py: the best of K candidates
-            from fabtest.patterns.config import observe
-            sels, shown, scores = observe.best_of(g, arr, open_work, hist, b, seed, int(opt("bestof")))
-        else:
-            sels = build_config(g, open_work, hist, b, seed)
-            tp = time.perf_counter()
-            shown = grade_as_driven(arr, sels)   # the reset pulse, the BlockRAM init values
-            _phase("grade", tp)
+
+    def commit(sels, shown, used, last_seed, rlog, scores, times, t0) -> bool:
+        """A built config's items, counts and log entry (kept when it shows an open item)."""
         for t, o in g.ids:
             k = sels[t].get(o, 0) if arr.MT(t)[o].model != "direct" else 0
             key = (t, o, k)
@@ -2038,23 +2032,58 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
                 gained += _take(open_work, key, items, seen)
         left = sum(len(v) for v in open_work.values())
         TIMES.append({"index": idx0 + len(configs), "kept": gained > 0, "seconds": round(time.time() - t0, 2),
-                      **{k: round(v, 2) for k, v in _PHASE.items()}})
+                      **{k: round(v, 2) for k, v in times.items()}})
         if verbose:
             print(f"  config {len(configs):2d}: +{gained} items, {left} of {total} open "
                   f"({time.time() - t0:.0f} s)", flush=True)
         if gained == 0:
-            stall += 1
+            return False
+        if opt("novel") or opt("fillnovel"):   # observe.py: the kept config's observed codes
+            from fabtest.patterns.config import observe
+            observe.novel_commit(g, used)
+        configs.append({arr.tn(t): s for t, s in sels.items()})
+        log.append({"gain": gained, "open": left, **({"backbone": last_seed} if last_seed else {}),
+                    **({"rlog": rlog} if opt("rlog") else {}),
+                    **({"bestof": scores} if scores is not None else {})})
+        return True
+
+    # lost: configs without gain that the next bias goes past: all of the batches', those since the
+    # last kept config of the sequential router (a batch has tried the biases after a lost one)
+    nbatch, lost, retry = max(1, int(opt("batch", 1))), 0, 0
+    while len(configs) < max_configs and any(open_work.values()):
+        t0 = time.time()
+        n = min(nbatch, max_configs - len(configs) - int(opt("batchtail")))
+        if n > 1:
+            from fabtest.patterns.config import batch
+            b0, kept0 = idx0 + len(configs) + RETRY_STEP * lost, len(configs)
+            for r in batch.build(g, arr, open_work, hist, range(b0, b0 + n), seed):
+                if commit(*r, t0):
+                    stall = 0
+                else:
+                    stall, lost = stall + 1, lost + 1
+            if checkpoint is not None and len(configs) > kept0:
+                checkpoint(configs, log, total, log[-1]["open"], state())
             if stall >= stall_max:
                 break
             continue
-        stall = 0
-        if opt("novel") or opt("fillnovel"):   # observe.py: the kept config's observed codes
+        _PHASE.clear()
+        scores = None
+        b = idx0 + len(configs) + RETRY_STEP * (lost + retry)
+        if int(opt("bestof")) > 1:   # observe.py: the best of K candidates
             from fabtest.patterns.config import observe
-            observe.novel_commit(g, g.last_used)
-        configs.append({arr.tn(t): s for t, s in sels.items()})
-        log.append({"gain": gained, "open": left, **({"backbone": g.last_seed} if getattr(g, "last_seed", None) else {}),
-                    **({"rlog": g.last_rlog} if opt("rlog") else {}),
-                    **({"bestof": scores} if scores is not None else {})})
+            sels, shown, scores = observe.best_of(g, arr, open_work, hist, b, seed, int(opt("bestof")))
+        else:
+            sels = build_config(g, open_work, hist, b, seed)
+            tp = time.perf_counter()
+            shown = grade_as_driven(arr, sels)   # the reset pulse, the BlockRAM init values
+            _phase("grade", tp)
+        if not commit(sels, shown, getattr(g, "last_used", None), getattr(g, "last_seed", None),
+                      getattr(g, "last_rlog", None), scores, _PHASE, t0):
+            stall, retry = stall + 1, retry + 1
+            if stall >= stall_max:
+                break
+            continue
+        stall = retry = 0
         if checkpoint is not None:
-            checkpoint(configs, log, total, left, state())
+            checkpoint(configs, log, total, log[-1]["open"], state())
     return configs, open_work, total, log, hist
