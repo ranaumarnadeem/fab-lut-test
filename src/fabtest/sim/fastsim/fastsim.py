@@ -71,7 +71,8 @@ FSIM_ARGS = ([_I] * 3 + [_V] * 9 + [_I] + [_V] * 2 + [_I]          # netlist
              + [_I, _V, _V] + [_V, _V, _L]                          # faults, results, limit
              + [_I, _V, _V, _V, _V]                                 # deposits
              + [_V, _I, _V, _V, _V, _V, _V]                         # storage tracking
-             + [_V, _I, _V, _V])                                    # detmap, osc mode, dump
+             + [_V, _I, _V, _V]                                     # detmap, osc mode, dump
+             + [_I, _V, _I])                                            # deposit step, looked-at outputs
 
 
 def build_lib() -> ctypes.CDLL:
@@ -115,11 +116,12 @@ def _out(a, dtype, size: int, what: str) -> np.ndarray:
 
 
 def kernel(lib, nl: "Netlist", W: int, in_nets, rows, sample, out_nets, fnet, fpol, res, gold,
-           limit: int, init=None, store=None, detmap=None, dump=None) -> int:
+           limit: int, init=None, store=None, detmap=None, dump=None, init_step: int = 0, care=None) -> int:
     """One fsim_run call with its arguments checked (dtype, shape, lanes); returns its code
     (0, or -1: the fault-free lane oscillated). init: (Q nets, h, l, m) deposits, h / l / m
     [n_init, W]; store: (wr, pw or None, stq_h, stq_l), each [n_store, W]; detmap [n_out, W];
-    dump: (h, l) [n_nets] (W = 1)."""
+    dump: (h, l) [n_nets] (W = 1). init_step: the deposits come before this step; care: uint8
+    [n_samples * n_out], 0 where an output is not looked at."""
     if not 1 <= W <= MAXW:
         raise ValueError(f"fastsim: W={W} lane words, the kernel takes 1..{MAXW}")
     in_nets = _in(in_nets, np.int32, (len(in_nets),), "in_nets")
@@ -151,6 +153,8 @@ def kernel(lib, nl: "Netlist", W: int, in_nets, rows, sample, out_nets, fnet, fp
         st_slot, st_net = p(nl.st_slot), p(nl.st_net)
     if detmap is not None:
         _out(detmap, np.uint64, len(out_nets) * W, "detmap")
+    if care is not None:
+        care = _in(care, np.uint8, (int(sample.sum()) * len(out_nets),), "care flags")
     dh = dl = None
     if dump is not None:
         if W != 1:
@@ -163,7 +167,8 @@ def kernel(lib, nl: "Netlist", W: int, in_nets, rows, sample, out_nets, fnet, fp
         len(in_nets), p(in_nets), n_steps, p(rows), p(sample), len(out_nets), p(out_nets),
         n_f, p(fnet), p(fpol), p(res), p(gold), int(limit),
         n_init, *iargs, st_slot, n_store, st_net, *sargs,
-        p(detmap) if detmap is not None else None, osc_local(), dh, dl)
+        p(detmap) if detmap is not None else None, osc_local(), dh, dl,
+        int(init_step), p(care) if care is not None else None, int(nl.mapped))
     if rc == -2:
         raise MemoryError("fastsim: the kernel ran out of memory")
     if rc == -3:
@@ -221,7 +226,10 @@ class Netlist:
 
     def _build(self, name: str, path: Path) -> None:
         self.name = name
+        self.x_lost: dict[str, tuple[int, int]] = {}   # mapped: per config, (expected values that are X, all)
         _, mod = gen_faults.load_top(path, None)
+        # tiles from hardened netlists (synth/hardened.py): the nets inside a standard cell
+        self.mapped = any("cellint__" in n for n in mod["netnames"])
         bits = gen_faults.analyse(mod)
         maxbit = max([b for c in mod["cells"].values() for s in c["connections"].values()
                       for b in s if isinstance(b, int)] +
@@ -382,7 +390,7 @@ class Engine:
         self.lib = build_lib()
         self.nl, self.W, self.limit = nl, W, limit_factor * nl.n_cells
         self.stims = stims
-        self.checked: set[str] = set()
+        self.checked: set[tuple] = set()
         self.prepared = []
         for st in stims:
             in_nets = np.array([nl.port_bits[n] for n in st.in_names], dtype=np.int32)
@@ -393,9 +401,11 @@ class Engine:
         """batch: [(net bit, polarity)] (at most 64 W - 1) -> per config, a status per fault"""
         return [self.run_one(batch, ci) for ci in range(len(self.prepared))]
 
-    def run_one(self, batch: list[tuple[int, int]], ci: int, dump=None) -> list[str]:
+    def run_one(self, batch: list[tuple[int, int]], ci: int, dump=None, state: tuple | None = None) -> list[str]:
         """The batch under config ci only (run_faults runs (batch, config) pairs in parallel).
-        dump: (h, l) uint64 [n_nets], filled with every net's final value (W = 1)."""
+        dump: (h, l) uint64 [n_nets], filled with every net's final value (W = 1).
+        state: (seed, step): a power-up state (power_state), only the outputs the model defines
+        are looked at, and the fault-free lane must give every one of them."""
         lib, nl, W = self.lib, self.nl, self.W
         fnet = [b for b, _ in batch]
         fpol = [p for _, p in batch]
@@ -403,22 +413,33 @@ class Engine:
             res = np.zeros(64 * W, dtype=np.uint8)
             ns = int(sample.sum())
             gold = np.zeros(max(1, ns * len(out_nets)), dtype=np.uint8)
+            kw = {}
+            if state is not None:
+                kw = {"init": power_state(nl, W, in_nets, state[0]), "init_step": state[1],
+                      "care": np.array([e != "x" for y in st.expected for e in y], dtype=np.uint8)}
             rc = kernel(lib, nl, W, in_nets, rows, sample, out_nets, fnet, fpol, res, gold, self.limit,
-                        dump=dump)
+                        dump=dump, **kw)
             gold = gold[:ns * len(out_nets)]
             if rc != 0:
                 raise RuntimeError(f"{st.name}: the fault-free lane did not settle")
             self.last_gold = (gold, len(out_nets))   # fault-free outputs per sample (2 = X)
-            if st.expected is not None and st.name not in self.checked:   # the same in every batch
+            if st.expected is not None and (st.name, state) not in self.checked:   # the same in every batch
                 n_out = len(out_nets)
                 g = ["".join("x" if v == 2 else str(v) for v in gold[k * n_out:(k + 1) * n_out])
                      for k in range(ns)]
-                # "x" in the model: not compared (the gates may be defined there)
-                ok = [all(e == "x" or a == e for a, e in zip(x, y)) for x, y in zip(g, st.expected)]
+                # "x" in the model: not compared (the gates may be defined there). On a netlist of
+                # standard cells an X where the model has a value is a lost observation, not an
+                # error: logic optimized across a tile loses values in three-valued simulation that
+                # the chip defines, and no fault is detected at an output that is X without it
+                ok = [all(e == "x" or a == e or (nl.mapped and state is None and a == "x") for a, e in zip(x, y))
+                      for x, y in zip(g, st.expected)]
                 if len(g) != len(st.expected) or not all(ok):
                     bad = ok.index(False) if not all(ok) else min(len(g), len(st.expected))
                     raise RuntimeError(f"{st.name}: fault-free lane differs from the model at sample {bad}")
-                self.checked.add(st.name)
+                self.checked.add((st.name, state))
+                if nl.mapped and state is None:
+                    known = [a for x, y in zip(g, st.expected) for a, e in zip(x, y) if e != "x"]
+                    nl.x_lost[st.name] = (known.count("x"), len(known))
             v = res[1:len(batch) + 1]
             return np.where(v & 1, "D", np.where(v & 4, "T", np.where(v & 2, "P", "U"))).tolist()
 
@@ -489,6 +510,42 @@ def fault_free(nl: Netlist, stims: list, jobs: int = os.cpu_count() or 1, limit_
             return st.name, str(e)
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
         return dict(ex.map(one, stims))
+
+
+def power_state(nl: Netlist, W: int, in_nets, seed: int) -> tuple:
+    """A random power-up state as kernel deposits, the same in every lane: 0 or 1 on every net but
+    the inputs, the constants and the latches (the kernel sets only those X at that step). Not the
+    storage alone: logic shared between muxes closes loops of gates that no configuration closes
+    as a function, and a loop that starts at X stays X, though it settles from any 0 / 1."""
+    held = np.zeros(nl.n_nets, dtype=bool)
+    held[nl.n_nets - nl.n_const:] = True
+    held[in_nets] = True
+    held[[n for n, latch in zip(nl.st_net, nl.store_is_latch) if latch]] = True
+    nets = np.flatnonzero(~held).astype(np.int32)
+    one = np.random.default_rng(seed).integers(0, 2, len(nets)).astype(bool)
+    full = ~np.uint64(0)
+    h = np.repeat(np.where(one, full, np.uint64(0)).astype(np.uint64)[:, None], W, axis=1)
+    return nets, h, ~h, np.full((len(nets), W), full, dtype=np.uint64)
+
+
+def by_states(nl: Netlist, st: Stim, items: list[tuple[int, int]], step: int, states: int, jobs: int,
+              limit_factor: int = 20) -> list[bool]:
+    """Per fault (net bit, polarity): detected by st from every one of `states` random power-up
+    states (power_state, at step). A state is simulated only for the faults detected from all the
+    earlier ones. RuntimeError when the fault-free lane differs from the model."""
+    from concurrent.futures import ThreadPoolExecutor
+    reps = collapse(nl, items, {nl.port_bits[n] for n in st.out_names})
+    left = sorted(set(reps))
+    for q in range(states):
+        W = lane_words(len(left), 1, jobs)
+        per = 64 * W - 1
+        eng = Engine(nl, [st], W, limit_factor=limit_factor)
+        bl = [left[k:k + per] for k in range(0, len(left), per)] or [[]]   # [] still checks the lane
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+            res = list(ex.map(lambda b: eng.run_one([items[k] for k in b], 0, state=(q + 1, step)), bl))
+        left = [k for b, r in zip(bl, res) for k, v in zip(b, r) if v == "D"]
+    hit = set(left)
+    return [r in hit for r in reps]
 
 
 def lane_words(n_faults: int, n_stims: int, jobs: int) -> int:

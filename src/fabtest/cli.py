@@ -111,7 +111,7 @@ def cmd_synth(a) -> None:
     from fabtest import spec, synth
     w = _work(a.work)
     s = spec.load(w)
-    synth.build(s, w, _jobs(a, s), a.force)
+    synth.build(s, w, _jobs(a, s), a.force, a.netlist, a.cells)
 
 
 _RUN: Path | None = None   # the run a command worked on: main() records it in run.json
@@ -192,7 +192,7 @@ def cmd_faultsim(a) -> None:
     fs = s.cfg["faultsim"]
     pick = lambda v, k: fs[k] if v is None else v   # noqa: E731
     pipeline.faultsim(s, w, run, pick(a.sample, "sample"), pick(a.seed, "seed"), pick(a.chunk, "chunk"),
-                      pick(a.jobs, "jobs"), a.force, drop=a.drop)
+                      pick(a.jobs, "jobs"), a.force, drop=a.drop, states=a.states)
     print(pipeline.report(s, run), end="")
 
 
@@ -386,6 +386,9 @@ def main(argv=None) -> None:
     p.add_argument("--bels", action="store_true")
     p = sub.add_parser("synth", help="gate-level netlist and fault list")
     p.add_argument("work")
+    p.add_argument("--netlist", metavar="DIR", help="take the tiles from this hardened project (Tile/<T>/macro/"
+                   "final_views/nl/<T>.nl.v, or DIR/<T>.nl.v), kept for later steps; 'rtl': back to the RTL")
+    p.add_argument("--cells", type=Path, metavar="LIB", help="with --netlist: the PDK's liberty file (.lib)")
     p.add_argument("--jobs", type=int, help="yosys processes (default: fabtest.toml)")
     p.add_argument("--force", action="store_true", help="also when up to date")
     p = sub.add_parser("route", help="routed test configs (LUT chain backbone)")
@@ -415,6 +418,9 @@ def main(argv=None) -> None:
     p.add_argument("--drop", action="store_true",
                    help="fault dropping: configs in order, each only on the faults no earlier config "
                         "detects (- in the chunks; faultsim/curve.json)")
+    p.add_argument("--states", type=int, metavar="N",
+                   help="also count a fault detected from every one of N random power-up states "
+                        "(default: 8 on hardened tiles, else 0)")
     p = sub.add_parser("report", help="coverage from the fault simulation results")
     p.add_argument("work")
     p.add_argument("--run", help="run name (default: the latest run)")

@@ -30,6 +30,7 @@
 
 enum { C_AND = 0, C_OR = 1, C_NOT = 2, C_BUF = 3, C_LATCH = 4, C_DFF = 5 };
 enum { MAXW = 16 };
+enum { SWEEPS = 200 };   /* sweep_random */
 
 typedef uint64_t u64;
 
@@ -70,6 +71,8 @@ typedef struct {
     u64 *netchg;                                 /* n_nets * W: lanes changed in the check round */
     int *touched, ntouched, rec;                 /* nets with netchg bits, recording on */
     u64 *osc;                                    /* W: lanes that oscillated (reported as T) */
+    int fair, *fbuf;                             /* sweeps in random order before a lane is given up */
+    u64 rng;
 } Sim;
 
 #define VH(s, n) ((s)->V + (size_t)(n) * 2 * (s)->W)
@@ -242,6 +245,39 @@ static void eval_cell(Sim *s, int ci, u64 *chg) {
     if (set_net_f(s, c->out, c->fslot, nh, nl, chg)) push_out(s, c);
 }
 
+/* Up to s->fair sweeps over the queued cells, returns 1 when all settled. A sweep goes through the
+ * ranks once, so a change passes the whole depth in one sweep, and leaves a random quarter of the
+ * cells for the next one. Plain rank order always takes the lowest cell first: in a loop of gates
+ * that is closed only as a structure it can chase one glitch round for ever, where any mix of
+ * gate delays ends it, and the cells above the loop wait. */
+static int sweep_random(Sim *s, u64 *chg) {
+    int nw = (s->nr >> 6) + 1;
+    for (int r = 0; r < s->fair; r++) {
+        if (!s->hn && !flush(s, chg)) return 1;
+        int held = 0;
+        for (int w = 0, from = 0; w < nw; ) {
+            u64 x = s->bmap[w] & (~(u64)0 << (from & 63));
+            if (!x) { w++; from = 0; continue; }
+            int b = __builtin_ctzll(x), rk = (w << 6) + b, c = s->bhead[rk];
+            s->bhead[rk] = -1;
+            s->bmap[w] &= ~((u64)1 << b);
+            while (c >= 0) {
+                int next = s->cell[c].bnext;
+                s->cell[c].inq = 0;
+                s->hn--;
+                s->rng ^= s->rng << 13; s->rng ^= s->rng >> 7; s->rng ^= s->rng << 17;
+                if ((s->rng >> 20 & 3) == 0) s->fbuf[held++] = c;
+                else eval_cell(s, c, chg);
+                c = next;
+            }
+            if (b == 63) { w++; from = 0; } else from = b + 1;
+        }
+        while (held) hpush(s, s->fbuf[--held]);
+        s->minr = 0;
+    }
+    return !s->hn && !s->npend;
+}
+
 /* settle: until no event and no held-back flop value is left. Lanes that keep changing
  * past the limit are added to `dead` and set to X on every net. */
 static void settle(Sim *s, u64 *dead, long limit) {
@@ -252,6 +288,20 @@ static void settle(Sim *s, u64 *dead, long limit) {
     while (s->hn || flush(s, NULL)) {
         int ci = hpop(s);
         if (pops < limit) { eval_cell(s, ci, NULL); pops++; continue; }
+        if (s->fair) {
+            hpush(s, ci);
+            if (sweep_random(s, NULL)) return;
+            /* what still changes in as many sweeps again oscillates */
+            memset(chg, 0, sizeof chg);
+            if (sweep_random(s, chg)) return;
+            if (chg[0] & 1) { dead[0] |= 1; return; }
+            for (int w = 0; w < W; w++) dead[w] |= chg[w];
+            for (int n = 0; n < s->n_nets; n++)
+                for (int w = 0; w < W; w++) { VH(s, n)[w] |= chg[w]; VL(s, n)[w] |= chg[w]; }
+            for (int k = 0; k < s->n_cells; k++) hpush(s, k);
+            pops = 0;
+            continue;
+        }
         /* past the limit: watch which lanes still change for one more round */
         memset(chg, 0, sizeof chg);
         long extra = 0;
@@ -319,7 +369,24 @@ static void sim_free(Sim *s) {
     free(s->V); free(s->cell); free(s->CQH); free(s->CQL); free(s->PH); free(s->PL);
     free(s->ispend); free(s->pend); free(s->fidx); free(s->M0); free(s->M1);
     free(s->bhead); free(s->bmap);
-    free(s->oscx); free(s->netchg); free(s->touched);
+    free(s->oscx); free(s->netchg); free(s->touched); free(s->fbuf);
+}
+
+/* the power-up deposits: value h / l on the lanes of m; only_x: only where the net is X now */
+static void deposit(Sim *s, int n_init, const int *init_net, const u64 *init_h, const u64 *init_l, const u64 *init_m,
+                    int only_x) {
+    int W = s->W;
+    for (int k = 0; k < n_init; k++) {
+        int n = init_net[k];
+        u64 h[MAXW], l[MAXW];
+        for (int w = 0; w < W; w++) {
+            u64 m = init_m[(size_t)k * W + w];
+            if (only_x) m &= VH(s, n)[w] & VL(s, n)[w];
+            h[w] = (VH(s, n)[w] & ~m) | (init_h[(size_t)k * W + w] & m);
+            l[w] = (VL(s, n)[w] & ~m) | (init_l[(size_t)k * W + w] & m);
+        }
+        if (set_net(s, n, h, l, NULL)) push_readers(s, n);
+    }
 }
 
 /* One config (stimulus) for one batch of faults.
@@ -338,6 +405,13 @@ static void sim_free(Sim *s) {
  *    0); stq_h / stq_l [n_store * W] its value at the end;
  *  detmap[n_out * W]: lanes with a definite mismatch against lane 0 at output o
  *    (any sample; detected lanes keep accumulating).
+ * init_step: the deposits are made before this step instead (after a config load: a half-loaded
+ *  config can close loops, which a defined state would set ringing), on the nets still X then, and
+ *  every cell is evaluated again: init_net may hold any net; from then on fair is on; 0: before the
+ *  first.
+ * fair: what does not settle soon is evaluated in random order (sweep_random) before it counts as
+ *  oscillating: for netlists of standard cells, with loops that are closed only as a structure.
+ * care[n_samples * n_out] (or NULL): 0, the output is not looked at in that sample.
  * osc_local: 0, an oscillating lane is given up (X on every net); 1, only its oscillating
  *  nets are held at X. dump_h / dump_l (W = 1, or NULL): the final H / L of every net.
  * returns 0; -1 if the fault-free lane oscillated; -2 out of memory; -3 bad arguments.
@@ -352,7 +426,8 @@ int fsim_run(int n_nets, int n_cells, int W,
              unsigned char *res, unsigned char *gold, int64_t limit,
              int n_init, const int *init_net, const u64 *init_h, const u64 *init_l, const u64 *init_m,
              const int *st_slot, int n_store, const int *st_net, u64 *wr, u64 *pw, u64 *stq_h, u64 *stq_l,
-             u64 *detmap, int osc_local, u64 *dump_h, u64 *dump_l)
+             u64 *detmap, int osc_local, u64 *dump_h, u64 *dump_l,
+             int init_step, const unsigned char *care, int fair)
 {
     if (W < 1 || W > MAXW || n_faults < 0 || n_faults > 64 * W - 1 || n_nets < 1 || n_cells < 0)
         return -3;
@@ -361,12 +436,16 @@ int fsim_run(int n_nets, int n_cells, int W,
     s.n_nets = n_nets; s.n_cells = n_cells; s.W = W;
     s.rd_off = rd_off; s.rd_idx = rd_idx; s.dff_slot = dff_slot;
     s.osc_local = osc_local;
+    s.rng = 88172645463325252ull;
+    int64_t soon = limit < 8L * n_cells ? limit : 8L * n_cells;   /* then in random order (sweep_random) */
+    if (fair) { s.fair = SWEEPS; limit = soon; }
     size_t nd = (size_t)(n_dff ? n_dff : 1);
     size_t nc = (size_t)(n_cells ? n_cells : 1);
     if (posix_memalign((void **)&s.V, 64, (size_t)n_nets * 2 * W * 8)) s.V = NULL;
     if (posix_memalign((void **)&s.cell, 64, nc * sizeof(Cell))) s.cell = NULL;
     s.CQH = malloc(nd * W * 8); s.CQL = malloc(nd * W * 8);
     s.PH = malloc(nd * W * 8); s.PL = malloc(nd * W * 8);
+    s.fbuf = malloc(nc * sizeof(int));
     s.ispend = calloc(nd, 1); s.pend = malloc(nd * sizeof(int));
     s.fidx = malloc((size_t)n_nets * sizeof(int));
     s.M0 = calloc((size_t)(n_faults + 1) * W, 8); s.M1 = calloc((size_t)(n_faults + 1) * W, 8);
@@ -375,7 +454,7 @@ int fsim_run(int n_nets, int n_cells, int W,
     s.bhead = malloc((size_t)s.nr * sizeof(int));
     s.bmap = calloc((size_t)(s.nr >> 6) + 2, 8);
     if (!s.V || !s.cell || !s.CQH || !s.CQL || !s.PH || !s.PL || !s.ispend || !s.pend || !s.fidx ||
-        !s.M0 || !s.M1 || !s.bhead || !s.bmap) {
+        !s.M0 || !s.M1 || !s.fbuf || !s.bhead || !s.bmap) {
         sim_free(&s);
         return -2;
     }
@@ -422,17 +501,7 @@ int fsim_run(int n_nets, int n_cells, int W,
     }
     settle(&s, dead, limit);
     /* power-up deposits, then tracking */
-    for (int k = 0; k < n_init; k++) {
-        int n = init_net[k];
-        u64 h[MAXW], l[MAXW];
-        for (int w = 0; w < W; w++) {
-            u64 m = init_m[(size_t)k * W + w];
-            h[w] = (VH(&s, n)[w] & ~m) | (init_h[(size_t)k * W + w] & m);
-            l[w] = (VL(&s, n)[w] & ~m) | (init_l[(size_t)k * W + w] & m);
-        }
-        if (set_net(&s, n, h, l, NULL)) push_readers(&s, n);
-    }
-    if (n_init) settle(&s, dead, limit);
+    if (n_init && init_step <= 0) { deposit(&s, n_init, init_net, init_h, init_l, init_m, 0); settle(&s, dead, limit); }
     if (st_slot) {
         s.st_slot = st_slot; s.wr = wr; s.pw = pw; s.track = 1;
         memset(wr, 0, (size_t)n_store * W * 8);
@@ -446,6 +515,12 @@ int fsim_run(int n_nets, int n_cells, int W,
     int ns = 0, rc = 0;
     for (int t = 0; t < n_steps; t++) {
         const unsigned char *row = stim + (size_t)t * n_in;
+        if (n_init && init_step > 0 && t == init_step) {
+            deposit(&s, n_init, init_net, init_h, init_l, init_m, 1);
+            s.fair = SWEEPS; limit = soon;
+            for (int k = 0; k < n_cells; k++) hpush(&s, k);   /* a net's own cell has the last word */
+            settle(&s, dead, limit);
+        }
         for (int i = 0; i < n_in; i++) {
             if (prev && prev[i] == row[i]) continue;
             if (set_net(&s, in_nets[i], row[i] ? ones : zeros, row[i] ? zeros : ones, NULL))
@@ -460,6 +535,7 @@ int fsim_run(int n_nets, int n_cells, int W,
                 const u64 *H = VH(&s, out_nets[o]), *L = H + W;
                 int g1 = (H[0] & 1) && !(L[0] & 1), g0 = (L[0] & 1) && !(H[0] & 1);
                 gold[(size_t)ns * n_out + o] = g1 ? 1 : g0 ? 0 : 2;
+                if (care && !care[(size_t)ns * n_out + o]) continue;
                 if (!g1 && !g0) continue;   /* no definite fault-free value: nothing to see */
                 for (int w = 0; w < W; w++) {
                     u64 live = ~dead[w] & ~det[w];
