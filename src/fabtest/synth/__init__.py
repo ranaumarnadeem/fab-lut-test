@@ -57,6 +57,20 @@ def yosys() -> str:
     raise SystemExit("fabtest: no yosys found (pip install yowasp-yosys, or set $YOSYS)")
 
 
+def top_yosys(spec) -> str:
+    """The yosys that flattens the top. YoWASP is a 32-bit program: above about 200 tiles the
+    flat netlist does not fit in its 4 GB, so a native yosys on the PATH takes this step (the
+    netlist is the same: the modules are synthesized before it, canonical() orders the rest)."""
+    y, nat = yosys(), shutil.which("yosys")
+    large = len(spec.d["grid"]) * len(spec.d["grid"][0]) > 200
+    if "yowasp" in Path(y).name and large:
+        if nat:
+            return nat
+        print("fabtest synth: this fabric may need more than the 4 GB YoWASP yosys can use: "
+              "install a native yosys if this step fails", flush=True)
+    return y
+
+
 _YOSYS_VERSION = None
 
 
@@ -461,11 +475,11 @@ def build(spec, work: Path, jobs: int = 4, force: bool = False) -> Path:
                             [f"read_verilog -defer {q(spec.proj / 'Fabric' / 'eFPGA.v')}" + (f" {q(wrap)}" if wrap else ""),
                              f"hierarchy -top {top}", "flatten -noscopeinfo", "stat",
                              f"write_json {q(out / 'raw.json')}"]) + "\n")
-    r = subprocess.run([yosys(), "-q", "-l", str(out / "top.log"), "-s", str(ys)], cwd=ROOT,
+    r = subprocess.run([top_yosys(spec), "-q", "-l", str(out / "top.log"), "-s", str(ys)], cwd=ROOT,
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"fabtest synth: yosys failed on the top:\n{(out / 'top.log').read_text()[-3000:]}")
-    d = json.loads((out / "raw.json").read_text())
+    d = json.loads((out / "raw.json").read_bytes())
     m = d["modules"][top]
     nx, gone = _fix_names(m, spec.d["top"]["macros"])
     canonical(m, work)
@@ -474,6 +488,7 @@ def build(spec, work: Path, jobs: int = 4, force: bool = False) -> Path:
     (out / "raw.json").unlink()
     ncell = len(m["cells"])
     print(f"fabtest synth: {ncell} cells, {nx} X sources, {gone} alias names removed", flush=True)
+    del d, m   # gigabytes on a large fabric, and faults reads the netlist again
     faults(out)
     project.stamp(work, "synth", h)
     return out
@@ -486,15 +501,15 @@ def faults(out: Path) -> Path:
     if r.returncode != 0:
         raise SystemExit(f"fabtest synth: gen_faults failed:\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
     import csv
-    rows = list(csv.DictReader(allf.open()))
     model_inst = re.compile(r"\.memory_cell\.")
-    keep = [r for r in rows if not model_inst.search(r["path"]) and not r["path"].startswith("XSRC")]
-    for k, r in enumerate(keep):
-        r["id"] = k
-    with atomic_open(out / "faults.csv", "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(keep)
+    n = kept = 0
+    with allf.open(newline="") as src, atomic_open(out / "faults.csv", "w", newline="") as fh:
+        r, w = csv.reader(src), csv.writer(fh)
+        w.writerow(next(r))
+        for n, row in enumerate(r, 1):   # id, path, ...
+            if not model_inst.search(row[1]) and not row[1].startswith("XSRC"):
+                w.writerow([kept, *row[1:]])
+                kept += 1
     allf.unlink()
-    print(f"fabtest synth: {len(keep)} faults (of {len(rows)}; models and X sources left out)", flush=True)
+    print(f"fabtest synth: {kept} faults (of {n}; models and X sources left out)", flush=True)
     return out / "faults.csv"
