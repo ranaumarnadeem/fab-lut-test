@@ -94,9 +94,10 @@ def t_suite(fails: list) -> None:
         fails.append("suite demo: a plain pass is configs and chains only")
     ps = config.suite("recommended")["passes"]
     tail = {"mode": "pack", "round": 8, "kinds": ["mux", "carry"], "solver": "greedy", "sample": 10000, "seed": 3}
-    if [p["configs"] for p in ps] != [24, 24, 48] or ps[1] != {"configs": 24, "tail": tail} or \
+    if [p["configs"] for p in ps] != [24, 24, 40, 8] or ps[1] != {"configs": 24, "tail": tail} or \
             any(ps[i].get("sr_pulse") != 1 or ps[i].get("mem_init") != 1 or ps[i]["opts"].get("chainvar") != 31
-                for i in (0, 2)):
+                for i in (0, 2, 3)) or \
+            any(ps[3]["opts"].get(k) != v for k, v in {"en": 1, "enoff": 0, "enrot": 1, "wioreg": 1}.items()):
         fails.append(f"suite recommended: route, tail, route with the options ({ps})")
     bad = {"tail first": '[[pass]]\nconfigs = 2\ntail = "pack"\n',
            "tail key": '[[pass]]\nconfigs = 2\n[[pass]]\nconfigs = 2\ntail = "pack"\nrounds = 2\n',
