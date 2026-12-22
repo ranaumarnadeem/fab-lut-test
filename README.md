@@ -22,7 +22,8 @@ manifest, a test plan and an Icarus testbench that replays everything on the RTL
 Fault model: single stuck-at faults on every net of the synthesized netlist. A fault
 counts as detected only on a definite 0 / 1 difference at an observed output; every
 storage element starts unknown (X), and faults left X-only can be decided by enumerating
-the power-up values of the elements they leave unwritten (`fabtest powerup`).
+the power-up values of the elements they leave unwritten (`fabtest powerup`). On hardened
+tiles a fault also counts when it is detected from each of 8 random power-up states (below).
 
 Demo fabric (16 x 10 tiles, 1,169,398 stem faults), 96 configs with 64 vectors each, graded
 on a fresh 10k-fault sample (seed 5; 95% interval about +- 0.3 points). The configs were not
@@ -205,9 +206,42 @@ Limits: only `BlockRAM_1KB` with its 32 x 256 SRAM macro; the RegFile storage is
 test. The controller needs about 100 LUTs plus 9 per BlockRAM with `--split`, so fabrics as
 small as F1 (48 LUTs) and F4 (120 LUTs, 3 BlockRAMs) have no room for it; the command says so.
 
+## Hardened tiles
+
+`fabtest synth --netlist DIR --cells LIB` takes the tiles from a hardened FABulous project
+(`Tile/<T>/macro/final_views/nl/<T>.nl.v`) and their cells from the PDK's liberty file, so the
+faults are those of the placed and routed gates, with buffers and clock trees. The top level
+that joins the tiles is still the generated RTL. Every other command works as before.
+
+F1 (4 x 5 tiles) hardened with sky130, 70 configs of the recommended recipe routed on the
+RTL, 64 vectors each, 10,000 sampled faults (seed 5). Both columns count a fault that is
+detected by three-valued simulation or from each of 8 random power-up states:
+
+| F1 | hardened tiles | RTL synthesis |
+|---|---|---|
+| fault list | 28,470 | 71,428 |
+| all faults | 92.12% | 98.73% |
+| faults with a path to an output pad | **97.45%** | **98.87%** |
+| of these: LUT4AB | 99.37% | 99.61% |
+| RAM_IO | 97.05% | 97.18% |
+| W_IO | 99.26% | 99.77% |
+| BlockRAM | 83.08% | 83.20% |
+| top-level wiring | 71.72% | 82.35% |
+
+- **Wires that end nowhere:** a hardened tile keeps every wire of its layout, and some of
+  those at the fabric's border drive nothing. No test can detect the 1,592 faults on them (120 on
+  the RTL). `scripts/open_ends.py WORK RUN_DIR` prints the coverage without them.
+- **Power-up states:** the hardened logic contains loops that are closed only as a structure.
+  In three-valued simulation they start X and stay X, although on a chip they settle. Each
+  config is therefore also run from random power-up states, and the fault-free run must match
+  the model in every one (70 of 70 configs). Detection from 8 states is strong evidence, not a
+  proof for every state. `faultsim --states N` sets the number (default 0 on RTL synthesis,
+  where three-valued simulation alone gives F1 97.51%).
+
 ## How it was measured
 
-Coverage is strict: a fault counts only with a definite 0 / 1 difference at a pad. Each
+Coverage is strict (except where the table for hardened tiles says otherwise): a fault counts
+only with a definite 0 / 1 difference at a pad. Each
 option was kept only if it gained on a fault sample that played no part in building the
 configs (seed 2 minus the seed-1 sample), with a paired comparison of gained and lost faults
 (z >= 2) and no tile type falling outside its interval. Choosing many options on one sample
@@ -362,6 +396,7 @@ scripts/fabtest init /path/to/fabulous_project          # copy + parse -> build/
 scripts/fabtest status build/fabtest/<fabric>           # what is built, the latest results of each run
 scripts/fabtest info build/fabtest/<fabric> --bels      # tiles, BELs and the plugin of each
 scripts/fabtest synth build/fabtest/<fabric>            # gate-level netlist and fault list
+scripts/fabtest synth build/fabtest/<fabric> --netlist HARDENED_PROJECT --cells PDK.lib   # or: hardened tiles
 scripts/fabtest route build/fabtest/<fabric> --run r1 --configs 24
 scripts/fabtest faultsim build/fabtest/<fabric> --run r1 --sample 2000
 scripts/fabtest powerup build/fabtest/<fabric> --run r1 --sample 400
@@ -411,7 +446,7 @@ and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and com
 | `src/fabtest/model/` | fabric models: `generic.py` (GenericFabric), `fullfabric.py`, `fabric.py`, tile models (`sm_model.py`, `wio_model.py`, `tile_model.py`, `tile_parse.py`), LUT bits (`configs.py`, `sm_configs.py`) |
 | `src/fabtest/patterns/` | `config/`: test config router (`fab_router.py`), fault-targeted packing (`pack.py`); `faults/`: fault list generator |
 | `src/fabtest/sim/` | fault simulator: `fastsim/` (C kernel and driver, power-up check), `stimuli.py`, `conesplit.py`, `graph.py`; `untestable.py` (SAT proof per fault) |
-| `src/fabtest/synth/` | netlist flow (yosys templates, techmaps; `clkbuf_keep.v`: the tiles' clock buffers as cells) |
+| `src/fabtest/synth/` | netlist flow (yosys templates, techmaps; `clkbuf_keep.v`: the tiles' clock buffers as cells); `hardened.py`: tiles from a hardened project |
 | `src/fabtest/export/` | test program: `.bin` / `.hex` / `.vec`, plan, manifest, Icarus testbench |
 | `src/fabtest/memtest/` | the memory test: fabric top and pin cells around autoMBIST's controller, storage fault model, simulation bench; the port logic test and its grading |
 | `src/fabtest/native/` | C++ (pybind11) router search and loop check, built on first use into `build/native` (`FABTEST_NATIVE=0`: the Python path, same results) |
