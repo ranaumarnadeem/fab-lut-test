@@ -38,6 +38,7 @@ QUICK = {
     "rfproto": [T / "patterns" / "test_rfproto.py"],
     "brproto": [T / "patterns" / "test_brproto.py"],
     "stall": [T / "patterns" / "test_route_stall.py"],
+    "batch": [T / "patterns" / "test_batch.py"],   # F1 work dir, else SKIP
     "cli": [T / "cli" / "test_cli.py"],
     "safety": [T / "cli" / "test_safety.py"],
     "suite": [T / "cli" / "test_suite_tail.py"],   # F1 work dir, else SKIP
