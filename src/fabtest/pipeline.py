@@ -340,6 +340,21 @@ def _retire(fdir: Path, why: str) -> Path | None:
     return dest
 
 
+def sample_faults(work: Path, sample: int, seed: int) -> tuple[int, list[int], dict[int, dict]]:
+    """The fault list's length, the sampled indices (sample 0: all) and {index: fault} of those
+    only: a large fabric's whole list as dicts takes gigabytes."""
+    p = work / "synth" / "faults.csv"
+    with p.open(newline="") as fh:
+        of = sum(1 for _ in csv.reader(fh)) - 1
+    n = min(sample, of) if sample else of
+    smp = sorted(random.Random(seed).sample(range(of), n)) if n < of else list(range(n))
+    want = set(smp)
+    with p.open(newline="") as fh:
+        r = csv.reader(fh)
+        head = next(r)
+        return of, smp, {j: dict(zip(head, row)) for j, row in enumerate(r) if j in want}
+
+
 def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chunk: int = 2000, jobs: int = 4,
              force: bool = False, drop: bool = False, ff=None, nl=None) -> Path:
     """Sampled fault simulation of every config that passes the fault-free check. A chunk
@@ -354,10 +369,9 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
     if faultsim_done(work, run, sample, seed, chunk, drop):
         print(f"fabtest faultsim: {fdir} is up to date")
         return fdir
-    with (work / "synth" / "faults.csv").open() as fh:
-        faults = list(csv.DictReader(fh))
-    n = min(sample, len(faults)) if sample else len(faults)
-    meta = {"seed": seed, "n": n, "of": len(faults), "chunk": chunk,
+    of, smp, faults = sample_faults(work, sample, seed)
+    n = len(smp)
+    meta = {"seed": seed, "n": n, "of": of, "chunk": chunk,
             **_inputs_meta(work, run, spec.cfg["vectors"]["random"]), **({"drop": True} if drop else {})}
     if drop:
         meta["cfg_shas"] = cfg_shas(json.loads((run / "configs.json").read_text()))
@@ -374,7 +388,6 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
             _retire(fdir, why[1])
     atomic_write_json(old, meta)
     if drop:
-        smp = sorted(random.Random(seed).sample(range(len(faults)), n)) if n < len(faults) else list(range(n))
         return _faultsim_drop(spec, work, run, meta, faults, smp, jobs, ff=ff, nl=nl)
     stims = _stims(spec, run / "configs.json", jobs=jobs)
     nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
@@ -391,7 +404,6 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
         raise SystemExit("fabtest faultsim: no config passes the fault-free check (see above)")
     atomic_write_json(fdir / "configs.json", {"kept": [s.name for s in keep],
                                               "left_out": [s.name for s in stims if s not in keep]})
-    smp = sorted(random.Random(seed).sample(range(len(faults)), n)) if n < len(faults) else list(range(n))
     names = [s.name for s in keep]
     for i in range(0, n, chunk):
         path = fdir / f"chunk_{i // chunk:04d}.csv"
@@ -412,7 +424,7 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
 BATCH = 64 * 8 - 1   # faults per kernel batch (fastsim.run_faults, W = 8)
 
 
-def _prior_cols(fdir: Path, meta: dict, faults: list, smp: list) -> list[dict]:
+def _prior_cols(fdir: Path, meta: dict, faults: dict, smp: list) -> list[dict]:
     """Append (drop mode): the columns the run's chunks already hold, when faultsim/
     configs.json names them by cfg_shas and those are a prefix of meta's; [] otherwise.
     Read per chunk by column name (a chunk rewritten by an append that was killed has more
@@ -444,7 +456,7 @@ def _prior_cols(fdir: Path, meta: dict, faults: list, smp: list) -> list[dict]:
              "status": None if nm in left else "".join(st[nm])} for nm in names]
 
 
-def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: list, smp: list, jobs: int,
+def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: dict, smp: list, jobs: int,
                    ff=None, nl=None) -> Path:
     """Fault simulation with fault dropping, config-major: per config (in order) its stimulus
     and the fault-free check as in full mode, then only the sampled faults that no earlier

@@ -16,6 +16,7 @@ import hashlib
 import os
 import pickle
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -191,14 +192,16 @@ class Netlist:
         a later load of the same netlist takes seconds instead of a minute."""
         path = Path(path) if path else ROOT / "build" / "netlists" / f"netlist_{name}.json"
         cache = _netlist_cache(path)
-        if cache is not None and cache.exists():
-            try:
-                with cache.open("rb") as fh:
-                    self.__dict__.update(pickle.load(fh))
-                self.name = name
-                return
-            except Exception:   # unreadable (another numpy, a half-written file): built again
-                pass
+        if cache is not None and self._load(name, cache):
+            return
+        if cache is not None and not os.environ.get("FASTSIM_NETLIST_CHILD"):
+            # built by a child process: the parsed JSON takes about ten times the arrays' memory,
+            # and Python would keep it for the rest of this process
+            subprocess.run([sys.executable, "-c", "import sys; from fabtest.sim.fastsim import fastsim; "
+                            "fastsim.Netlist(sys.argv[1], sys.argv[2])", name, str(path)], capture_output=True,
+                           env={**os.environ, "FASTSIM_NETLIST_CHILD": "1", "PYTHONPATH": os.pathsep.join(sys.path)})
+            if self._load(name, cache):
+                return   # else: built here, which raises the child's error
         self._build(name, path)
         if cache is not None:
             cache.parent.mkdir(parents=True, exist_ok=True)
@@ -206,6 +209,15 @@ class Netlist:
             with tmp.open("wb") as fh:
                 pickle.dump(self.__dict__, fh, protocol=pickle.HIGHEST_PROTOCOL)
             tmp.replace(cache)
+
+    def _load(self, name: str, cache: Path) -> bool:
+        try:
+            with cache.open("rb") as fh:
+                self.__dict__.update(pickle.load(fh))
+        except Exception:   # not there or unreadable (another numpy, a half-written file)
+            return False
+        self.name = name
+        return True
 
     def _build(self, name: str, path: Path) -> None:
         self.name = name
