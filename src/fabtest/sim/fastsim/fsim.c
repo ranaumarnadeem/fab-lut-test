@@ -249,7 +249,9 @@ static void eval_cell(Sim *s, int ci, u64 *chg) {
  * ranks once, so a change passes the whole depth in one sweep, and leaves a random quarter of the
  * cells for the next one. Plain rank order always takes the lowest cell first: in a loop of gates
  * that is closed only as a structure it can chase one glitch round for ever, where any mix of
- * gate delays ends it, and the cells above the loop wait. */
+ * gate delays ends it, and the cells above the loop wait. Kept out of line: inlined, it slows
+ * settle, which RTL netlists never leave, by 7%. */
+__attribute__((noinline, cold))
 static int sweep_random(Sim *s, u64 *chg) {
     int nw = (s->nr >> 6) + 1;
     for (int r = 0; r < s->fair; r++) {
