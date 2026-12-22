@@ -118,9 +118,10 @@ scripts/fabtest faultsim $W --run h --drop --sample 10000     # only the new con
 ```
 
 On the demo the commands take about half an hour; `fabtest run` about an hour, half of it
-the report's fault simulation. `faultsim --drop` simulates the configs in order, each on the
-faults no earlier config detects, and writes the coverage after every config to
-`faultsim/curve.json`. 96 configs and 64 vectors are the recommended budget: 256 configs add
+the report's fault simulation. `fabtest run` and `faultsim --drop` simulate the configs in order,
+each on the faults no earlier config detects, and write the coverage after every config to
+`faultsim/curve.json`. `fabtest run --full-sim` simulates every fault under every config: the same
+coverage, needed for `compact` by faults and for the best config order in the export's plan. 96 configs and 64 vectors are the recommended budget: 256 configs add
 about 0.3 points for 2.7 times the tester time, 256 vectors 0.06 points for 6% more tester
 time and 5 times the fault-simulation time.
 
@@ -244,8 +245,10 @@ counted as detections. The detailed history of the experiments is in the git log
 Tested on Ubuntu 24.04 (Linux or WSL).
 
 - FABulous, with the fabric generated (`FABulous -p <project> run "load_fabric; run_fab"`):
-  fabtest reads the project and its generated RTL, it does not run FABulous
-- Yosys (`pip install yowasp-yosys`), Icarus Verilog 12, Python 3.11+ with numpy and
+  fabtest reads the project and its generated RTL, it does not run FABulous (2.2 and 2.3 are
+  supported)
+- Yosys (`pip install yowasp-yosys`; above about 200 tiles also a native `yosys` on the PATH, which
+  fabtest then uses to flatten the netlist: YoWASP is limited to 4 GB), Icarus Verilog 12, Python 3.11+ with numpy and
   pybind11, a C / C++ compiler (the fault simulation kernel and the native router are
   built on first use)
 - for `fabtest untestable`: python-sat (`pip install python-sat`, or `pip install .[sat]`)
@@ -386,7 +389,7 @@ Tests (the demo fabric; R1 compares the fault statuses of 10k sampled faults on 
 netlist with `tests/golden/demo_r1.json` and reports SKIP before `fabtest synth`):
 
 ```bash
-python3 tests/run_all.py             # quick, about 3 min
+python3 tests/run_all.py --jobs 4    # quick, four tests at a time (default: one)
 python3 tests/run_all.py --full      # also R1, R2, all 96 configs, Icarus replay, F1 to F4, fabtest run,
                                      # the configuration-logic test on every fault: about 70 min
 ```
@@ -394,9 +397,9 @@ python3 tests/run_all.py --full      # also R1, R2, all 96 configs, Icarus repla
 Switches that change how a step runs, not its result: `FABTEST_NATIVE=0` (the Python
 router), `FABTEST_SEQ_GEN=0` / `full` / `check` (the model's sequential evaluation
 interpreted / with every wire copy / compared step by step), `FABTEST_LOOP_CHECK=1` (each
-loop-repair move checked against the same choice made in Python), `FABTEST_PRUNE=1` (fault pairs that
-cannot reach a sampled output are not simulated; `FABTEST_PRUNE_CANARY=N` per mille are,
-and must agree), `FABTEST_GRADE_CACHE=0` / `check` and `FABTEST_GRADE_CONE=0` / `check`
+loop-repair move checked against the same choice made in Python), `FABTEST_PRUNE=0` (drop mode
+also simulates the fault pairs that cannot reach a sampled output; by default they are skipped
+and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and compared), `FABTEST_GRADE_CACHE=0` / `check` and `FABTEST_GRADE_CONE=0` / `check`
 (the router's grade cache and cone). A fault simulation records `FABTEST_PRUNE` and
 `FABTEST_SEQ_GEN` in `faultsim/sample.json` when they are set.
 

@@ -78,7 +78,7 @@ def r0(record: bool) -> bool:
 
 def r1(record: bool) -> bool:
     from collections import Counter
-    from fabtest import spec as specmod
+    from fabtest import project, spec as specmod, synth
     from fabtest.model import fullfabric
     from fabtest.sim.fastsim import fastsim
     from fabtest.sim import stimuli as rf
@@ -87,6 +87,9 @@ def r1(record: bool) -> bool:
     if not (work / "synth" / "faults.csv").exists():
         print(f"R1 SKIP: no netlist in {work} (fabtest synth first)")
         return None
+    if not project.stamp_ok(work, "synth", synth.stamp_hash(work)):   # other fault ids: another sample
+        print(f"R1 FAIL: the netlist in {work} is out of date: fabtest synth {work} first")
+        return False
     ff = fullfabric.FullFabric(bram=True, spec=specmod.load(work))
     stims = {name: rf.build_stims(ff, path, only=PICK, quiet=True) for name, path in SETS.items()}
     del ff
