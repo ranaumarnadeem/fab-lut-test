@@ -507,11 +507,6 @@ def loop_edges(g, bitwise=None) -> dict:
 
 # ---------------------------------------------------------------- novelty (novel, fillnovel, bestof)
 
-def novelty_on() -> bool:
-    fr = _fr()
-    return bool(fr.opt("novel") or fr.opt("fillnovel"))
-
-
 def _nov(g) -> dict:
     """Run state of the novelty counts: configs kept, per mux / per (mux, code) the kept configs
     in which the code was selected with the mux output observed."""

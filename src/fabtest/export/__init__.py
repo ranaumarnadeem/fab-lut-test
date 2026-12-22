@@ -187,6 +187,8 @@ def vector_table(st, spec) -> tuple[list, list, list]:
         raise SystemExit(f"fabtest export: {st.name}: {len(lost)} ports without a chip pin in eFPGA_top: "
                          f"{', '.join(lost[:8])}")
     pad_cols = [(j, pm[n]) for j, n in enumerate(st.in_names) if n in pm and n != "UserCLK"]   # UserCLK = CLK
+    if "UserCLK" not in st.in_names:
+        raise SystemExit("fabtest export: the fabric has no UserCLK input (DisableUserCLK): not supported")
     clk = st.in_names.index("UserCLK")
     ins = sorted({p for _, p in pad_cols}, key=_pin_key)
     outs_idx = [(k, pm[n]) for k, n in enumerate(st.out_names) if n in pm]
@@ -266,7 +268,8 @@ def rtl_files(spec, tb: Path) -> list[str]:
     seen = {}
     for d in ("Tile", "Fabric"):
         for f in sorted((spec.proj / d).rglob("*.v")):
-            seen.setdefault(f.name, f)
+            if "macro" not in f.relative_to(spec.proj).parts and not f.name.endswith((".nl.v", ".pnl.v")):
+                seen.setdefault(f.name, f)   # (not the hardened netlists)
     (tb / "rtl").mkdir(parents=True, exist_ok=True)
     out = []
     for name, f in sorted(seen.items()):

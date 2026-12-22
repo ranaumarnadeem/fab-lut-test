@@ -13,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+FABULOUS_OK = ("2.2", "2.3")   # the versions fabulous_loader.py reads
+
 
 def _run(cmd: list[str], timeout: int = 120) -> str | None:
     """First non-empty output line of cmd, None when it cannot be run."""
@@ -57,6 +59,8 @@ def checks() -> list[tuple[str, bool, str | None, str]]:
                     "the export's replay (tb/run_icarus.sh)"))
     fp = project.fabulous_python()
     fv = _run([fp, "-c", "import importlib.metadata as m; print('FABulous', m.version('FABulous-FPGA'))"])
+    if fv and fv.startswith("FABulous") and not fv.split()[-1].startswith(FABULOUS_OK):
+        fv += f": NOT TESTED with fabtest (supported: {', '.join(FABULOUS_OK)})"
     out.append(("FABulous", True, f"{fv} ({fp})" if fv and fv.startswith("FABulous") else None,
                 "init (. scripts/env.sh, or set $FABTEST_FABULOUS_PY)"))
     oss = os.environ.get("OSS_CAD_SUITE")

@@ -101,10 +101,13 @@ def model(spec):
 
 def apply_caps(ff, spec) -> None:
     """The route caps of the fabric's settings (fabtest.toml [route]) on the model and router."""
+    from fabtest import config
     from fabtest.patterns.config import fab_router as fr
     c = spec.cfg["route"]
     ff.route_max_pop, ff.route_max_reach, ff.loop_max_moves = c["max_pop"], c["max_reach"], c["loop_max_moves"]
     fr.BRAM_MAX_POP, fr.CONST_RADIUS, fr.BACK_MAX_POP = c["bram_max_pop"], c["const_radius"], c["back_max_pop"]
+    f = max(1.0, len(ff.tiles) / config.DEMO_TILES)
+    fr.FILL_TRIES, fr.FILL_ROTATE = int(20000 * f), int(5000 * f)
 
 
 def pass_opts(data: dict) -> dict:
@@ -148,7 +151,19 @@ def _route_state(run: Path) -> dict | None:
     return st if st.get("configs_sha") == hashlib.sha1((run / "configs.json").read_bytes()).hexdigest() else None
 
 
-def route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool = False, ff=None,
+def route(spec, run: Path, *args, **kw) -> Path:
+    """_route with the router's pass globals (SR_PULSE, MEM_INIT, OPTS, CHAINS) put back after
+    it, so that a pass never changes the next one in the same process."""
+    from fabtest.patterns.config import fab_router as fr
+    keep = {k: getattr(fr, k) for k in ("SR_PULSE", "MEM_INIT", "OPTS", "CHAINS")}
+    try:
+        return _route(spec, run, *args, **kw)
+    finally:
+        for k, v in keep.items():
+            setattr(fr, k, v)
+
+
+def _route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool = False, ff=None,
           sr_pulse: bool = False, mem_init: bool = False, opts: dict | None = None,
           inherit: bool = False, resume: bool = False) -> Path:
     """Route n_configs configs into run/configs.json (extend: after the run's configs). opts:
@@ -567,7 +582,7 @@ def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -
     info: list = [None] * len(stims)
 
     def run(ci, batch):
-        return prune.run_one(eng, [items[k] for k in batch], ci)
+        return eng.run_one([items[k] for k in batch], ci)
 
     def plan(ci):   # classify config ci (one at a time: px)
         st = stims[ci]
@@ -594,14 +609,10 @@ def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -
     stat = [{} for _ in fl]
     for ci, st in enumerate(stims):
         pruned, canary, sim, reps, bl = info[ci]
-        got, frees = {}, set()
+        got = {}
         for b in bl:
-            s_b, f_b = res[(ci, tuple(b))]
-            got.update(zip(b, s_b))
-            frees.add(f_b)
-        if len(frees) != 1:
-            raise SystemExit(f"fabtest faultsim: {st.name}: fault-free lane status differs between batches")
-        free = frees.pop()
+            got.update(zip(b, res[(ci, tuple(b))]))
+        free = "U"   # a pruned pair: P needs an X where the fault-free output is definite (REVIEW 1.4)
         for t in range(len(fl)):
             stat[t][st.name] = free
         for j, t in enumerate(sim):

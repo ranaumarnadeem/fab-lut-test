@@ -729,6 +729,9 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None) ->
     return sels
 
 
+FILL_TRIES, FILL_ROTATE = 20000, 5000   # fill's loop repair, scaled above the demo's size (pipeline.apply_caps)
+
+
 def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
     """Free muxes: an open loop-free code, else any loop-free code (loop
     repair: free a mux on the loop, fill it again later). Returns selects."""
@@ -763,10 +766,10 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
             u.add(g.src(i, ok))
             continue
         tries += 1
-        if tries > 20000:
+        if tries > FILL_TRIES:
             raise SystemExit(f"{i}: loop repair did not converge")
-        # the first code (rotated past 5000 tries) whose loop has a mux that can be freed
-        r0 = 0 if tries <= 5000 else (tries // 2) % len(ks)
+        # the first code (rotated past FILL_ROTATE tries) whose loop has a mux that can be freed
+        r0 = 0 if tries <= FILL_ROTATE else (tries // 2) % len(ks)
         for k in ks[r0:] + ks[:r0]:
             on_loop = [x for x in cfg.path_muxes(g.net_of[i], g.src(i, k)) if x != i
                        and MM(x).model != "direct" and x not in getattr(cfg, "pinned", ())]
@@ -774,9 +777,9 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
                 break
         else:
             raise SystemExit(f"{i}: every input closes a loop through fixed muxes only")
-        # past 5000 tries two muxes keep freeing each other (every input of one loops
+        # past that two muxes keep freeing each other (every input of one loops
         # through the other): take the other inputs and the other muxes of the loop in turn
-        victim = on_loop[0] if tries <= 5000 else on_loop[(tries // 50) % len(on_loop)]
+        victim = on_loop[0] if tries <= FILL_ROTATE else on_loop[(tries // 50) % len(on_loop)]
         del cfg.sel[victim]
         if not cfg.assign(i, k):
             todo.insert(0, i)
@@ -1061,12 +1064,6 @@ def lut_rank(arr, t, side: int, n: int = 3, avoid=()) -> list:
     same = sorted((u for u in luts if u[1] == t[1] and (u[0] - t[0]) * side > 0), key=lambda u: abs(u[0] - t[0]))
     rest = sorted((u for u in luts if u not in same), key=lambda u: (abs(u[0] - t[0]) + abs(u[1] - t[1]), u[1], u[0]))
     return (same + rest)[:n]
-
-
-def lut_near(arr, t, side: int, avoid=()) -> tuple | None:
-    """The LUT4AB tile that serves a RegFile / BRAM at t (lut_rank's first)."""
-    r = lut_rank(arr, t, side, 1, avoid)
-    return r[0] if r else None
 
 
 def pads_near(arr, y: int, names, avoid=()) -> list:
