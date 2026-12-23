@@ -699,8 +699,15 @@ def powerup_detected(nl, netlist: Path, load, faults: list[dict], jobs: int = 4)
 # ------------------------------------------------------------------ the run
 
 def inputs_key(work: Path, run_dir: Path, configs, led: bool = False) -> str:
-    """What a cfgtest run is made from: the netlist build, the run's configs, the choice."""
+    """What a cfgtest run is made from: the netlist build, the run's configs, the choice, the
+    code of the simulator, the stimuli and the frame order."""
+    from fabtest import export
+    from fabtest.sim import stimuli
+    from fabtest.sim.fastsim import fastsim, powerup
     h = hashlib.sha1(stamp_hash(work).encode())
+    h.update(f"{fastsim.kernel_key()}:{stimuli.code_key()}".encode())
+    for m in (__file__, powerup.__file__, export.__file__):
+        h.update(Path(m).read_bytes())
     for f in (run_dir / "configs.json", run_dir / "faultsim" / "configs.json"):
         h.update(f.read_bytes() if f.exists() else b"-")
     h.update(json.dumps(configs).encode())
