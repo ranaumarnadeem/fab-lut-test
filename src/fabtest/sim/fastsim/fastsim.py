@@ -72,7 +72,7 @@ FSIM_ARGS = ([_I] * 3 + [_V] * 9 + [_I] + [_V] * 2 + [_I]          # netlist
              + [_I, _V, _V, _V, _V]                                 # deposits
              + [_V, _I, _V, _V, _V, _V, _V]                         # storage tracking
              + [_V, _I, _V, _V]                                     # detmap, osc mode, dump
-             + [_I, _V, _I])                                            # deposit step, looked-at outputs
+             + [_I, _V, _I, _V])                                    # deposit step, looked-at outputs, fair, edges
 
 
 def build_lib() -> ctypes.CDLL:
@@ -116,12 +116,14 @@ def _out(a, dtype, size: int, what: str) -> np.ndarray:
 
 
 def kernel(lib, nl: "Netlist", W: int, in_nets, rows, sample, out_nets, fnet, fpol, res, gold,
-           limit: int, init=None, store=None, detmap=None, dump=None, init_step: int = 0, care=None) -> int:
+           limit: int, init=None, store=None, detmap=None, dump=None, init_step: int = 0, care=None,
+           edge=None) -> int:
     """One fsim_run call with its arguments checked (dtype, shape, lanes); returns its code
     (0, or -1: the fault-free lane oscillated). init: (Q nets, h, l, m) deposits, h / l / m
     [n_init, W]; store: (wr, pw or None, stq_h, stq_l), each [n_store, W]; detmap [n_out, W];
     dump: (h, l) [n_nets] (W = 1). init_step: the deposits come before this step; care: uint8
-    [n_samples * n_out], 0 where an output is not looked at."""
+    [n_samples * n_out], 0 where an output is not looked at; edge: uint8 [n_steps], transition
+    faults (fsim.c: 0 no clock edge, 1 one before a slow window, 2 before an at-speed one)."""
     if not 1 <= W <= MAXW:
         raise ValueError(f"fastsim: W={W} lane words, the kernel takes 1..{MAXW}")
     in_nets = _in(in_nets, np.int32, (len(in_nets),), "in_nets")
@@ -155,6 +157,8 @@ def kernel(lib, nl: "Netlist", W: int, in_nets, rows, sample, out_nets, fnet, fp
         _out(detmap, np.uint64, len(out_nets) * W, "detmap")
     if care is not None:
         care = _in(care, np.uint8, (int(sample.sum()) * len(out_nets),), "care flags")
+    if edge is not None:
+        edge = _in(edge, np.uint8, (n_steps,), "edge flags")
     dh = dl = None
     if dump is not None:
         if W != 1:
@@ -168,7 +172,8 @@ def kernel(lib, nl: "Netlist", W: int, in_nets, rows, sample, out_nets, fnet, fp
         n_f, p(fnet), p(fpol), p(res), p(gold), int(limit),
         n_init, *iargs, st_slot, n_store, st_net, *sargs,
         p(detmap) if detmap is not None else None, osc_local(), dh, dl,
-        int(init_step), p(care) if care is not None else None, int(nl.mapped))
+        int(init_step), p(care) if care is not None else None, int(nl.mapped),
+        p(edge) if edge is not None else None)
     if rc == -2:
         raise MemoryError("fastsim: the kernel ran out of memory")
     if rc == -3:
@@ -364,9 +369,12 @@ class Netlist:
 # ---------------------------------------------------------------- stimulus
 
 class Stim:
-    """Dense stimulus of one config: input port nets, 0/1 per step, sample flags, outputs."""
+    """Dense stimulus of one config: input port nets, 0/1 per step, sample flags, outputs.
+    edge: None, or per step the clock edges of a transition-fault program (kernel); with it the
+    faults are transition faults (polarity 0 slow-to-rise, 1 slow-to-fall)."""
 
-    def __init__(self, name, in_names, rows, sample, out_names, expected):
+    def __init__(self, name, in_names, rows, sample, out_names, expected, edge=None, n_load=0):
+        self.edge, self.n_load = edge, n_load   # n_load: the rows of the config load, before the first vector
         self.name, self.in_names, self.rows, self.sample = name, in_names, rows, sample
         self.out_names, self.expected = out_names, expected
 
@@ -418,7 +426,7 @@ class Engine:
                 kw = {"init": power_state(nl, W, in_nets, state[0]), "init_step": state[1],
                       "care": np.array([e != "x" for y in st.expected for e in y], dtype=np.uint8)}
             rc = kernel(lib, nl, W, in_nets, rows, sample, out_nets, fnet, fpol, res, gold, self.limit,
-                        dump=dump, **kw)
+                        dump=dump, edge=getattr(st, "edge", None), **kw)
             gold = gold[:ns * len(out_nets)]
             if rc != 0:
                 raise RuntimeError(f"{st.name}: the fault-free lane did not settle")
@@ -444,13 +452,13 @@ class Engine:
             return np.where(v & 1, "D", np.where(v & 4, "T", np.where(v & 2, "P", "U"))).tolist()
 
 
-def collapse(nl: Netlist, items: list[tuple[int, int]], observed: set[int]) -> list[int]:
+def collapse(nl: Netlist, items: list[tuple[int, int]], observed: set[int], transition: bool = False) -> list[int]:
     """Exact structural equivalence: for a gate whose input net has no other
     reader and is not observed, input SA0 of AND = output SA0, input SA1 of
     OR = output SA1, NOT input SAv = output SA(1-v), BUF input SAv = output
     SAv. Forcing such an input forces the output to the same value, so the
-    whole simulation (D / P / U / T) is identical. Returns, per item, the
-    index of its representative item."""
+    whole simulation (D / P / U / T) is identical. transition: only through NOT and BUF (a late
+    input of an AND is not a late output). Returns, per item, the index of its representative item."""
     parent: dict = {}
 
     def find(x):
@@ -467,7 +475,7 @@ def collapse(nl: Netlist, items: list[tuple[int, int]], observed: set[int]) -> l
     fanout = np.diff(nl.rd_off)
     consts = set(nl.consts.values())
     for t, a, b, c, o in zip(nl.type.tolist(), nl.a.tolist(), nl.b.tolist(), nl.c.tolist(), nl.out.tolist()):
-        if t > 3:
+        if t > 3 or transition and t < 2:
             continue   # latch / flop: sequential, no collapsing through it
         for x in (a, b):
             if x < 0 or x in consts or fanout[x] != 1 or x in observed:
@@ -534,7 +542,7 @@ def by_states(nl: Netlist, st: Stim, items: list[tuple[int, int]], step: int, st
     states (power_state, at step). A state is simulated only for the faults detected from all the
     earlier ones. RuntimeError when the fault-free lane differs from the model."""
     from concurrent.futures import ThreadPoolExecutor
-    reps = collapse(nl, items, {nl.port_bits[n] for n in st.out_names})
+    reps = collapse(nl, items, {nl.port_bits[n] for n in st.out_names}, getattr(st, "edge", None) is not None)
     left = sorted(set(reps))
     for q in range(states):
         W = lane_words(len(left), 1, jobs)
@@ -569,7 +577,7 @@ def run_faults(netlist: str, stims: list[Stim], faults: list[dict], jobs: int = 
     if bad:
         raise SystemExit(f"fault nets outside the netlist's nets (or on a constant): {bad[:5]}")
     observed = {nl.port_bits[n] for st in stims for n in st.out_names}
-    reps = collapse(nl, items, observed) if do_collapse else list(range(len(items)))
+    reps = collapse(nl, items, observed, any(getattr(s, "edge", None) is not None for s in stims)) if do_collapse else list(range(len(items)))
     todo = sorted(set(reps))
     W = W or lane_words(len(todo), len(stims), jobs)
     per = 64 * W - 1

@@ -19,10 +19,14 @@ Cases (all by default, or by name):
   xclock    a clock that stays X while its source toggles (REVIEW K2)
   lanes     63, 64, 127 and 1023 faults per call (lane word boundaries)
   random    random netlists with latches, flops and X sources: every fault, lane by lane
+  chain     transition faults on a flop chain under two-pulse bursts
+  hold      a flop and a latch that hold their value while their output is late
+  late, late_slow   random, with transition faults: all windows at speed; some slow
 """
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
 import os
 import random
 import sys
@@ -102,8 +106,9 @@ class Oscillates(Exception):
     pass
 
 
-def oracle(t: Toy, rows, sample, fault=None) -> list[list[int]]:
-    """Sampled output values (0 / 1 / X) per sample; fault (net, value) forced throughout."""
+def oracle(t: Toy, rows, sample, fault=None, edge=None) -> list[list[int]]:
+    """Sampled output values (0 / 1 / X) per sample; fault (net, value) forced throughout, or with
+    edge (per step, as the kernel's) the net's rise (0) / fall (1) one clock late."""
     comb = [(n, typ, ins) for n, (typ, ins) in t.cells.items() if typ != DFF]
     flops = [(n, ins) for n, (typ, ins) in t.cells.items() if typ == DFF]
     v = {n: X for n in t.bits}
@@ -111,10 +116,24 @@ def oracle(t: Toy, rows, sample, fault=None) -> list[list[int]]:
     pc = {n: X for n, _ in flops}
     fn, fv = None, None   # the fault is applied after the t = 0 settle, as in the testbenches
 
+    raw = old = X      # transition fault: the driver's value of fn, the same at the last edge
+    late, at = False, 0
+
+    def bad(x):
+        nonlocal raw
+        if edge is None:
+            return fv
+        raw = x
+        return x if not late else _or(x, old) if fv else _and(x, old)
+
+    def held(n):
+        return raw if n == fn and edge is not None else v[n]
+
     def put(n, x):
-        v[n] = fv if n == fn else x
+        v[n] = bad(x) if n == fn else x
 
     def settle():
+        nonlocal old, late, at
         for _ in range(200):
             for _ in range(10 * len(comb) + 10):
                 ch = False
@@ -130,9 +149,9 @@ def oracle(t: Toy, rows, sample, fault=None) -> list[list[int]]:
                         x = a[0]
                     else:   # latch: E, D
                         e, d = a
-                        x = d if e == 1 else v[n] if e == 0 else _keep(v[n], d)
+                        x = d if e == 1 else held(n) if e == 0 else _keep(held(n), d)
                     if n == fn:
-                        x = fv
+                        x = bad(x)
                     if x != v[n]:
                         v[n], ch = x, True
                 if not ch:
@@ -141,7 +160,7 @@ def oracle(t: Toy, rows, sample, fault=None) -> list[list[int]]:
                 raise Oscillates()
             new = {}
             for n, (c, e, d) in flops:
-                c, e, d, q, p = v[c], v[e], v[d], v[n], pc[n]
+                c, e, d, q, p = v[c], v[e], v[d], held(n), pc[n]
                 pc[n] = c
                 defpos = p == 0 and c == 1
                 poss = (p == X and c == 1) or c == X
@@ -151,11 +170,15 @@ def oracle(t: Toy, rows, sample, fault=None) -> list[list[int]]:
                     new[n] = _keep(q, d)
                 else:
                     new[n] = q
-            ch = [n for n, x in new.items() if x != v[n] and n != fn]
-            if not ch:
+            before = dict(v)
+            if at:   # every flop has sampled: what was late arrives
+                old, late, at = raw, at == 2, 0
+                if fn is not None:
+                    v[fn] = bad(raw)
+            for n, x in new.items():
+                put(n, x)
+            if v == before:
                 return
-            for n in ch:
-                v[n] = new[n]
         raise Oscillates()
     for i in t.inputs:
         put(i, 0)
@@ -165,9 +188,10 @@ def oracle(t: Toy, rows, sample, fault=None) -> list[list[int]]:
         put(fn, v[fn])
         settle()
     out = []
-    for row, s in zip(rows, sample):
+    for k, (row, s) in enumerate(zip(rows, sample)):
         for i, x in zip(t.inputs, row):
             put(i, int(x))
+        at = edge[k] if edge is not None else 0
         settle()
         if s:
             out.append([v[o] for o in t.outputs])
@@ -187,12 +211,13 @@ def status(gold, got) -> str:
 
 # ------------------------------------------------------------------ compare
 
-def compare(name: str, t: Toy, rows, sample, W: int = 1, faults=None, quiet=False) -> list[str]:
+def compare(name: str, t: Toy, rows, sample, W: int = 1, faults=None, quiet=False, edge=None) -> list[str]:
     """Kernel vs oracle on t: fault-free outputs and every fault's status; the mismatches."""
     rows = np.ascontiguousarray(np.array(rows, dtype=np.uint8))
     sample = np.array(sample, dtype=np.uint8)
     nl = fastsim.Netlist(name, t.write(TMP / f"{name}.json"))
-    st = fastsim.Stim(name, t.inputs, rows, sample, [f"o_{o}" for o in t.outputs], None)
+    st = fastsim.Stim(name, t.inputs, rows, sample, [f"o_{o}" for o in t.outputs], None,
+                      None if edge is None else np.array(edge, dtype=np.uint8))
     eng = fastsim.Engine(nl, [st], W=W, limit_factor=200)
     gold = oracle(t, rows, sample)
     if faults is None:
@@ -209,11 +234,11 @@ def compare(name: str, t: Toy, rows, sample, W: int = 1, faults=None, quiet=Fals
             bad.append(f"{name}: fault-free outputs: kernel {kg} oracle {gold}")
         for (n, v), s in zip(part, got):
             try:
-                o = status(gold, oracle(t, rows, sample, (n, v)))
+                o = status(gold, oracle(t, rows, sample, (n, v), edge))
             except Oscillates:
                 continue
             if o != s:
-                bad.append(f"{name}: {n} SA{v}: kernel {s}, oracle {o}")
+                bad.append(f"{name}: {n} {'SA' if edge is None else 'late to '}{v}: kernel {s}, oracle {o}")
     if bad and not quiet:
         print("\n".join(bad[:10]))
     return bad
@@ -333,7 +358,53 @@ def random_toy(rng: random.Random) -> Toy:
     return t
 
 
-def case_random(n: int = 150, seed: int = 7) -> list[str]:
+def case_chain() -> list[str]:
+    """Transition faults on a chain of flops, inputs held for bursts of 2 pulses: a rise is seen
+    where the stage changes at the first pulse and missed where it changes at the last one."""
+    t = Toy()
+    c, d = t.inp("c"), t.inp("d")
+    q = d
+    for k in range(4):
+        q = t.cell(DFF, f"q{k}", c, "1", t.cell("$_BUF_", f"b{k}", q))
+    t.outputs.append(q)
+    rows, edge, sample = [], [], []
+    for v in (0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0):
+        rows.append((0, v)); edge.append(0); sample.append(0)
+        for p in (2, 1):
+            rows += [(1, v), (0, v)]; edge += [p, 0]; sample += [0, 0]
+        sample[-1] = 1
+    bad = compare("chain", t, rows, sample, edge=edge)
+    gold = oracle(t, rows, sample)
+    seen = [status(gold, oracle(t, rows, sample, (f"q{k}", 0), edge)) for k in range(4)]
+    if seen != ["D", "U", "D", "U"]:
+        bad.append(f"chain: slow-to-rise per stage {seen}")
+    return bad
+
+
+def case_hold() -> list[str]:
+    """A flop and a latch that keep their value while their output is late: the change arrives at
+    the next edge, the late value is not stored."""
+    t = Toy()
+    c, d, e = t.inp("c"), t.inp("d"), t.inp("e")
+    t.outputs += [t.cell(DFF, "q", c, e, d), t.cell("$_DLATCH_P_", "l", e, d)]
+    rows, edge = [], []
+    for v, on in ((0, 1), (1, 1), (1, 0), (0, 0), (0, 0), (0, 1), (0, 0), (1, 0), (1, 1), (0, 0), (0, 0)):
+        rows += [(0, v, on), (1, v, on), (0, v, on), (0, v, 0)]
+        rows += [(0, 1 - v, on), (0, 1 - v, 0), (1, 1 - v, 0), (0, 1 - v, 0)]   # opens and closes in one window
+        edge += [0, 2, 0, 0, 0, 0, 2, 0]
+    return compare("hold", t, rows, [0, 0, 0, 0, 0, 0, 0, 1] * 11, edge=edge)   # after the change arrived
+
+
+def case_late(slow: float = 0.0) -> list[str]:
+    """Transition faults on random netlists, every clock edge at speed (free) or some slow."""
+    return case_random(150, 12 if slow else 11, True, slow)
+
+
+def case_late_slow() -> list[str]:
+    return case_late(0.4)
+
+
+def case_random(n: int = 150, seed: int = 7, late: bool = False, slow: float = 0.0) -> list[str]:
     rng = random.Random(seed)
     bad = []
     for k in range(n):
@@ -355,21 +426,31 @@ def case_random(n: int = 150, seed: int = 7) -> list[str]:
             oracle(t, rows, [1] * len(rows))
         except Oscillates:
             continue
-        bad += compare(f"random{k}", t, rows, [1] * len(rows), quiet=True)
+        edge = None
+        if late:   # rows[s][0] is the clock: it rises at the first step of each pair
+            edge = [0 if not r[0] or (s and rows[s - 1][0]) else 1 if rng.random() < slow else 2
+                    for s, r in enumerate(rows)]
+        bad += compare(f"random{seed}_{k}", t, rows, [1] * len(rows), quiet=True, edge=edge)
     if bad:
         print(f"{len(bad)} mismatches; first ones:\n" + "\n".join(bad[:12]))
     return bad
 
 
 CASES = {"gates": case_gates, "storage": case_storage, "p": case_p, "order": case_order,
-         "xclock": case_xclock, "lanes": case_lanes, "random": case_random}
+         "xclock": case_xclock, "lanes": case_lanes, "random": case_random,
+         "chain": case_chain, "hold": case_hold, "late": case_late,
+         "late_slow": case_late_slow}
 
 
 def main() -> None:
     names = [a for a in sys.argv[1:] if not a.startswith("-")] or list(CASES)
     fails = []
+    fastsim.build_lib()   # once, before the workers
+    with mp.get_context("fork").Pool(min(4, len(names))) as pool:
+        res = [(n, pool.apply_async(CASES[n])) for n in reversed(names)]   # the long ones first
+        res = {n: r.get() for n, r in res}
     for n in names:
-        bad = CASES[n]()
+        bad = res[n]
         print(f"{'ok  ' if not bad else 'FAIL'} {n}" + (f": {len(bad)} mismatches" if bad else ""), flush=True)
         if bad:
             fails.append(n)

@@ -1015,4 +1015,4 @@ def stim_clocked(arr: Array, name: str, sels: dict, order: list[int], plan: dict
         rows += [r0, r1, r0.copy()]
         sample += [0, 0, f]
     return fastsim.Stim(name, base.in_names, np.array(rows), np.array(sample, dtype=np.uint8),
-                        base.out_names, exp)
+                        base.out_names, exp, n_load=n_cfg)

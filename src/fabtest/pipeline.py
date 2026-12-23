@@ -236,12 +236,12 @@ def _route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool
     return out
 
 
-def _stims(spec, cfg_path: Path, only: list[int] | None = None, ff=None, jobs: int = 1):
+def _stims(spec, cfg_path: Path, only: list[int] | None = None, ff=None, jobs: int = 1, prog=None):
     """The stimuli of a config set (ff: a model of spec to reuse, else one is built; jobs:
     forked workers for the stimuli not yet in the cache)."""
     from fabtest.sim import stimuli as rf
     ff = ff or model(spec)
-    return rf.build_stims(ff, cfg_path, only=only, quiet=True, jobs=jobs)
+    return rf.build_stims(ff, cfg_path, only=only, quiet=True, jobs=jobs, prog=prog or rf.STEP)
 
 
 def cfg_shas(data: dict) -> list[str]:
@@ -283,7 +283,7 @@ SAME_RESULT_ENV = ("FABTEST_PRUNE", "FABTEST_PRUNE_CANARY", "FABTEST_SEQ_GEN")
 
 _INPUT_KEYS = {"configs": "other configs", "of": "another fault list", "kernel": "another fault-simulation kernel",
                "osc": "another FASTSIM_OSC mode", "limit_factor": "another step limit",
-               "stim": "other stimulus / model code", "spec": "another spec or [bels] opaque list"}
+               "stim": "other stimulus / model code", "program": "another clocking", "spec": "another spec or [bels] opaque list"}
 
 
 def _stale(old: dict, new: dict, work: Path) -> tuple[str, str] | None:
@@ -357,8 +357,60 @@ def sample_faults(work: Path, sample: int, seed: int) -> tuple[int, list[int], d
         return of, smp, {j: dict(zip(head, row)) for j, row in enumerate(r) if j in want}
 
 
+def switching(nl) -> tuple:
+    """(nets that can switch after the config load, nets of the clock network) as net masks. A net
+    switches when a flop, a pad or a macro output reaches it through logic: the configuration latches
+    and what only they and the frame lines feed do not."""
+    import numpy as np
+    seen = np.zeros(nl.n_nets, dtype=bool)
+    clock = np.zeros(nl.n_nets, dtype=bool)
+    clock[list(clock_nets(nl))] = True
+    fixed = np.zeros(nl.n_nets, dtype=bool)
+    fixed[nl.n_nets - nl.n_const:] = True
+    driven = np.zeros(nl.n_nets, dtype=bool)
+    driven[nl.out] = True
+    for n, b in nl.port_bits.items():
+        if n.startswith(("FrameData", "FrameStrobe", "UserCLK")) and not driven[b]:
+            fixed[b] = True
+    stack = np.flatnonzero(~driven & ~fixed).tolist() + nl.out[nl.type == 5].tolist()   # pads, X sources, flops
+    seen[stack] = True
+    off, idx, out, typ = nl.rd_off.tolist(), nl.rd_idx.tolist(), nl.out.tolist(), nl.type.tolist()
+    while stack:
+        x = stack.pop()
+        for i in idx[off[x]:off[x + 1]]:
+            o = out[i]
+            if typ[i] != 5 and not seen[o]:
+                seen[o] = True
+                stack.append(o)
+    return seen & ~clock, clock
+
+
+def transition_faults(work: Path, nl, sample: int, seed: int) -> tuple[int, list[int], dict[int, dict], dict]:
+    """sample_faults for transition faults: the fault list without the nets that cannot switch and
+    the clock network (a late edge is not a late value), and how many faults those are."""
+    can, clock = switching(nl)
+    ids, left = [], Counter()
+    with (work / "synth" / "faults.csv").open(newline="") as fh:
+        r = csv.reader(fh)
+        col = next(r).index("net")
+        for j, row in enumerate(r):
+            b = nl.net_bit.get(row[col])
+            if b is not None and can[b]:
+                ids.append(j)
+            else:
+                left["clock network" if b is not None and clock[b] else "cannot switch"] += 1
+    n = min(sample, len(ids)) if sample else len(ids)
+    smp = sorted(random.Random(seed).sample(ids, n)) if n < len(ids) else ids
+    want = set(smp)
+    with (work / "synth" / "faults.csv").open(newline="") as fh:
+        r = csv.reader(fh)
+        head = next(r)
+        return len(ids), smp, {j: dict(zip(head, row)) for j, row in enumerate(r) if j in want}, dict(left)
+
+
 def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chunk: int = 2000, jobs: int = 4,
-             force: bool = False, drop: bool = False, ff=None, nl=None, states: int | None = None) -> Path:
+             force: bool = False, drop: bool = False, ff=None, nl=None, states: int | None = None,
+             prog=None) -> Path:
     """Sampled fault simulation of every config that passes the fault-free check. A chunk
     that exists is not run again. Chunks of other configs, another netlist or kernel are
     moved to faultsim/stale/; a run that holds another sample is refused (force: moved
@@ -366,19 +418,27 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
     "cfg_shas"; a drop-mode simulation of a prefix of the run's configs is appended to.
     ff / nl (drop mode): a model of spec and the fastsim.Netlist to reuse (fabtest tail).
     states: also detected is a fault found from every one of that many random power-up states
-    (_from_states; default: STATES on hardened tiles, else 0)."""
+    (_from_states; default: STATES on hardened tiles, else 0).
+    prog: a stimuli.Program: another clocking, transition faults; each has its own directory."""
+    from fabtest.sim import stimuli
     from fabtest.sim.fastsim import fastsim
     states = _states(work, states)
-    fdir = run / "faultsim"
+    prog = prog or stimuli.STEP
+    fdir = run / prog.dir
     fdir.mkdir(parents=True, exist_ok=True)
-    if faultsim_done(work, run, sample, seed, chunk, drop, states):
+    if faultsim_done(work, run, sample, seed, chunk, drop, states, prog):
         print(f"fabtest faultsim: {fdir} is up to date")
         return fdir
-    of, smp, faults = sample_faults(work, sample, seed)
+    left = {}
+    if prog.faults == "transition":
+        nl = nl or fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+        of, smp, faults, left = transition_faults(work, nl, sample, seed)
+    else:
+        of, smp, faults = sample_faults(work, sample, seed)
     n = len(smp)
     meta = {"seed": seed, "n": n, "of": of, "chunk": chunk,
             **_inputs_meta(work, run, spec.cfg["vectors"]["random"]), **({"drop": True} if drop else {}),
-            **({"states": states} if states else {})}
+            **({"states": states} if states else {}), **prog.meta(), **({"left": left} if left else {})}
     if drop:
         meta["cfg_shas"] = cfg_shas(json.loads((run / "configs.json").read_text()))
     old = fdir / "sample.json"
@@ -394,9 +454,9 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
             _retire(fdir, why[1])
     atomic_write_json(old, meta)
     if drop:
-        return _faultsim_drop(spec, work, run, meta, faults, smp, jobs, ff=ff, nl=nl)
-    stims = _stims(spec, run / "configs.json", jobs=jobs)
-    nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+        return _faultsim_drop(spec, work, run, meta, faults, smp, jobs, ff=ff, nl=nl, prog=prog)
+    stims = _stims(spec, run / "configs.json", jobs=jobs, prog=prog)
+    nl = nl or fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
     ff_res = fastsim.fault_free(nl, stims, jobs)
     keep = []
     for st in stims:
@@ -465,7 +525,7 @@ def _prior_cols(fdir: Path, meta: dict, faults: dict, smp: list) -> list[dict]:
 
 
 def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: dict, smp: list, jobs: int,
-                   ff=None, nl=None) -> Path:
+                   ff=None, nl=None, prog=None) -> Path:
     """Fault simulation with fault dropping, config-major: per config (in order) its stimulus
     and the fault-free check as in full mode, then only the sampled faults that no earlier
     config detects (D), all of them in one fastsim.run_faults call. Configs are taken one at
@@ -482,7 +542,8 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: dict, smp: l
     lane (_drop_group); fastsim.fault_free only when that fails, to name the configs."""
     from fabtest.sim import stimuli as rf
     from fabtest.sim.fastsim import fastsim
-    fdir = run / "faultsim"
+    prog = prog or rf.STEP
+    fdir = run / prog.dir
     ddir = fdir / "drop"
     data = json.loads((run / "configs.json").read_text())
     shas = meta.get("cfg_shas") or cfg_shas(data)
@@ -526,7 +587,7 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: dict, smp: l
         g = 1 if batches >= 2 * jobs else min(n_cfg - c, -(-2 * jobs // batches))
         group = list(range(c, c + g))
         t0 = time.time()
-        stims = rf.build_stims_at(ff, data, group, jobs)
+        stims = rf.build_stims_at(ff, data, group, jobs, prog)
         ffr, stat = _drop_group_pruned(nl, ff, stims, [faults[smp[j]] for j in todo], jobs, batches)
         if meta.get("states"):
             _from_states(nl, ff, [st for st in stims if ffr[st.name] is None], [faults[smp[j]] for j in todo], stat, jobs,
@@ -601,7 +662,7 @@ def _from_states(nl, ff, stims: list, fl: list, stat: list, jobs: int, states: i
         done |= {t for t, s in enumerate(stat) if s[st.name] == "D"}
         todo = [t for t in range(len(fl)) if t not in done]
         try:
-            hit = fastsim.by_states(nl, st, [items[t] for t in todo], len(st.rows) - 3 * ff.NS, states, jobs, LIMIT_FACTOR)
+            hit = fastsim.by_states(nl, st, [items[t] for t in todo], st.n_load, states, jobs, LIMIT_FACTOR)
         except RuntimeError as e:
             raise SystemExit(f"fabtest faultsim: from a random power-up state, {e}") from None
         for t, h in zip(todo, hit):
@@ -643,12 +704,11 @@ def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -
 
     def plan(ci):   # classify config ci
         st = stims[ci]
-        ncfg = int(np.asarray(st.rows).shape[0]) - 3 * ff.NS
-        cls = prune.classify(nl, st, items, LIMIT_FACTOR, ncfg)
+        cls = prune.classify(nl, st, items, LIMIT_FACTOR, st.n_load)
         pruned = [t for t, c in enumerate(cls) if c == 0]
         canary = set(pruned[::max(1, 1000 // per)]) if per > 0 and pruned else set()
         sim = [t for t, c in enumerate(cls) if c != 0 or t in canary]
-        reps = fastsim.collapse(nl, [items[t] for t in sim], observed)
+        reps = fastsim.collapse(nl, [items[t] for t in sim], observed, st.edge is not None)
         todo = sorted(set(sim[r] for r in reps))
         step = 64 * W - 1
         bl = [todo[k:k + step] for k in range(0, len(todo), step)] or [[]]   # [] still checks the lane
@@ -726,10 +786,12 @@ def _same_netlist(work: Path, fdir: Path, cmd: str) -> None:
 
 
 def faultsim_done(work: Path, run: Path, sample: int, seed: int, chunk: int, drop: bool = False,
-                  states: int | None = None) -> bool:
+                  states: int | None = None, prog=None) -> bool:
     """Every chunk of this sample is there, for these configs, this netlist, this kernel
     and this many random vectors (fabtest.toml [vectors]), in this mode (drop)."""
-    fdir = run / "faultsim"
+    from fabtest.sim import stimuli
+    prog = prog or stimuli.STEP
+    fdir = run / prog.dir
     f = fdir / "sample.json"
     if not f.exists() or not (fdir / "configs.json").exists():
         return False
@@ -737,7 +799,7 @@ def faultsim_done(work: Path, run: Path, sample: int, seed: int, chunk: int, dro
     from fabtest import config
     want = {"seed": seed, "chunk": chunk, "n": min(sample, m["of"]) if sample else m["of"],
             **_inputs_meta(work, run, config.load(work)["vectors"]["random"]), **({"drop": True} if drop else {}),
-            **({"states": s} if (s := _states(work, states)) else {})}
+            **({"states": s} if (s := _states(work, states)) else {}), **prog.meta()}
     if drop:
         want["cfg_shas"] = cfg_shas(json.loads((run / "configs.json").read_text()))
     if _stale(m, want, work):
@@ -1266,12 +1328,15 @@ def opaque_bels(spec) -> list[str]:
     return out
 
 
-def report(spec, run: Path) -> str:
+def report(spec, run: Path, prog=None) -> str:
     from fabtest import synth
-    fdir = run / "faultsim"
+    from fabtest.sim import stimuli
+    prog = prog or stimuli.STEP
+    step = prog.clocking == "step"   # else: without the results of the run's stuck-at program
+    fdir = run / prog.dir
     rows = _rows(fdir)
     if not rows:
-        raise SystemExit("fabtest report: no fault simulation results (run faultsim first)")
+        raise SystemExit(f"fabtest report: no fault simulation results in {fdir} (run faultsim first)")
     cfgs = [c for c in rows[0] if c not in ("id", "path", "polarity")]
     meta = json.loads((fdir / "sample.json").read_text())
     tot, det = Counter(), Counter()
@@ -1281,7 +1346,7 @@ def report(spec, run: Path) -> str:
         for kk in (k, "all"):
             tot[kk] += 1
             det[kk] += d
-    unt = _untestable_ids(work_of(run), run, rows, cfgs)
+    unt = _untestable_ids(work_of(run), run, rows, cfgs) if step else None
     utot = Counter()
     for r in rows if unt else ():
         if int(r["id"]) in unt:
@@ -1290,10 +1355,19 @@ def report(spec, run: Path) -> str:
     every = len(rows) == meta["of"]
     L = [f"fabtest report: all {len(rows)} faults, {len(cfgs)} configs" if every else
          f"fabtest report: {len(rows)} of {meta['of']} faults sampled (seed {meta['seed']}), {len(cfgs)} configs"]
+    if not step:
+        how = "the clock at speed throughout, inputs and outputs too" if prog.clocking == "free" else \
+            f"bursts of {', '.join(map(str, prog.burst))} clocks at speed, inputs held, outputs read after the burst"
+        what = "transition faults (a net rises or falls one clock late)" if prog.faults == "transition" else "stuck-at faults"
+        L.insert(0, f"{what}; {how}")
+        if meta.get("left"):
+            L.append("  not in the list: " + ", ".join(f"{v} faults on nets of the {k}" if k == "clock network" else
+                                                        f"{v} on nets that {k} after the load"
+                                                        for k, v in sorted(meta["left"].items())))
     if meta.get("drop"):   # coverage is the same; per-config columns hold first detections only
-        L[0] += " (drop mode: a fault is not simulated after its first detection)"
+        L[0 if step else 1] += " (drop mode: a fault is not simulated after its first detection)"
     if meta.get("states"):
-        L[0] += f"; detected: by three-valued simulation, or from each of {meta['states']} random power-up states"
+        L[0 if step else 1] += f"; detected: by three-valued simulation, or from each of {meta['states']} random power-up states"
     for k in sorted(tot, key=lambda k: (k != "all", -tot[k])):
         p = det[k] / tot[k]
         tail = ""
@@ -1320,7 +1394,7 @@ def report(spec, run: Path) -> str:
     if left:
         L.append(f"  configs left out (fault-free check): {', '.join(left)}")
     ck = run / "clock.json"
-    if ck.exists():
+    if step and ck.exists():
         m = json.loads(ck.read_text())
         w = work_of(run)
         from fabtest.sim.fastsim import fastsim
@@ -1329,7 +1403,7 @@ def report(spec, run: Path) -> str:
             L.append(f"  clock network: {m['detected']} of {m['faults']} faults detected in every one of "
                      f"{m['states']} random power-up states ({m['configs']} configs; fabtest clockcheck)")
     pj = run / "powerup.json"
-    if pj.exists():   # fabtest powerup, when it belongs to this run as it is
+    if step and pj.exists():   # fabtest powerup, when it belongs to this run as it is
         m = json.loads(pj.read_text())
         w = work_of(run)
         from fabtest.sim.fastsim import fastsim
@@ -1343,7 +1417,7 @@ def report(spec, run: Path) -> str:
     if op:
         L.append("  opaque, outputs X and faults not tested: " + ", ".join(op))
     text = "\n".join(L) + "\n"
-    atomic_write_text(run / "report.txt", text)
+    atomic_write_text((run if step else fdir) / "report.txt", text)
     return text
 
 
