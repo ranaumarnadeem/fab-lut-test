@@ -308,7 +308,7 @@ def cmd_check(a, st):
         idx = _only(a.only) or list(range(8))
         if idx != list(range(idx[0], idx[0] + len(idx))):
             raise Fail(f"fabtest check clock: --only {a.only}: one range of configs, e.g. 0-7", 2)
-        return pipeline.clockcheck(s, w, _run(a, st, w), a.states, len(idx), start=idx[0])
+        return pipeline.clockcheck(s, w, _run(a, st, w), a.states, len(idx), start=idx[0], jobs=_jobs(a, st, s))
     from fabtest import export
     cfg = Path(a.configs_from) if a.configs_from else pipeline.run_dir(w, st.run_name(w)[0]) / "configs.json"
     ok = export.bitgen_check(s, w, cfg, _only(a.only) or [0, 1])

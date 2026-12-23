@@ -841,9 +841,15 @@ def _undetected(rows, cfgs) -> list[dict]:
     return [r for r in rows if not any(r[c] == "D" for c in cfgs)]
 
 
+def _checker_key() -> str:
+    """The code of the untestability proofs: proofs of another version are made again."""
+    from fabtest.sim import graph, untestable as ut
+    return hashlib.sha1(Path(ut.__file__).read_bytes() + Path(graph.__file__).read_bytes()).hexdigest()[:16]
+
+
 def _untestable_ids(work, run: Path, rows, cfgs) -> set[int] | None:
     """Ids proven untestable (run/faultsim/untestable.csv) when it was made for these
-    undetected faults and this netlist; None otherwise."""
+    undetected faults, this netlist and this checker; None otherwise."""
     f, m = run / "faultsim" / "untestable.csv", run / "faultsim" / "untestable.json"
     if not f.exists() or not m.exists():
         return None
@@ -851,6 +857,7 @@ def _untestable_ids(work, run: Path, rows, cfgs) -> set[int] | None:
     meta = json.loads(m.read_text())
     ids = sorted(int(r["id"]) for r in _undetected(rows, cfgs))
     if meta.get("ids") != hashlib.sha1(json.dumps(ids).encode()).hexdigest() or \
+            meta.get("checker") != _checker_key() or \
             (work and not synth.netlist_ok(work, meta.get("netlist"))):
         return None
     return {int(r["id"]) for r in csv.DictReader(f.open()) if r["sat"] == "U"}
@@ -882,9 +889,10 @@ def untestable(spec, work: Path, run: Path, jobs: int = 4) -> str:
     cfgs = [c for c in rows[0] if c not in ("id", "path", "polarity")]
     und = _undetected(rows, cfgs)
     ids = sorted(int(r["id"]) for r in und)
-    key = {"ids": hashlib.sha1(json.dumps(ids).encode()).hexdigest(), "netlist": synth.netlist_key(work)}
+    key = {"ids": hashlib.sha1(json.dumps(ids).encode()).hexdigest(), "netlist": synth.netlist_key(work),
+           "checker": _checker_key()}
     done = json.loads((fdir / "untestable.json").read_text()) if (fdir / "untestable.json").exists() else {}
-    if done.get("ids") == key["ids"] and synth.netlist_ok(work, done.get("netlist")) \
+    if done.get("ids") == key["ids"] and done.get("checker") == key["checker"] and synth.netlist_ok(work, done.get("netlist")) \
             and (fdir / "untestable.csv").exists():
         print(f"fabtest untestable: {fdir / 'untestable.csv'} is up to date")
         return report(spec, run)
@@ -1252,12 +1260,12 @@ def clock_nets(nl) -> set:
 
 
 def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8, seed: int = 4,
-               start: int = 0) -> str:
+               start: int = 0, jobs: int = 4) -> str:
     """Every fault of the clock network (clock_nets) in n_configs of the run's configs from
     index start (default the first),
     each with `states` random power-up states of the fabric's flops (Tile_* storage, not the
-    latches) that no config possibly writes in the faulty run (the others start each config
-    with what the one before left: X): a stuck clock freezes the flops after it, which the
+    latches) that no config of the run possibly writes in the faulty run (the others start each
+    config with what the one before left: X; all configs count here, in any order): a stuck clock freezes the flops after it, which the
     fault simulation can only call X (P). A fault detected in every state by some config
     counts as detected (an estimate: the power-up check's proof is too slow on a whole
     fabric). run/clock.json."""
@@ -1268,9 +1276,16 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     nl = fastsim.Netlist("fabtest", netlist)
     cn = clock_nets(nl)
     faults = [f for f in csv.DictReader((work / "synth" / "faults.csv").open()) if nl.net_bit.get(f["net"]) in cn]
-    n_all = len(json.loads((run / "configs.json").read_text())["configs"])
-    stims = _stims(spec, run / "configs.json", only=list(range(min(start, n_all), min(start + n_configs, n_all))))
-    pu = pu_mod.PowerUp(nl, stims, netlist, limit_factor=200)
+    data = json.loads((run / "configs.json").read_text())
+    n_all = len(data["configs"])
+    names = {f"FF{c:02d}" for c in range(min(start, n_all), min(start + n_configs, n_all))}
+    if not names:
+        raise SystemExit(f"fabtest check clock: no config {start}: the run has {n_all}")
+    fc = run / "faultsim" / "configs.json"   # a config the fault simulation left out is not in the test
+    left = set(json.loads(fc.read_text()).get("left_out") or ()) if fc.exists() else set()
+    every_stim = [c for c in _stims(spec, run / "configs.json", jobs=jobs) if c.name not in left]
+    stims = [c for c in every_stim if c.name in names]
+    pu = pu_mod.PowerUp(nl, every_stim, netlist, limit_factor=200)
     flops = [k for k in range(len(nl.store)) if not nl.store_is_latch[k] and nl.store_names[k].startswith("Tile_")]
     rnd = random.Random(seed)
     st = [{k: rnd.getrandbits(1) for k in flops} for _ in range(states)]
@@ -1280,11 +1295,17 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     base = [(nl.net_bit[f["net"]], int(f["polarity"]), {}) for f in faults]
     fset = set(flops)
     written = [set() for _ in base]
-    for c in stims:
-        for i in range(0, len(base), pu_mod.LANES):
-            *_, pw = pu.run(c.name, base[i:i + pu_mod.LANES])
-            for j in range(len(base[i:i + pu_mod.LANES])):
-                written[i + j] |= fset.intersection(np.nonzero(pu.lane_bit(pw, j + 1))[0].tolist())
+
+    def writes(ci):   # (index of a fault, the flops this config possibly writes with it)
+        c, i = ci
+        part = base[i:i + pu_mod.LANES]
+        *_, pw = pu.run(c.name, part)
+        return [(i + j, fset.intersection(np.nonzero(pu.lane_bit(pw, j + 1))[0].tolist())) for j in range(len(part))]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+        for got in ex.map(writes, [(c, i) for c in every_stim for i in range(0, len(base), pu_mod.LANES)]):
+            for fi, w in got:
+                written[fi] |= w
     lanes = [(b, p, {k: v for k, v in st[r].items() if k not in written[fi]})
              for fi, (b, p, _) in enumerate(base) for r in range(states)]
     det = np.zeros(len(lanes), dtype=bool)

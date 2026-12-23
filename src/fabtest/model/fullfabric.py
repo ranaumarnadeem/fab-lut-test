@@ -191,6 +191,10 @@ class FullFabric(fabric.Array):
         self.tiles = self.lut_tiles + self.io_tiles + self.other_tiles
         from fabtest.model import wio_model as wm
         self.border_in = [f"PAD/{self.out_or_pad(t, p)}" for t in self.io_tiles for p in wm.PADS_IN]
+        if not self.border_in:
+            raise SystemExit("fabtest: the fabric has no W_IO tile: no pads to test it through")
+        if self.C > 32:
+            raise SystemExit(f"fabtest: {self.C} columns: a frame address holds 32 (5 bits)")
         self.border_out = [self.net(t, o) for t in self.io_tiles for o in wm.PADS_OUT + wm.CBITS]
         nb = len(self.border_in)
         self.W = math.ceil(math.log2(nb + 2))
