@@ -49,6 +49,7 @@ QUICK = {
     "cfgtest": [T / "cfgtest" / "test_cfgtest_demo.py"],
     "sat": [T / "sat" / "test_untestable.py"],
     "oracle": [T / "sim" / "test_kernel_oracle.py"],
+    "late": [T / "sim" / "test_late_icarus.py"],
     "powerup": [T / "sim" / "test_powerup.py"],
     "hardened": [T / "sim" / "test_hardened.py"],
     "states": [T / "sim" / "test_states.py"],
