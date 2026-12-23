@@ -39,6 +39,7 @@ QUICK = {
     "brproto": [T / "patterns" / "test_brproto.py"],
     "stall": [T / "patterns" / "test_route_stall.py"],
     "batch": [T / "patterns" / "test_batch.py"],   # F1 work dir, else SKIP
+    "pack": [T / "patterns" / "test_pack.py"],
     "cli": [T / "cli" / "test_cli.py"],
     "front": [T / "cli" / "test_front.py"],   # settings, old spellings, shell; F1 part when there
     "safety": [T / "cli" / "test_safety.py"],
@@ -50,6 +51,7 @@ QUICK = {
     "sat": [T / "sat" / "test_untestable.py"],
     "oracle": [T / "sim" / "test_kernel_oracle.py"],
     "late": [T / "sim" / "test_late_icarus.py"],
+    "neighbours": [T / "sim" / "test_neighbours.py"],
     "powerup": [T / "sim" / "test_powerup.py"],
     "transition": [T / "sim" / "test_transition.py"],
     "hardened": [T / "sim" / "test_hardened.py"],
@@ -78,7 +80,7 @@ EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), abo
 
 
 # no FABulous project, no yosys, no local data: numpy, pybind11, python-sat and a C compiler
-CI = ["vectors", "fgrade", "wioreg", "rfproto", "brproto", "sat", "oracle", "powerup", "transition", "states", "guards", "stil", "suiteopts", "loader", "front"]
+CI = ["vectors", "fgrade", "wioreg", "rfproto", "brproto", "sat", "oracle", "neighbours", "powerup", "transition", "states", "pack", "guards", "stil", "suiteopts", "loader", "front"]
 
 
 def main() -> None:

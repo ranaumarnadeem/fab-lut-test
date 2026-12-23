@@ -153,6 +153,67 @@ def t_parser(fails: list) -> None:
             fails.append(f"{c} --help (fabtest 0.1)")
 
 
+def t_refused(fails: list) -> None:
+    """Options that would be ignored, files that are not there: the exit status, nothing made."""
+    work = BASE / "root" / "build" / "fabtest" / "fab-0"
+    runs = BASE / "root" / "results" / "fab-0"
+    before = (runs / "c" / "configs.json").read_bytes()
+    r = fabtest("route", "-r", "c", "--configs", 1, cwd=work)
+    if r.returncode != 3 or "holds configs" not in r.stderr:
+        fails.append(f"route on a run with configs: exit 3 ({r.returncode}: {r.stderr[-200:]})")
+    from argparse import Namespace
+    from fabtest import cli, paths
+    from fabtest.settings import Settings
+    keep, paths.RESULTS = paths.RESULTS, BASE / "root" / "results"
+    for want, name, src in ((3, "nope", None), (2, "new", BASE / "nofile.json")):
+        try:
+            cli._run(Namespace(configs_from=src), Settings({"run": name}, str(work)), work, create=bool(src))
+            fails.append(f"run {name}: refused")
+        except SystemExit as e:
+            if getattr(e, "status", None) != want:
+                fails.append(f"run {name}: exit {want}")
+    paths.RESULTS = keep
+    if (runs / "c" / "configs.json").read_bytes() != before or (runs / "new").exists():
+        fails.append("a refused command changes no run and makes none")
+    from types import SimpleNamespace
+    cfg = SimpleNamespace(cfg={"transition": {"clocking": "burst", "burst": "2,3"}})
+    for model, how, burst in (("stuck", "free", None), ("transition", "free", "4,5")):
+        try:
+            cli._program(Namespace(model=model, clocking=how, burst=burst), cfg)
+            fails.append(f"--model {model} --clocking {how} --burst {burst}: refused")
+        except SystemExit as e:
+            if getattr(e, "status", None) != 2:
+                fails.append("--clocking: a usage error is exit 2")
+    if any(map(cli._yes, ("0", 0, "", None, "no", "off", "false"))) or not all(map(cli._yes, ("1", 1, True, "yes"))):
+        fails.append("set_db quiet 0 is off")
+
+
+def t_roots(fails: list) -> None:
+    """Two projects in one session, each with its own root."""
+    from fabtest import paths
+    from fabtest.settings import Settings
+    keep = {k: os.environ.pop(k, None) for k in ("FABTEST_ROOT", "FABTEST_RESULTS", "FABTEST_CONFIG")}
+    os.environ["FABTEST_CONFIG"] = str(BASE / "none.toml")
+    work = paths.WORK
+    try:
+        got = []
+        for name in ("p1", "p2", "p3"):
+            (BASE / name).mkdir()
+            (BASE / name / "fabric.csv").write_text("")
+            if name != "p3":
+                (BASE / name / "fabtest.toml").write_text(f'[paths]\nroot = "{BASE / name / "data"}"\n')
+            Settings({}, str(BASE / name))
+            got.append(paths.WORK)
+        want = [BASE / n / "data" / "build" / "fabtest" for n in ("p1", "p2")] + [work]
+        if got != want or "FABTEST_ROOT" in os.environ:
+            fails.append(f"root: each project its own ({got})")
+    finally:
+        for k, v in keep.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+
 def t_shell(fails: list) -> None:
     try:
         import tkinter  # noqa: F401
@@ -169,6 +230,9 @@ def t_shell(fails: list) -> None:
             or "not-reached" in r.stdout or "flow.tcl\" line 6" not in r.stderr:
         fails.append(f"script: values, catch, stops at the failing line with its status ({r.returncode}: "
                      f"{r.stdout[-300:]}{r.stderr[-300:]})")
+    f.write_text("puts HELLO\n")
+    if fabtest("-f", f, "shell", stdin="").stdout.strip() != "HELLO":
+        fails.append("fabtest -f FILE shell runs the file")
     r = fabtest("shell", stdin=f"set_db project {work}\nset_db bogus 1\nputs [dict get [status] current]\n")
     if r.returncode or "NAME one of" not in r.stderr or r.stdout.strip().splitlines()[-1] != "c":
         fails.append(f"prompt: an error does not end the session ({r.stdout[-200:]}{r.stderr[-200:]})")
@@ -221,6 +285,8 @@ def main() -> None:
     fails: list = []
     t_settings(fails)
     t_parser(fails)
+    t_refused(fails)
+    t_roots(fails)
     t_shell(fails)
     works = [Path(opt["--work"])] if "--work" in opt else sorted((ROOT / "build" / "fabtest").glob("F1-*"))
     works = [w for w in works if (w / "spec.json").exists() and (w / "synth" / "netlist.json").exists()]

@@ -7,6 +7,8 @@ from pathlib import Path
 PKG = Path(__file__).resolve().parent              # src/fabtest
 REPO = PKG.parent.parent                           # the checkout
 RTL = REPO / "rtl"                                 # input RTL: LUT4AB / W_IO / term copies, BRAM model
+if not RTL.is_dir():
+    raise SystemExit(f"fabtest: {RTL} is missing: fabtest runs from its checkout, install it with pip install -e .")
 TB = REPO / "tb"                                   # testbench templates
 SYNTH = PKG / "synth"                              # yosys templates and techmaps
 BUILD = REPO / "build"                             # scratch: work dirs, compiled kernel, logs

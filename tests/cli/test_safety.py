@@ -175,6 +175,101 @@ def t_runs(fails: list, w: Path) -> None:
     pipeline.compact(None, w, src, force=True)        # ... unless --force
     if not (base / "src_c2" / "configs.json").exists():
         fails.append("compact: the default run name, twice")
+    # results of other configs than the run's now: compact refuses them, the report says so
+    sj = src / "faultsim" / "sample.json"
+    meta = json.loads(sj.read_text())
+    sj.write_text(json.dumps({**meta, "configs": "other"}))
+    if "other configs" not in (refused(pipeline.compact, None, w, src, name="late") or ""):
+        fails.append("compact: a fault simulation of other configs is refused")
+    if "OUTDATED (other configs)" not in pipeline.report(s, src):
+        fails.append("report: a fault simulation of other configs is called outdated")
+    sj.write_text(json.dumps({**meta, "n": 5, "of": 9}))
+    if "INCOMPLETE: 3 of the 5" not in pipeline.report(s, src):
+        fails.append("report: an unfinished sample is called incomplete")
+    # one simulation of a run at a time (flock counts per open file: also within a process)
+    from fabtest import util
+    with util.only_one(src / "faultsim" / ".lock", "busy"):
+        if "another process" not in (refused(pipeline.faultsim, s, w, src) or ""):
+            fails.append("faultsim: a second one on the same run is refused")
+    # moved aside in an order that a crash cannot turn into a wrong result: sample.json last
+    order, rename = [], Path.rename
+    Path.rename = lambda p, q: (order.append(p.name), rename(p, q))[1]
+    try:
+        pipeline._retire(src / "faultsim", "a test")
+    finally:
+        Path.rename = rename
+    if len(order) < 3 or order[-1] != "sample.json":
+        fails.append(f"stale results are moved with sample.json last ({order})")
+
+
+def t_export(fails: list, w: Path) -> None:
+    """What an export takes from the run and leaves of an older one, without building one."""
+    from fabtest import export, pipeline, spec as specmod
+    from fabtest.cfgtest import kept_configs
+    s = specmod.load(w)
+    run = BASE / "results" / w.name / "exp"
+    _run_files(run)
+    ex = run / "export"
+    ex.mkdir()
+    (ex / "manifest.json").write_text("{}")
+    if "configs 0 to 1" not in (refused(export.export, s, w, run, [7]) or "") or not (ex / "manifest.json").exists():
+        fails.append("export --only of a config that is not there: refused, the export kept")
+    plan = export.cover_plan(run, {"FF01": 1.0})
+    if [p["config"] for p in plan] != ["FF01"] or round(plan[-1]["coverage"]) != 67:
+        fails.append(f"export plan: only over the exported configs ({plan})")
+    if kept_configs(s, w, run) != [0, 1]:
+        fails.append("cfgtest: the configs of the run's fault simulation")
+    sj = run / "faultsim" / "sample.json"
+    sj.write_text(json.dumps({**json.loads(sj.read_text()), "configs": "other"}))
+    if pipeline.outdated(s, w, run, run / "faultsim") != "other configs" or not refused(kept_configs, s, w, run):
+        fails.append("cfgtest: a fault simulation of other configs is refused")
+
+
+def t_tools(fails: list) -> None:
+    from fabtest import doctor
+    f = BASE / "broken"
+    f.write_text("#!/bin/sh\necho error while loading shared libraries\nexit 127\n")
+    f.chmod(0o755)
+    if doctor._run([str(f)]) is not None or not doctor._run(["sh", "-c", "echo 1.0"]):
+        fails.append("doctor: a tool that fails is missing")
+
+
+def t_init(fails: list) -> None:
+    """An init that stops halfway is not up to date."""
+    from fabtest import project
+    w = BASE / "initwork"
+    project.init(DEMO_PROJECT, w)
+    keep = shutil.copytree
+
+    def crash(*a, **k):
+        raise KeyboardInterrupt
+    shutil.copytree = crash
+    try:
+        project.init(DEMO_PROJECT, w, force=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        shutil.copytree = keep
+    project.init(DEMO_PROJECT, w)
+    if not list((w / "project").rglob("*.v")):
+        fails.append("init: up to date after one that was interrupted")
+
+
+def t_globals(fails: list) -> None:
+    """The router options of pack and tail end with them."""
+    from fabtest import pipeline
+    from fabtest.patterns.config import fab_router as fr, tail
+    before = (fr.SR_PULSE, fr.MEM_INIT, fr.CHAINS, fr.OPTS)
+
+    @pipeline.pass_globals()
+    def step():
+        fr.SR_PULSE, fr.MEM_INIT, fr.CHAINS, fr.OPTS = 1, 1, 5, {"en": 1}
+        raise SystemExit("x")
+    refused(step)
+    if (fr.SR_PULSE, fr.MEM_INIT, fr.CHAINS, fr.OPTS) != before:
+        fails.append("router options: put back after a failed step")
+    if not hasattr(pipeline.pack, "__wrapped__") or not hasattr(tail.tail, "__wrapped__"):
+        fails.append("router options: pack and tail put them back")
 
 
 def t_stale(fails: list) -> None:
@@ -236,9 +331,10 @@ def main() -> None:
     shutil.rmtree(BASE, ignore_errors=True)
     BASE.mkdir(parents=True)
     w = demo_work()
-    for t in (t_atomic, t_built, t_suite, t_cli, t_stale, t_config_text):
+    for t in (t_atomic, t_built, t_suite, t_cli, t_stale, t_config_text, t_init, t_globals, t_tools):
         t(fails)
     t_runs(fails, w)
+    t_export(fails, w)
     for f in fails:
         print("  FAIL " + f)
     print(f"test_safety: {'pass' if not fails else 'FAIL'} ({len(fails)} failures)")

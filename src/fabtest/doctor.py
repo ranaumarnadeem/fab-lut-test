@@ -17,13 +17,15 @@ FABULOUS_OK = ("2.2", "2.3")   # the versions fabulous_loader.py reads
 
 
 def _run(cmd: list[str], timeout: int = 120) -> str | None:
-    """First non-empty output line of cmd, None when it cannot be run."""
+    """First non-empty output line of cmd, None when it cannot be run or fails."""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if r.returncode:
+        return None
     lines = [ln.strip() for ln in (r.stdout + r.stderr).splitlines() if ln.strip()]
-    return lines[0] if lines else ("" if r.returncode == 0 else None)
+    return lines[0] if lines else ""
 
 
 def checks() -> list[tuple[str, bool, str | None, str]]:

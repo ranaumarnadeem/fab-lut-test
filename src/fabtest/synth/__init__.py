@@ -192,9 +192,12 @@ def _run(top: str, sources: list[Path], outdir: Path, spec=None) -> Path:
     ys = outdir / f"{top}.ys"
     script = _script(top, sources, out) if spec is None else \
         f"# {yosys_version()}\n" + hardened.script(top, spec.work, SYNTH / "xor_decompose.v", out)
-    if j.exists() and ys.exists() and ys.read_text() == script and \
-            all(j.stat().st_mtime > p.stat().st_mtime for p in sources):
-        return j   # up to date: the same script, newer than its sources
+    h = hashlib.sha1()
+    for p in sources:
+        h.update(p.name.encode() + b"\0" + p.read_bytes())
+    script = f"# sources {h.hexdigest()}\n" + script   # by content: a copied project keeps old file times
+    if j.exists() and ys.exists() and ys.read_text() == script:
+        return j   # up to date: the same script and sources
     # <top>.ys is the record of a finished run: removed first and written only after yosys
     # succeeded, so a json left by an interrupted run is never taken as up to date
     ys.unlink(missing_ok=True)
@@ -465,6 +468,7 @@ def build(spec, work: Path, jobs: int = 4, force: bool = False, netlist: str | N
             and (out / "faults.csv").exists():
         print(f"fabtest synth: {out} is up to date")
         return out
+    (work / "stamps" / "synth.json").unlink(missing_ok=True)   # stopped halfway: not up to date
     tiles = out / "tiles"
     tiles.mkdir(parents=True, exist_ok=True)
     mods = _top_modules(spec)

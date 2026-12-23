@@ -31,6 +31,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from fabtest import pipeline
 from fabtest.util import atomic_write_text
 
 PICK_STEP = 1152   # bias offset between --pick candidates (neutral replicates: multiples of 1152)
@@ -122,7 +123,6 @@ def _undetected(fdir: Path, faults: dict) -> list:
 
 def _count(nl, arr, data: dict, new: list, und: list, jobs: int) -> int:
     """Sampled undetected faults the configs new (after data's) detect (--pick)."""
-    from fabtest import pipeline
     from fabtest.sim import stimuli as rf
     tmp = {**data, "configs": data["configs"] + new}
     n0 = len(data["configs"])
@@ -141,10 +141,9 @@ def reverse_compact(spec, work: Path, run: Path, name: str | None = None, jobs: 
     (each with its own index, so its own stimulus); a config with no first detection then is
     redundant too (every fault it detects is detected by a later one). Both steps keep the
     sample's detected set. The new run <run>_rc<k> keeps the others in their order,
-    renumbered FF00..; its fault simulation is not carried over (renumbering changes the
-    LUT parity and frame order of a config's stimulus): run faultsim on it, on faults outside
-    the sample the choice was made on (trackcmp --exclude-sample)."""
-    from fabtest import pipeline
+    renumbered FF00.. (a "__n" marker keeps each config's stimulus: stimuli.numbered); its fault
+    simulation is not carried over: run faultsim on it, on faults outside the sample the choice was
+    made on (trackcmp --exclude-sample)."""
     from fabtest.sim import stimuli as rf
     from fabtest.sim.fastsim import fastsim
     t0 = time.time()
@@ -165,6 +164,7 @@ def reverse_compact(spec, work: Path, run: Path, name: str | None = None, jobs: 
     # faults that earlier configs detect: redundant, left out before the reverse pass
     fwd0 = set()
     if (fdir / "curve.json").exists() and meta.get("drop"):
+        pipeline._up_to_date(work, run, "compact")
         fwd0 = {int(e["config"][2:]) for e in json.loads((fdir / "curve.json").read_text())["curve"] if e["new"] == 0}
     for c in reversed(range(len(data["configs"]))):
         if c in fwd0:
@@ -188,7 +188,7 @@ def reverse_compact(spec, work: Path, run: Path, name: str | None = None, jobs: 
     if out.resolve() == run.resolve() or (out.exists() and not (out / "rcompact.json").exists()):
         raise SystemExit(f"fabtest compact: {out} is the run or another run: choose another --to")
     out.mkdir(parents=True, exist_ok=True)
-    new = {"configs": [data["configs"][c] for c in keep],
+    new = {"configs": [data["configs"][c] if c == i else rf.numbered(arr, data["configs"][c], c) for i, c in enumerate(keep)],
            "log": [{"from": f"FF{c:02d}", **(data.get("log") or [{}] * len(data["configs"]))[c]} for c in keep],
            "chains": data.get("chains"), "compacted_from": str(run)}
     if data.get("passes"):   # the options of the run's last pass (pass_opts), as one pass
@@ -207,11 +207,11 @@ def reverse_compact(spec, work: Path, run: Path, name: str | None = None, jobs: 
     return out
 
 
+@pipeline.pass_globals()
 def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router", kinds=("mux", "carry", "ensr"),
          pick: int = 1, jobs: int = 2, name: str | None = None, solver: str = "greedy", time_limit: float = 120,
          weights: str | None = None, order: str = "weight", opts: dict | None = None,
          max_targets: int = 1000) -> Path:
-    from fabtest import pipeline
     from fabtest.patterns.config import fab_router as fr
     from fabtest.patterns.config import pack as pk
     from fabtest.sim.fastsim import fastsim
@@ -219,10 +219,12 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
     fdir = run / "faultsim"
     meta = json.loads((fdir / "sample.json").read_text()) if (fdir / "sample.json").exists() else {}
     if not meta.get("drop") or "cfg_shas" not in meta or not pipeline.faultsim_done(
-            work, run, meta["n"], meta["seed"], meta["chunk"], drop=True):
+            work, run, meta["n"], meta["seed"], meta["chunk"], drop=True, states=meta.get("states", 0)):
         raise SystemExit(f"fabtest tail: {run.name} needs a complete drop-mode fault simulation "
                          "(faultsim --drop) of its configs")
     out = run.parent / (name or f"{run.name}_{mode}{to}")
+    how = {"mode": mode, "round": rnd, "pick": pick, "kinds": list(kinds), "solver": solver, "weights": weights,
+           "order": order, "opts": dict(opts or {}), "source": {k: meta[k] for k in ("seed", "n", "cfg_shas")}}
     if out.resolve() == run.resolve():
         raise SystemExit("fabtest tail: --name is the run itself: choose another name")
     if out.exists():
@@ -232,8 +234,12 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
             ours = False
         if not ours:
             raise SystemExit(f"fabtest tail: {out} exists and is not a tail of {run.name}: choose another --name")
-        print(f"fabtest tail: {out.name} resumed", flush=True)
         tl = json.loads((out / "tail.json").read_text())
+        other = [k for k, v in how.items() if k in tl and tl[k] != v]   # not written by an older fabtest: not compared
+        if other:
+            raise SystemExit(f"fabtest tail: {out.name} was made with another {', '.join(other)} (source: the configs or "
+                             f"sample of {run.name}): choose another --name")
+        print(f"fabtest tail: {out.name} resumed", flush=True)
     else:
         (out / "faultsim").mkdir(parents=True)
         for f in ("configs.json", "work.json"):
@@ -242,13 +248,13 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
         for p in fdir.iterdir():
             if p.is_file() and (p.name.startswith("chunk_") or p.name in ("sample.json", "configs.json", "curve.json")):
                 shutil.copy(p, out / "faultsim" / p.name)
-        tl = {"from": str(run), "mode": mode, "round": rnd, "pick": pick, "kinds": list(kinds), "solver": solver,
-              "weights": weights, "order": order, "opts": dict(opts or {}), "rounds": []}
+        tl = {"from": str(run), **how, "rounds": []}
         atomic_write_text(out / "tail.json", json.dumps(tl, indent=0))
     ofd = out / "faultsim"
     m = json.loads((ofd / "sample.json").read_text())
-    if not pipeline.faultsim_done(work, out, m["n"], m["seed"], m["chunk"], drop=True):   # a round killed
-        pipeline.faultsim(spec, work, out, m["n"], m["seed"], m["chunk"], jobs, drop=True)
+    states = m.get("states", 0)
+    if not pipeline.faultsim_done(work, out, m["n"], m["seed"], m["chunk"], drop=True, states=states):   # a round killed
+        pipeline.faultsim(spec, work, out, m["n"], m["seed"], m["chunk"], jobs, drop=True, states=states)
     arr = pipeline.model(spec)
     pipeline.apply_caps(arr, spec)
     data = json.loads((out / "configs.json").read_text())
@@ -322,7 +328,7 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
                                      **({"opts": dict(fr.OPTS)} if fr.OPTS else {}),
                                      **({"pick": j} if pick > 1 else {})}]}
         atomic_write_text(out / "configs.json", json.dumps(data, indent=0))
-        pipeline.faultsim(spec, work, out, m["n"], m["seed"], m["chunk"], jobs, drop=True, ff=arr, nl=nl)
+        pipeline.faultsim(spec, work, out, m["n"], m["seed"], m["chunk"], jobs, drop=True, ff=arr, nl=nl, states=states)
         cv = json.loads((ofd / "curve.json").read_text())
         names = {f"FF{c:02d}" for c in range(n_prior, len(data["configs"]))}
         newd = sum(e["new"] for e in cv["curve"] if e["config"] in names)

@@ -296,14 +296,17 @@ static void eval_cell(Sim *s, int ci, u64 *chg) {
  * ranks once, so a change passes the whole depth in one sweep, and leaves a random quarter of the
  * cells for the next one. Plain rank order always takes the lowest cell first: in a loop of gates
  * that is closed only as a structure it can chase one glitch round for ever, where any mix of
- * gate delays ends it, and the cells above the loop wait. Kept out of line: inlined, it slows
+ * gate delays ends it, and the cells above the loop wait.
+ * A gate evaluated before its input gives a glitch that the settled values do not have, and a latch
+ * or flop would store it (in any lane, next to one faulty lane that oscillates): storage is evaluated
+ * only in a sweep that leaves no gate queued, flops first. Kept out of line: inlined, it slows
  * settle, which RTL netlists never leave, by 7%. */
 __attribute__((noinline, cold))
 static int sweep_random(Sim *s, u64 *chg) {
     int nw = (s->nr >> 6) + 1;
     for (int r = 0; r < s->fair; r++) {
         if (!s->hn && !flush(s, chg)) return 1;
-        int held = 0;
+        int held = 0, top = s->n_cells;   /* fbuf: gates for the next sweep from below, storage from above */
         for (int w = 0, from = 0; w < nw; ) {
             u64 x = s->bmap[w] & (~(u64)0 << (from & 63));
             if (!x) { w++; from = 0; continue; }
@@ -314,6 +317,7 @@ static int sweep_random(Sim *s, u64 *chg) {
                 int next = s->cell[c].bnext;
                 s->cell[c].inq = 0;
                 s->hn--;
+                if (s->cell[c].type >= C_LATCH) { s->fbuf[--top] = c; c = next; continue; }
                 s->rng ^= s->rng << 13; s->rng ^= s->rng >> 7; s->rng ^= s->rng << 17;
                 if ((s->rng >> 20 & 3) == 0) s->fbuf[held++] = c;
                 else eval_cell(s, c, chg);
@@ -321,7 +325,13 @@ static int sweep_random(Sim *s, u64 *chg) {
             }
             if (b == 63) { w++; from = 0; } else from = b + 1;
         }
-        while (held) hpush(s, s->fbuf[--held]);
+        if (held || s->hn) {
+            while (held) hpush(s, s->fbuf[--held]);
+            while (top < s->n_cells) hpush(s, s->fbuf[top++]);
+        } else {
+            for (int k = top; k < s->n_cells; k++) if (s->cell[s->fbuf[k]].type == C_DFF) eval_cell(s, s->fbuf[k], chg);
+            for (int k = top; k < s->n_cells; k++) if (s->cell[s->fbuf[k]].type != C_DFF) eval_cell(s, s->fbuf[k], chg);
+        }
         s->minr = 0;
     }
     return !s->hn && !s->npend;

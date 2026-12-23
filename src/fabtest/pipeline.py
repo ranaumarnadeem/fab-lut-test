@@ -23,6 +23,7 @@ inputs are moved aside, and a run that holds other configs or another sample is 
 """
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import json
@@ -34,7 +35,8 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from fabtest.util import atomic_open, atomic_write_json, atomic_write_text, pm95
+from fabtest.settings import Fail
+from fabtest.util import atomic_open, atomic_write_json, atomic_write_text, only_one, pm95
 
 LIMIT_FACTOR = 200   # kernel steps per cell before a lane counts as a timeout (T)
 
@@ -52,14 +54,14 @@ def run_dir(work: Path, name: str | None, create: bool = False) -> Path:
     if name:
         d = base / name
         if not create and not d.exists():
-            raise SystemExit(f"fabtest: no run {name} in {base} (runs: {', '.join(_runs(base)) or 'none'})")
+            raise Fail(f"fabtest: no run {name} in {base} (runs: {', '.join(_runs(base)) or 'none'})", 3)
     elif create:
         d = base / time.strftime("%Y%m%d-%H%M%S")
     else:
         runs = sorted((p for p in base.glob("*") if (p / "configs.json").exists()),
                       key=lambda p: (p / "configs.json").stat().st_mtime)
         if not runs:
-            raise SystemExit(f"fabtest: no run in {base} (fabtest route, or --run NAME --configs-from JSON)")
+            raise Fail(f"fabtest: no run in {base} (fabtest route, or --run NAME --from JSON)", 3)
         d = runs[-1]
     d.mkdir(parents=True, exist_ok=True)
     if not (d / "work.json").exists():
@@ -151,16 +153,22 @@ def _route_state(run: Path) -> dict | None:
     return st if st.get("configs_sha") == hashlib.sha1((run / "configs.json").read_bytes()).hexdigest() else None
 
 
-def route(spec, run: Path, *args, **kw) -> Path:
-    """_route with the router's pass globals (SR_PULSE, MEM_INIT, OPTS, CHAINS) put back after
-    it, so that a pass never changes the next one in the same process."""
+@contextlib.contextmanager
+def pass_globals():
+    """The router's pass globals (SR_PULSE, MEM_INIT, OPTS, CHAINS) put back at the end (route,
+    pack, tail), so that a pass never changes the next one in the same process."""
     from fabtest.patterns.config import fab_router as fr
     keep = {k: getattr(fr, k) for k in ("SR_PULSE", "MEM_INIT", "OPTS", "CHAINS")}
     try:
-        return _route(spec, run, *args, **kw)
+        yield
     finally:
         for k, v in keep.items():
             setattr(fr, k, v)
+
+
+def route(spec, run: Path, *args, **kw) -> Path:
+    with pass_globals():
+        return _route(spec, run, *args, **kw)
 
 
 def _route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool = False, ff=None,
@@ -335,7 +343,7 @@ def _retire(fdir: Path, why: str) -> Path | None:
         dest = dest.with_name(f"{dest.name.split('_')[0]}_{k}")
         k += 1
     dest.mkdir(parents=True)
-    for p in files:
+    for p in sorted(files, key=lambda p: p.name == "sample.json"):   # last: what is left still says whose it is
         p.rename(dest / p.name)
     print(f"fabtest faultsim: {n} chunks" + (" and the drop-mode columns" if (dest / "drop").exists() else "")
           + f" of {why} moved to {dest}", flush=True)
@@ -408,7 +416,15 @@ def transition_faults(work: Path, nl, sample: int, seed: int) -> tuple[int, list
         return len(ids), smp, {j: dict(zip(head, row)) for j, row in enumerate(r) if j in want}, dict(left)
 
 
-def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chunk: int = 2000, jobs: int = 4,
+def faultsim(spec, work: Path, run: Path, *args, prog=None, **kw) -> Path:
+    """_faultsim, one process at a time per run and program."""
+    from fabtest.sim import stimuli
+    prog = prog or stimuli.STEP
+    with only_one(run / prog.dir / ".lock", f"fabtest faultsim: another process simulates {run / prog.dir}"):
+        return _faultsim(spec, work, run, *args, prog=prog, **kw)
+
+
+def _faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chunk: int = 2000, jobs: int = 4,
              force: bool = False, drop: bool = False, ff=None, nl=None, states: int | None = None,
              prog=None) -> Path:
     """Sampled fault simulation of every config that passes the fault-free check. A chunk
@@ -452,6 +468,8 @@ def faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, chu
             print(f"fabtest faultsim: drop mode, append: {why[1]}", flush=True)
         elif why:
             _retire(fdir, why[1])
+    elif any(fdir.glob("chunk_*.csv")):   # results without their sample.json
+        _retire(fdir, "an unknown sample")
     atomic_write_json(old, meta)
     if drop:
         return _faultsim_drop(spec, work, run, meta, faults, smp, jobs, ff=ff, nl=nl, prog=prog)
@@ -547,7 +565,7 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: dict, smp: l
     ddir = fdir / "drop"
     data = json.loads((run / "configs.json").read_text())
     shas = meta.get("cfg_shas") or cfg_shas(data)
-    key = hashlib.sha1(json.dumps({k: v for k, v in meta.items() if k not in ("configs", "cfg_shas")},
+    key = hashlib.sha1(json.dumps({k: v for k, v in meta.items() if k not in ("configs", "cfg_shas", "env")},
                                   sort_keys=True).encode()).hexdigest()
 
     def upto(c):   # the configs up to c: a column depends on them (dropping) and on nothing later
@@ -734,6 +752,8 @@ def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -
             stat[t][st.name] = free
         for j, t in enumerate(sim):
             s = got[sim[reps[j]]]
+            if t in canary and s == "T":   # a loop away from the pads: a label, not a detection
+                s = free
             if t in canary and s != free:
                 raise SystemExit(f"fabtest faultsim: pruning canary failed on {st.name}: fault {fl[t]['net']} "
                                  f"{fl[t]['polarity']} is {s}, not {free} (run without FABTEST_PRUNE)")
@@ -762,6 +782,29 @@ def _drop_group(nl, stims: list, fl: list, jobs: int) -> tuple[dict, list]:
     if keep and fl:
         _, stat = fastsim.run_faults("fabtest", keep, fl, jobs, limit_factor=LIMIT_FACTOR, nl=nl, quiet=True)
     return ffr, stat
+
+
+def outdated(spec, work: Path | None, run: Path, fdir: Path) -> str | None:
+    """Why a run's fault simulation is not of its configs, netlist and code as they are now."""
+    if not (fdir / "sample.json").exists():
+        return "an unknown sample"
+    if work is None or not (work / "synth" / "netlist.json").exists() or not (run / "configs.json").exists():
+        return None
+    meta = json.loads((fdir / "sample.json").read_text())
+    now = _inputs_meta(work, run, spec.cfg["vectors"]["random"])
+    if "cfg_shas" in meta:
+        now.update(drop=meta.get("drop"), cfg_shas=cfg_shas(json.loads((run / "configs.json").read_text())))
+    why = _stale(meta, now, work)
+    return why and why[1]
+
+
+def _up_to_date(work: Path, run: Path, cmd: str) -> None:
+    """Refuse a command that builds on the run's fault simulation when that is of other inputs."""
+    from fabtest import config
+    meta = json.loads((run / "faultsim" / "sample.json").read_text())
+    why = _stale(meta, _inputs_meta(work, run, config.load(work)["vectors"]["random"]), work)
+    if why and why[0] == "inputs":
+        raise SystemExit(f"fabtest {cmd}: the run's fault simulation is of {why[1]}: run faultsim again")
 
 
 def is_drop(fdir: Path) -> bool:
@@ -841,9 +884,15 @@ def _undetected(rows, cfgs) -> list[dict]:
     return [r for r in rows if not any(r[c] == "D" for c in cfgs)]
 
 
+def _checker_key() -> str:
+    """The code of the untestability proofs: proofs of another version are made again."""
+    from fabtest.sim import graph, untestable as ut
+    return hashlib.sha1(Path(ut.__file__).read_bytes() + Path(graph.__file__).read_bytes()).hexdigest()[:16]
+
+
 def _untestable_ids(work, run: Path, rows, cfgs) -> set[int] | None:
     """Ids proven untestable (run/faultsim/untestable.csv) when it was made for these
-    undetected faults and this netlist; None otherwise."""
+    undetected faults, this netlist and this checker; None otherwise."""
     f, m = run / "faultsim" / "untestable.csv", run / "faultsim" / "untestable.json"
     if not f.exists() or not m.exists():
         return None
@@ -851,6 +900,7 @@ def _untestable_ids(work, run: Path, rows, cfgs) -> set[int] | None:
     meta = json.loads(m.read_text())
     ids = sorted(int(r["id"]) for r in _undetected(rows, cfgs))
     if meta.get("ids") != hashlib.sha1(json.dumps(ids).encode()).hexdigest() or \
+            meta.get("checker") != _checker_key() or \
             (work and not synth.netlist_ok(work, meta.get("netlist"))):
         return None
     return {int(r["id"]) for r in csv.DictReader(f.open()) if r["sat"] == "U"}
@@ -882,9 +932,10 @@ def untestable(spec, work: Path, run: Path, jobs: int = 4) -> str:
     cfgs = [c for c in rows[0] if c not in ("id", "path", "polarity")]
     und = _undetected(rows, cfgs)
     ids = sorted(int(r["id"]) for r in und)
-    key = {"ids": hashlib.sha1(json.dumps(ids).encode()).hexdigest(), "netlist": synth.netlist_key(work)}
+    key = {"ids": hashlib.sha1(json.dumps(ids).encode()).hexdigest(), "netlist": synth.netlist_key(work),
+           "checker": _checker_key()}
     done = json.loads((fdir / "untestable.json").read_text()) if (fdir / "untestable.json").exists() else {}
-    if done.get("ids") == key["ids"] and synth.netlist_ok(work, done.get("netlist")) \
+    if done.get("ids") == key["ids"] and done.get("checker") == key["checker"] and synth.netlist_ok(work, done.get("netlist")) \
             and (fdir / "untestable.csv").exists():
         print(f"fabtest untestable: {fdir / 'untestable.csv'} is up to date")
         return report(spec, run)
@@ -1025,6 +1076,8 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
         raise SystemExit("fabtest compact: the run's fault simulation is in drop mode (faultsim --drop: a "
                          "config's column holds its first detections only); run faultsim without --drop "
                          "on it, or --by items")
+    if rows and not drop:   # the columns go into the new run
+        _up_to_date(work, run, "compact")
     n_cfg = len(json.loads((run / "configs.json").read_text())["configs"])
     if by == "items":   # the router items of the whole fabric: no fault sample to overfit
         kept = [c for c in rows[0] if c not in ("id", "path", "polarity")] if rows else [f"FF{i:02d}" for i in range(n_cfg)]
@@ -1063,7 +1116,10 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
                              "--force to make it again, or another --to")
         shutil.rmtree(out)   # an earlier compaction of this run: made again from the run
     (out / "faultsim").mkdir(parents=True)
-    new = {"configs": [data["configs"][idx[c]] for c in pick],
+    from fabtest.sim import stimuli
+    ff = model(spec) if spec is not None and any(idx[c] != i for i, c in enumerate(pick)) else None
+    new = {"configs": [stimuli.numbered(ff, data["configs"][idx[c]], idx[c]) if ff and idx[c] != i else data["configs"][idx[c]]
+                       for i, c in enumerate(pick)],
            "log": [{"from": c, **(data.get("log") or [{}] * len(data["configs"]))[idx[c]]} for c in pick],
            "chains": data.get("chains"), "compacted_from": str(run)}
     atomic_write_text(out / "configs.json", json.dumps(new, indent=0))
@@ -1109,6 +1165,7 @@ def compact(spec, work: Path, run: Path, target_pct: float | None = None, max_co
     return text
 
 
+@pass_globals()
 def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = None, time_limit: float = 300,
          types: list[str] | None = None, jobs: int = 4, solver: str = "cpsat", kinds=("mux",),
          opts: dict | None = None, weights: str | None = None, order: str = "weight", force: bool = False) -> Path:
@@ -1124,7 +1181,6 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     the new configs only on the sampled faults the run leaves undetected. weights: a
     fabtest gaps JSON (the fault dictionary: pack.fault_weights codes=); order / solver
     "hint": pack._solve."""
-    from fabtest import config
     from fabtest.patterns.config import fab_router as fr
     from fabtest.patterns.config import pack as pk
     from fabtest.sim.fastsim import fastsim
@@ -1133,10 +1189,9 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     if not chunks:
         raise SystemExit("fabtest pack: no fault simulation results (run faultsim first)")
     _same_netlist(work, fdir, "pack")
+    _up_to_date(work, run, "pack")   # else the new configs' columns would be simulated from other inputs
     meta = json.loads((fdir / "sample.json").read_text())
-    why = _stale(meta, _inputs_meta(work, run, config.load(work)["vectors"]["random"]), work)
-    if why and why[0] == "inputs":   # the new configs' columns would be simulated from other inputs
-        raise SystemExit(f"fabtest pack: the run's fault simulation is of {why[1]}: run faultsim again")
+    states = meta.get("states", 0)
     out = run.parent / (name or f"{run.name}_p{n_configs}")
     if out.resolve() == run.resolve():
         raise SystemExit(f"fabtest pack: --to {out.name} is the run itself: choose another name")
@@ -1188,7 +1243,7 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     if meta.get("drop") and "cfg_shas" in meta:   # drop mode: appended, the new configs on the undetected faults
         for p in [*chunks, fdir / "sample.json", fdir / "configs.json"]:
             shutil.copy(p, out / "faultsim" / p.name)
-        faultsim(spec, work, out, meta["n"], meta["seed"], meta["chunk"], jobs, drop=True, ff=ff, nl=nl)
+        faultsim(spec, work, out, meta["n"], meta["seed"], meta["chunk"], jobs, drop=True, ff=ff, nl=nl, states=states)
         rows2 = _rows(out / "faultsim")
         names = [c for c in rows2[0] if c not in ("id", "path", "polarity") and c not in cols]
         got = sum(1 for r in rows2 if any(r[c] == "D" for c in names))
@@ -1214,8 +1269,11 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     for p in chunks:
         with p.open() as fh:
             rs = list(csv.DictReader(fh))
-        _, stat = fastsim.run_faults("fabtest", keep, [faults[r["id"]] for r in rs], jobs,
+        fl = [faults[r["id"]] for r in rs]
+        _, stat = fastsim.run_faults("fabtest", keep, fl, jobs,
                                      limit_factor=LIMIT_FACTOR, nl=nl, quiet=True) if keep else (None, [{} for _ in rs])
+        if states and keep:
+            _from_states(nl, ff, keep, fl, stat, jobs, states)
         with atomic_open(out / "faultsim" / p.name, "w", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["id", "path", "polarity", *cols, *names])
@@ -1252,12 +1310,12 @@ def clock_nets(nl) -> set:
 
 
 def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8, seed: int = 4,
-               start: int = 0) -> str:
+               start: int = 0, jobs: int = 4) -> str:
     """Every fault of the clock network (clock_nets) in n_configs of the run's configs from
     index start (default the first),
     each with `states` random power-up states of the fabric's flops (Tile_* storage, not the
-    latches) that no config possibly writes in the faulty run (the others start each config
-    with what the one before left: X): a stuck clock freezes the flops after it, which the
+    latches) that no config of the run possibly writes in the faulty run (the others start each
+    config with what the one before left: X; all configs count here, in any order): a stuck clock freezes the flops after it, which the
     fault simulation can only call X (P). A fault detected in every state by some config
     counts as detected (an estimate: the power-up check's proof is too slow on a whole
     fabric). run/clock.json."""
@@ -1268,9 +1326,16 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     nl = fastsim.Netlist("fabtest", netlist)
     cn = clock_nets(nl)
     faults = [f for f in csv.DictReader((work / "synth" / "faults.csv").open()) if nl.net_bit.get(f["net"]) in cn]
-    n_all = len(json.loads((run / "configs.json").read_text())["configs"])
-    stims = _stims(spec, run / "configs.json", only=list(range(min(start, n_all), min(start + n_configs, n_all))))
-    pu = pu_mod.PowerUp(nl, stims, netlist, limit_factor=200)
+    data = json.loads((run / "configs.json").read_text())
+    n_all = len(data["configs"])
+    names = {f"FF{c:02d}" for c in range(min(start, n_all), min(start + n_configs, n_all))}
+    if not names:
+        raise SystemExit(f"fabtest check clock: no config {start}: the run has {n_all}")
+    fc = run / "faultsim" / "configs.json"   # a config the fault simulation left out is not in the test
+    left = set(json.loads(fc.read_text()).get("left_out") or ()) if fc.exists() else set()
+    every_stim = [c for c in _stims(spec, run / "configs.json", jobs=jobs) if c.name not in left]
+    stims = [c for c in every_stim if c.name in names]
+    pu = pu_mod.PowerUp(nl, every_stim, netlist, limit_factor=200)
     flops = [k for k in range(len(nl.store)) if not nl.store_is_latch[k] and nl.store_names[k].startswith("Tile_")]
     rnd = random.Random(seed)
     st = [{k: rnd.getrandbits(1) for k in flops} for _ in range(states)]
@@ -1280,11 +1345,17 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     base = [(nl.net_bit[f["net"]], int(f["polarity"]), {}) for f in faults]
     fset = set(flops)
     written = [set() for _ in base]
-    for c in stims:
-        for i in range(0, len(base), pu_mod.LANES):
-            *_, pw = pu.run(c.name, base[i:i + pu_mod.LANES])
-            for j in range(len(base[i:i + pu_mod.LANES])):
-                written[i + j] |= fset.intersection(np.nonzero(pu.lane_bit(pw, j + 1))[0].tolist())
+
+    def writes(ci):   # (index of a fault, the flops this config possibly writes with it)
+        c, i = ci
+        part = base[i:i + pu_mod.LANES]
+        *_, pw = pu.run(c.name, part)
+        return [(i + j, fset.intersection(np.nonzero(pu.lane_bit(pw, j + 1))[0].tolist())) for j in range(len(part))]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+        for got in ex.map(writes, [(c, i) for c in every_stim for i in range(0, len(base), pu_mod.LANES)]):
+            for fi, w in got:
+                written[fi] |= w
     lanes = [(b, p, {k: v for k, v in st[r].items() if k not in written[fi]})
              for fi, (b, p, _) in enumerate(base) for r in range(states)]
     det = np.zeros(len(lanes), dtype=bool)
@@ -1302,13 +1373,35 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     atomic_write_text(run / "clock.json", json.dumps({
         "faults": len(faults), "detected": int(every.sum()), "states": states, "configs": len(stims), "start": start,
         "configs_sha": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
-        "netlist": synth.netlist_key(work), "kernel": fastsim.kernel_key(),
+        "netlist": synth.netlist_key(work), "kernel": fastsim.kernel_key(), **_stim_inputs(spec),
         "by_tile": {k: v for k, v in sorted(by.items())},
         "missed": [f["path"] + f":{f['polarity']}" for f, d in zip(faults, every) if not d]}, indent=0))
     L = [f"fabtest clockcheck: {len(faults)} clock-network faults, {int(every.sum())} detected in every one of "
          f"{states} random power-up states by {len(stims)} configs ({time.time() - t0:.0f} s)"]
     L += [f"  {k:20s} {v[1]:4d} of {v[0]}" for k, v in sorted(by.items(), key=lambda kv: -kv[1][0])]
     return "\n".join(L) + "\n"
+
+
+def _stim_inputs(spec) -> dict:
+    """What the stimuli of a check (clock.json, powerup.json) depend on besides the configs."""
+    from fabtest.sim import stimuli
+    return {"vectors": spec.cfg["vectors"]["random"], "stim": stimuli.code_key()}
+
+
+def _sample_id(meta: dict) -> dict:
+    return {k: meta.get(k) for k in ("seed", "n", "states")}
+
+
+def _check_holds(spec, run: Path, m: dict, meta: dict) -> bool:
+    """clock.json or powerup.json (m) is of the run as it is (a key an older fabtest did not write
+    is not compared)."""
+    from fabtest import synth
+    from fabtest.sim.fastsim import fastsim
+    w = work_of(run)
+    now = {**_stim_inputs(spec), "of": _sample_id(meta)}
+    return (m.get("configs_sha") == hashlib.sha1((run / "configs.json").read_bytes()).hexdigest()
+            and (w is None or synth.netlist_ok(w, m.get("netlist"))) and m.get("kernel") == fastsim.kernel_key()
+            and all(m[k] == v for k, v in now.items() if k in m))
 
 
 def opaque_bels(spec) -> list[str]:
@@ -1388,6 +1481,12 @@ def report(spec, run: Path, prog=None) -> str:
         acc = f"{100 * p:6.2f}%" if every else f"{100 * p:6.2f}% +- {100 * pm95(k, len(keep)):.2f}"
         L.append(f"  {'fabric w/o memories':20s} {len(keep):8d} {'faults: ' if every else 'sampled:'} {acc}"
                  f"   (left out: {', '.join(f'{m} {n}' for m, n in sorted(left.items()))})")
+    if len(rows) != meta["n"]:   # the chunks go by fault id: not a random part of the sample
+        L.append(f"  INCOMPLETE: {len(rows)} of the {meta['n']} faults of the sample are simulated, and not a random "
+                 "part of them: run fabtest sim again")
+    why = outdated(spec, work_of(run), run, fdir)
+    if why:
+        L.append(f"  OUTDATED ({why}): run fabtest sim again")
     if unt is not None:
         L.append("  untestable: proven by SAT on the fault's tile (fabtest untestable)")
     left = json.loads((fdir / "configs.json").read_text()).get("left_out", []) if (fdir / "configs.json").exists() else []
@@ -1396,19 +1495,13 @@ def report(spec, run: Path, prog=None) -> str:
     ck = run / "clock.json"
     if step and ck.exists():
         m = json.loads(ck.read_text())
-        w = work_of(run)
-        from fabtest.sim.fastsim import fastsim
-        if m.get("configs_sha") == hashlib.sha1((run / "configs.json").read_bytes()).hexdigest() and \
-                (w is None or synth.netlist_ok(w, m.get("netlist"))) and m.get("kernel") == fastsim.kernel_key():
+        if _check_holds(spec, run, m, meta):
             L.append(f"  clock network: {m['detected']} of {m['faults']} faults detected in every one of "
                      f"{m['states']} random power-up states ({m['configs']} configs; fabtest clockcheck)")
     pj = run / "powerup.json"
     if step and pj.exists():   # fabtest powerup, when it belongs to this run as it is
         m = json.loads(pj.read_text())
-        w = work_of(run)
-        from fabtest.sim.fastsim import fastsim
-        if m.get("configs_sha") == hashlib.sha1((run / "configs.json").read_bytes()).hexdigest() and \
-                (w is None or synth.netlist_ok(w, m.get("netlist"))) and m.get("kernel") == fastsim.kernel_key():
+        if _check_holds(spec, run, m, meta):
             d = m["verdicts"].get("detected", 0)
             L.append(f"  power-up check: {d} of {m['sample']} sampled X-only faults (of {m['x_only']}) detected "
                      f"for every power-up state: estimated {100 * m['estimated_coverage']:.2f}% "
@@ -1459,7 +1552,8 @@ def powerup(spec, work: Path, run: Path, sample: int = 400, seed: int = 2, max_u
         {"sample": len(fl), "x_only": len(xo), "faults": n, "detected_strict": det, "verdicts": dict(cnt),
          "estimated_coverage": (det + p * len(xo)) / n if n else 0.0,
          "configs_sha": hashlib.sha1((run / "configs.json").read_bytes()).hexdigest(),
-         "netlist": synth.netlist_key(work), "kernel": fastsim.kernel_key(),
+         "netlist": synth.netlist_key(work), "kernel": fastsim.kernel_key(), **_stim_inputs(spec),
+         "of": _sample_id(json.loads((fdir / "sample.json").read_text())),
          "faults_decided": [{"id": fl[k]["id"], "path": fl[k]["path"], "polarity": fl[k]["polarity"], **r}
                             for k, r in v.items()]}, indent=0))
     return (f"fabtest powerup: {len(fl)} of {len(xo)} X-only faults sampled, {dict(cnt)}, {time.time() - t0:.0f} s\n"
@@ -1643,7 +1737,7 @@ def _route_stages(spec, run: Path, passes: list, recipe: dict, work: Path, jobs:
 def run_all(proj: Path, suite_name: str = "default", run_name: str | None = None, n_configs: int | None = None,
             sample: int | None = None, jobs: int | None = None, do_export: bool = True,
             work: Path | None = None, do_cfgtest: bool = False, force: bool = False,
-            full_sim: bool = False) -> Path:
+            full_sim: bool = False, seed: int | None = None) -> Path:
     """fabtest run: init, synth, route (the suite), faultsim, report, export; a step whose
     inputs did not change is skipped, so a second run (or one after a crash) only does
     what is left. A run that holds other configs or another fault sample is refused
@@ -1656,16 +1750,17 @@ def run_all(proj: Path, suite_name: str = "default", run_name: str | None = None
     s = specmod.load(w)
     fs = s.cfg["faultsim"]
     sample = fs["sample"] if sample is None else sample
+    seed = fs["seed"] if seed is None else seed
     jobs = jobs or fs["jobs"]
     passes = suite_passes(su, n_configs)
-    tail_seed_check(passes, fs["seed"], sample)
+    tail_seed_check(passes, seed, sample)
     run = run_dir(w, run_name or (su["name"] + (f"-{n_configs}" if n_configs else "")), create=True)
     print(f"fabtest run: suite {su['name']} ({sum(p['configs'] for p in passes)} configs), sample "
           f"{sample or 'all'}, run {run}", flush=True)
     synth.build(s, w, jobs)
     route_suite(s, run, passes, force, work=w, jobs=jobs)
     drop = not full_sim and (is_drop(run / "faultsim") or not (run / "faultsim" / "sample.json").exists())
-    faultsim(s, w, run, sample, fs["seed"], fs["chunk"], jobs, force, drop=drop)
+    faultsim(s, w, run, sample, seed, fs["chunk"], jobs, force, drop=drop)
     print(report(s, run), end="")
     if do_export:   # with --cfgtest also the port test
         if export.up_to_date(run, ports=do_cfgtest, work=w):

@@ -75,6 +75,7 @@ def init(proj: Path, work: Path | None = None, force: bool = False, quiet: bool 
         if not quiet:
             print(f"fabtest init: {w} is up to date")
         return w
+    (w / "stamps" / "init.json").unlink(missing_ok=True)   # an init that stops halfway is not up to date
     copy = w / "project"
     if copy.exists():
         shutil.rmtree(copy)

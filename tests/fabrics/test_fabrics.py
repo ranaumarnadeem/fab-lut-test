@@ -47,6 +47,13 @@ def compact_ok(s, w: Path, run_dir: Path) -> str:
     got = pipeline.report(s, c).splitlines()[1]
     if f"{want:6.2f}%" not in got or not pipeline.faultsim_done(w, c, m["faults"], 1, m["faults"]):
         return f"report {got.strip()} (cover {want:.2f}%)"
+    r = run_dir.parent / (run_dir.name + "_cs")   # simulated, the renumbered configs give the same columns
+    shutil.rmtree(r, ignore_errors=True)
+    r.mkdir()
+    shutil.copy(c / "configs.json", r)
+    pipeline.faultsim(s, w, r, m["faults"], 1, m["faults"], jobs=2)
+    if pipeline._rows(r / "faultsim") != pipeline._rows(c / "faultsim"):
+        return f"the carried results of configs {[e[0] for e in m['curve'][:2]]} are not those of the new run"
     return ""
 
 

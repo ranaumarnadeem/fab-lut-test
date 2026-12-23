@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -66,7 +67,7 @@ def _record(run: Path, argv: list[str], t0: float, error: str | None) -> None:
     import json
     import resource
     import sys
-    import time
+
     from fabtest.util import atomic_write_json
     from fabtest import synth
     f = run / "run.json"
@@ -93,7 +94,9 @@ def _only(x):
             lo, _, hi = part.strip().partition("-")
             out += list(range(int(lo), int(hi) + 1)) if hi else [int(lo)]
     except ValueError:
-        raise SystemExit(f"fabtest: --only {x}: config indices, e.g. 0,1 or 0-3,8") from None
+        out = []
+    if not out:   # not a list, or a range the wrong way round
+        raise Fail(f"fabtest: --only {x}: config indices, e.g. 0,1 or 0-3,8", 2)
     return out
 
 
@@ -140,11 +143,23 @@ def _opts(items) -> dict:
     return out
 
 
+def _yes(v) -> bool:
+    return str(v or "").strip().lower() not in ("", "0", "no", "off", "false")
+
+
+def _numbers(run: Path, name: str) -> dict:
+    """The numbers of a check's JSON (clock.json, powerup.json), without its lists."""
+    return {k: v for k, v in json.loads((run / name).read_text()).items() if not isinstance(v, list)}
+
+
 def _run(a, st, w: Path, create: bool = False, writer: bool = False, new: bool = False) -> Path:
     """The run of a command (settings.run_name); new: a run this command makes, named only by
     -r / set_db run / $FABTEST_RUN (else a timestamp)."""
     global _RUN
     from fabtest import pipeline
+    src = getattr(a, "configs_from", None)
+    if src and not Path(src).is_file():
+        raise Fail(f"fabtest: --from {src}: no such file", 2)
     if new:
         name = st.session.get("run") or os.environ.get("FABTEST_RUN")
         origin = "new" if not name else "named"
@@ -166,7 +181,8 @@ def _report_data(text: str) -> dict:
         if m:
             parts[m[1]] = {"faults": int(m[2]), "coverage": float(m[3]), **({"pm95": float(m[4])} if m[4] else {})}
     m = re.search(r"(\d+) configs", text)
-    return {"coverage": parts.get("all", {}).get("coverage"), "configs": int(m[1]) if m else None, "parts": parts}
+    return {"coverage": parts.get("all", {}).get("coverage"), "configs": int(m[1]) if m else None,
+            "complete": "\n  INCOMPLETE" not in text, "outdated": "\n  OUTDATED" in text, "parts": parts}
 
 
 def cmd_run(a, st):
@@ -180,7 +196,8 @@ def cmd_run(a, st):
     sample = a.sample if a.sample is not None else st.session.get("sample")
     _RUN = pipeline.run_all(proj, suite, st.session.get("run") or os.environ.get("FABTEST_RUN"), a.total,
                             None if sample is None else int(sample), a.jobs or (int(st.get("jobs")) if st.get("jobs") else None),
-                            not a.no_export, Path(a.work) if a.work else None, a.cfgtest, a.force, a.full_sim)
+                            not a.no_export, Path(a.work) if a.work else st.found["work"], a.cfgtest, a.force, a.full_sim,
+                            None if st.session.get("seed") is None else int(st.session["seed"]))
     text = (_RUN / "report.txt").read_text()
     return text, {"suite": suite, **_report_data(text)}
 
@@ -191,7 +208,7 @@ def cmd_init(a, st):
     if proj is None:
         raise Fail(f"fabtest init: no FABulous project at or above {st.start} (fabric.csv): cd into one, "
                    "or fabtest init PROJECT", 3)
-    w = project.init(proj, Path(a.work) if a.work else None, a.force)
+    w = project.init(proj, Path(a.work) if a.work else st.found["work"], a.force)
     return "", {"project": str(proj), "work": str(w)}
 
 
@@ -232,6 +249,14 @@ def cmd_route(a, st):
     opts = _opts(a.opt)
     w = st.work()
     run = _run(a, st, w, create=True, writer=True) if a.extend else _run(a, st, w, create=True, new=True)
+    old = run / "configs.json"
+    if old.exists() and not a.extend:
+        if not a.force:
+            raise Fail(f"fabtest route: run {run.name} holds configs: another -r, --extend to add to them, or --force "
+                       "to move them aside", 3)
+        dest = run / f"configs.{time.strftime('%Y%m%d-%H%M%S')}.json"
+        old.rename(dest)
+        print(f"fabtest route: the run's configs moved to {dest}")
     named = st.session.get("suite") or os.environ.get("FABTEST_SUITE")
     given = bool(a.sr_pulse or a.mem_init or opts or named)
     sr, mi = a.sr_pulse, a.mem_init
@@ -255,6 +280,10 @@ def _program(a, s):
     from fabtest.sim import stimuli
     if a.model == "stuck" and not a.clocking and not a.burst:
         return stimuli.STEP
+    if a.model == "stuck" and a.clocking == "free":
+        raise Fail("fabtest: --clocking free is for --model transition", 2)
+    if a.clocking == "free" and a.burst:
+        raise Fail("fabtest: --burst goes with --clocking burst", 2)
     t = s.cfg["transition"]
     how = a.clocking or ("burst" if a.burst else t["clocking"])
     try:
@@ -290,6 +319,8 @@ def cmd_report(a, st):
         if a.output:
             Path(a.output).write_text(json.dumps(out, indent=1))
         return text, {"configs": out}
+    if a.only or a.gates:
+        raise Fail("fabtest report: --only and --gates are options of `report x`", 2)
     s = spec.load(w)
     text = pipeline.report(s, _run(a, st, w), _program(a, s))
     if a.output:
@@ -302,13 +333,15 @@ def cmd_check(a, st):
     w = st.work()
     s = spec.load(w)
     if a.topic == "power":
-        return pipeline.powerup(s, w, _run(a, st, w), 400 if a.sample is None else a.sample,
+        text = pipeline.powerup(s, w, run := _run(a, st, w), 400 if a.sample is None else a.sample,
                                 2 if a.seed is None else a.seed, a.max_u, _jobs(a, st, s))
+        return text, _numbers(run, "powerup.json")
     if a.topic == "clock":
         idx = _only(a.only) or list(range(8))
         if idx != list(range(idx[0], idx[0] + len(idx))):
             raise Fail(f"fabtest check clock: --only {a.only}: one range of configs, e.g. 0-7", 2)
-        return pipeline.clockcheck(s, w, _run(a, st, w), a.states, len(idx), start=idx[0])
+        text = pipeline.clockcheck(s, w, run := _run(a, st, w), a.states, len(idx), start=idx[0], jobs=_jobs(a, st, s))
+        return text, _numbers(run, "clock.json")
     from fabtest import export
     cfg = Path(a.configs_from) if a.configs_from else pipeline.run_dir(w, st.run_name(w)[0]) / "configs.json"
     ok = export.bitgen_check(s, w, cfg, _only(a.only) or [0, 1])
@@ -328,15 +361,15 @@ def cmd_compact(a, st):
     s = spec.load(w)
     if a.by == "reverse":   # fabtest tail's reverse-order compaction
         from fabtest.patterns.config import tail
-        tail.reverse_compact(s, w, _run(a, st, w), a.as_, _jobs(a, st, s))
-        return None
+        return "", {"new_run": str(tail.reverse_compact(s, w, _run(a, st, w), a.as_, _jobs(a, st, s)))}
     opts = _opts(a.opt)
     if set(opts) - {"fgrade"}:
         raise Fail(f"fabtest compact: --opt {', '.join(sorted(set(opts) - {'fgrade'}))}: only fgrade", 2)
     fg = bool(opts.get("fgrade"))
     if fg and a.by != "items":
         raise Fail("fabtest compact: --opt fgrade needs --by items", 2)
-    pipeline.compact(s, w, _run(a, st, w), a.target, a.keep, a.as_, a.by, _jobs(a, st, s), fgrade=fg, force=a.force)
+    text = pipeline.compact(s, w, _run(a, st, w), a.target, a.keep, a.as_, a.by, _jobs(a, st, s), fgrade=fg, force=a.force)
+    return "", {"text": text}
 
 
 def _carry_suite(src: Path, dst) -> None:
@@ -354,7 +387,8 @@ def cmd_pack(a, st):
     out = pipeline.pack(s, w, run, a.configs, a.as_, a.time, a.types.split(",") if a.types else None,
                         _jobs(a, st, s), a.solver, tuple(k for k in a.kinds.split(",") if k), opts=opts,
                         weights=a.weights, order=a.order, force=a.force)
-    _carry_suite(run, out.parent if isinstance(out, Path) and out.is_file() else out)
+    _carry_suite(run, out)
+    return "", {"new_run": str(out)}
 
 
 def cmd_tail(a, st):
@@ -367,7 +401,8 @@ def cmd_tail(a, st):
     run = _run(a, st, w)
     out = tail.tail(s, w, run, a.total, a.round, a.mode, tuple(k for k in a.kinds.split(",") if k), a.pick,
                     _jobs(a, st, s), a.as_, a.solver, a.time, a.weights, a.order, _opts(a.opt), a.max_targets)
-    _carry_suite(run, out.parent if isinstance(out, Path) and out.is_file() else out)
+    _carry_suite(run, out)
+    return "", {"new_run": str(out)}
 
 
 def cmd_gaps(a, st):
@@ -551,6 +586,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--mem-init", action="store_true",
                    help="with the SR pulse: BlockRAM words written in the first 8 vectors, the pulse after them")
     opt(p, "experiment options (repeatable; fab_router.OPTS), e.g. idx0=1152,cutfix")
+    force(p, "the run holds configs: move them aside and route new ones")
     p = add("sim", "sampled fault simulation, resumable in chunks", aliases=("faultsim",))
     p.add_argument("--sample", type=int, help="0: every fault (default: fabtest.toml, 2000)")
     p.add_argument("-s", "--seed", type=int, help="seed of the fault sample (default: fabtest.toml)")
@@ -662,7 +698,7 @@ def parser() -> argparse.ArgumentParser:
     p = add("use", "make NAME the fabric's current run (no NAME: show it)", usage="fabtest use [NAME | --clear]")
     p.add_argument("--clear", action="store_true", help="no current run")
     p = add("shell", "Tcl session shell: the commands above, set_db / get_db for the session's settings")
-    p.add_argument("-f", "--file", metavar="FILE", help="run this script first")
+    p.add_argument("-f", "--file", metavar="FILE", default=argparse.SUPPRESS, help="run this script first")
     p.add_argument("-i", "--interactive", action="store_true", help="with -f: stay at the prompt after the script")
     # the commands of fabtest 0.1: not listed, they say what replaces them
     add("untestable")
@@ -723,7 +759,7 @@ def execute(argv: list[str], session: dict | None = None) -> tuple[dict, int]:
     """One command: (its result as a dict, exit status). The result text (or, with --json,
     the dict) goes to stdout. session: settings of a session shell, under the flags."""
     global _RUN
-    import time
+
     ap = parser()
     a = ap.parse_args(argv)
     if a.cmd is None:
@@ -752,7 +788,7 @@ def execute(argv: list[str], session: dict | None = None) -> tuple[dict, int]:
     for k in ("run", "suite"):
         if getattr(a, k, None):
             ses[k] = getattr(a, k)
-    quiet = a.quiet or bool(ses.get("quiet"))
+    quiet = a.quiet or _yes(ses.get("quiet"))
     if a.cmd == "shell":   # its commands come back through execute
         ses.update({k: v for k, v in (("project", start), ("jobs", a.jobs), ("quiet", quiet or None)) if v})
         from fabtest import shell
@@ -774,7 +810,7 @@ def execute(argv: list[str], session: dict | None = None) -> tuple[dict, int]:
     out = out if isinstance(out, tuple) else (out, None)
     text, data, status = out if len(out) == 3 else (*out, 0)
     data = {"command": a.cmd + (f" {topic}" if topic else ""), **({"run": str(_RUN)} if _RUN is not None else {}),
-            **(data or {})}
+            **({"text": text} if data is None and text else data or {})}
     if a.json:
         print(json.dumps(data, indent=1))
     elif text:

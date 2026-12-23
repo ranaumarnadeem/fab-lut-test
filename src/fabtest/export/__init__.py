@@ -348,12 +348,14 @@ def write_testbench(spec, tb: Path, ins, outs, load: dict, runs: list[tuple[str,
 
 def cover_plan(run: Path, load_s: dict) -> list[dict]:
     """Greedy set cover over the fault simulation chunks: per step the config detecting
-    the most not yet detected sampled faults."""
+    the most not yet detected sampled faults, over the configs of load_s (those exported)."""
     fdir = run / "faultsim"
     rows = [r for p in sorted(fdir.glob("chunk_*.csv")) for r in csv.DictReader(p.open())]
     if not rows:
         return []
-    cfgs = [c for c in rows[0] if c not in ("id", "path", "polarity")]
+    cfgs = [c for c in rows[0] if c in load_s]
+    if not cfgs:
+        return []
     det = {c: {i for i, r in enumerate(rows) if r[c] == "D"} for c in cfgs}
     n = len(rows)
     done, out, t = set(), [], 0.0
@@ -417,21 +419,31 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
     from fabtest.sim.fastsim import fastsim
     from fabtest.sim import stimuli as rf
     from fabtest.model.generic import GenericFabric
+    from fabtest import pipeline
     out = run / "export"
+    cfg_path = run / "configs.json"
+    data = json.loads(cfg_path.read_text())
+    n_cfg = len(data["configs"])
+    if only is not None and not all(0 <= c < n_cfg for c in only):   # before anything is removed
+        raise SystemExit(f"fabtest export: --only {','.join(map(str, only))}: the run has configs 0 to {n_cfg - 1}")
     # manifest.json marks a finished export (fabtest run trusts it): it goes first and is
     # written last, so an interrupted export is never taken as up to date
     (out / "manifest.json").unlink(missing_ok=True)
+    (out / "plan.csv").unlink(missing_ok=True)
+    if (out / "stil").exists():   # of the export before this one
+        shutil.rmtree(out / "stil")
     for d in ("bitstreams", "vectors", "tb", "ports"):
         if only is None and (out / d).exists():   # a full export: nothing left of an older one
             shutil.rmtree(out / d)
         if d != "ports":
             (out / d).mkdir(parents=True, exist_ok=True)
-    cfg_path = run / "configs.json"
-    data = json.loads(cfg_path.read_text())
     ff = GenericFabric(spec)
-    idx = only if only is not None else list(range(len(data["configs"])))
+    idx = only if only is not None else list(range(n_cfg))
     fsj = run / "faultsim" / "configs.json"
-    kept = set(json.loads(fsj.read_text())["kept"]) if fsj.exists() and only is None else None
+    why = pipeline.outdated(spec, work, run, fsj.parent) if fsj.exists() else None
+    if why:
+        print(f"  the run's fault simulation is of {why}: configs checked again, no plan.csv (run fabtest sim)", flush=True)
+    kept = set(json.loads(fsj.read_text())["kept"]) if fsj.exists() and not why and only is None else None
     manifest = {"spec": str(work / "spec.json"), "fabulous_version": spec.d.get("fabulous_version"),
                 "config_set": str(cfg_path), "frame_order": "canonical" if canonical else "fault-simulated",
                 "inputs": inputs_key(run, only, canonical, ports, work, led), "configs": {}, "left_out": []}
@@ -489,7 +501,8 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
         if led:
             lt = (manifest["port_test"]["led"]["cycles"], manifest["port_test"]["led"]["lines"])
         (out / "tb" / "fabtest_ports_tb.v").write_text(
-            testbench(spec, ins, outs, "fabtest_ports_tb.v.in", {"@NP_MAX@": str(max(pt[3], lt[1] if lt else 0))}))
+            testbench(spec, ins, outs, "fabtest_ports_tb.v.in", {
+                "@NP_MAX@": str(max(pt[3], lt[1] if lt else 0)), "@NV_MAX@": str(max(4096, pt[2]))}))
         print(f"  port test: {pt[1]} cycles ({pt[3]} lines), then the vectors of {fin}"
               + (f"; LED session: {lt[0]} cycles ({lt[1]} lines)" if lt else ""), flush=True)
     if ins is not None:
@@ -497,11 +510,16 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
         write_testbench(spec, out / "tb", ins, outs, load, runs, pt, led=lt)
     # plan.csv comes from the fault simulation, which loads in the fault-simulated frame order:
     # with --canonical the .bin files load another way (REVIEW E1)
-    plan = None if canonical else cover_plan(run, {n: v["load_s"]["parallel_50MHz"] + v["vectors_s_50MHz"]
+    # a drop-mode column holds first detections only: no plan for a part of the configs
+    part = only is not None and pipeline.is_drop(run / "faultsim")
+    plan = None if canonical or why or part else cover_plan(run, {n: v["load_s"]["parallel_50MHz"] + v["vectors_s_50MHz"]
                                                    for n, v in manifest["configs"].items()})
     if canonical:
         manifest["plan_note"] = "no plan.csv: its coverage is for the fault-simulated frame order"
-        (out / "plan.csv").unlink(missing_ok=True)
+    elif why:
+        manifest["plan_note"] = f"no plan.csv: the fault simulation is of {why}"
+    elif part:
+        manifest["plan_note"] = "no plan.csv: some configs only, and the fault simulation is in drop mode"
     if plan:
         with (out / "plan.csv").open("w", newline="") as fh:
             w = csv.writer(fh)

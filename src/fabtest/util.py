@@ -112,6 +112,25 @@ def file_lock(path: Path | str):
                 fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+@contextlib.contextmanager
+def only_one(path: Path | str, busy: str):
+    """Exclusive between processes, without waiting: SystemExit(busy) when another one holds it."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    with open(path, "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SystemExit(busy) from None
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def sha1_file(path: Path | str) -> str:
     h = hashlib.sha1()
     with open(path, "rb") as fh:

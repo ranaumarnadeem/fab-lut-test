@@ -330,7 +330,13 @@ Nothing a step made is deleted on its own:
 - `fabtest run` on a run whose configs it did not route (`fabtest route`, `--from`,
   `compact`) is refused; `--force` keeps them as `configs.<time>.json`. The same for the
   stages of another suite in `<run>/suite/` (kept as `suite.<time>/`).
-- `compact --to` never replaces another run.
+- `fabtest route` on a run that holds configs is refused: `--extend` adds to them, `--force`
+  keeps them as `configs.<time>.json`.
+- `compact --as` never replaces another run. Each config keeps its number in the configuration
+  data, so the results carried over are those of the new run.
+
+One `fabtest sim` at a time works on a run; a second one is refused. The report says INCOMPLETE
+when faults of the sample are missing and OUTDATED when the configs, netlist or code changed since.
 
 `fabtest export stil` writes the export as one STIL file (`export/stil/fabtest.stil`) for a
 production tester: per config a pattern with the reset, the bitstream load as vectors and the

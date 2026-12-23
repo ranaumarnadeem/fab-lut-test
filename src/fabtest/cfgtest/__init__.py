@@ -187,6 +187,7 @@ def build(spec, work: Path, force: bool = False) -> Path:
     if not force and project.stamp_ok(work, "cfgtest", h) and (out / "faults.csv").exists():
         print(f"fabtest cfgtest: {out} is up to date")
         return out
+    (work / "stamps" / "cfgtest.json").unlink(missing_ok=True)   # stopped halfway: not up to date
     out.mkdir(parents=True, exist_ok=True)
     ff = GenericFabric(spec)
     bits = used_bits(ff)
@@ -699,8 +700,15 @@ def powerup_detected(nl, netlist: Path, load, faults: list[dict], jobs: int = 4)
 # ------------------------------------------------------------------ the run
 
 def inputs_key(work: Path, run_dir: Path, configs, led: bool = False) -> str:
-    """What a cfgtest run is made from: the netlist build, the run's configs, the choice."""
+    """What a cfgtest run is made from: the netlist build, the run's configs, the choice, the
+    code of the simulator, the stimuli and the frame order."""
+    from fabtest import export
+    from fabtest.sim import stimuli
+    from fabtest.sim.fastsim import fastsim, powerup
     h = hashlib.sha1(stamp_hash(work).encode())
+    h.update(f"{fastsim.kernel_key()}:{stimuli.code_key()}".encode())
+    for m in (__file__, powerup.__file__, export.__file__):
+        h.update(Path(m).read_bytes())
     for f in (run_dir / "configs.json", run_dir / "faultsim" / "configs.json"):
         h.update(f.read_bytes() if f.exists() else b"-")
     h.update(json.dumps(configs).encode())
@@ -807,9 +815,14 @@ def untestable(spec, work: Path, run_dir: Path) -> str:
     return "\n".join(L) + "\n"
 
 
-def kept_configs(run_dir: Path) -> list[int]:
+def kept_configs(spec, work: Path, run_dir: Path) -> list[int]:
+    from fabtest import pipeline
     data = json.loads((run_dir / "configs.json").read_text())
     f = run_dir / "faultsim" / "configs.json"
+    why = pipeline.outdated(spec, work, run_dir, f.parent) if f.exists() else None
+    if why:
+        raise SystemExit(f"fabtest cfgtest: the run's fault simulation is of {why}: run fabtest sim again, or name the "
+                         "configs (--only)")
     kept = json.loads(f.read_text())["kept"] if f.exists() else [f"FF{c:02d}" for c in range(len(data["configs"]))]
     return [int(n[2:]) for n in kept]
 
@@ -823,7 +836,7 @@ def setup(spec, work: Path, run_dir: Path, configs: list[int] | None = None):
     d = build(spec, work)
     bits = json.loads((d / "cfg_bits.json").read_text())
     data = json.loads((run_dir / "configs.json").read_text())
-    pl = plan(data, configs if configs else kept_configs(run_dir))
+    pl = plan(data, configs if configs else kept_configs(spec, work, run_dir))
     ff = GenericFabric(spec)
     nl = fastsim.Netlist("cfgtest", d / "netlist.json")
     stims, seq, pf, ports, left = delivered(spec, ff, data, pl, bits, nl)

@@ -99,6 +99,9 @@ def run(file: str | None, session: dict, interactive: bool = True) -> int:
             return 0, e.code if isinstance(e.code, str) else f"fabtest {name}: exit status {state['status']}"
         except ValueError as e:
             return 0, str(e)
+        except Exception as e:   # the message, not an empty Tcl error
+            state["status"] = 1
+            return 0, f"fabtest {name}: {type(e).__name__}: {e}"
 
     tcl.createcommand("::fabtest_py", py)
     for n in [n for n in cli.CMDS if n not in cli.OLD] + list(funcs):
