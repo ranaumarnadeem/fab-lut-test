@@ -42,10 +42,12 @@ _LIB_LOCK = threading.Lock()
 
 
 def kernel_key() -> str:
-    """What the statuses of a fault simulation depend on in the code: the kernel and this
-    driver (stored with every run's fault simulation, faultsim/sample.json)."""
+    """What the statuses of a fault simulation depend on in the code: the kernel, this driver, the
+    cell order and the pruning (stored with every run's fault simulation, faultsim/sample.json)."""
+    sim = Path(__file__).resolve().parent.parent
     h = hashlib.sha1(SRC.read_bytes())
-    h.update(Path(__file__).read_bytes())
+    for f in (Path(__file__), sim / "graph.py", sim / "fsim2" / "prune.py", sim / "fsim2" / "prune.c"):
+        h.update(f.read_bytes())
     return h.hexdigest()[:16]
 
 
@@ -398,9 +400,11 @@ class Engine:
         self.lib = build_lib()
         self.nl, self.W, self.limit = nl, W, limit_factor * nl.n_cells
         self.stims = stims
-        self.checked: set[tuple] = set()
         self.prepared = []
+        self.want: list = []   # per config the model's outputs, as the kernel's gold (2: x, not compared)
         for st in stims:
+            e = None if st.expected is None else np.frombuffer("".join(st.expected).encode(), dtype=np.uint8)
+            self.want.append(None if e is None else np.where(e == 120, 2, e - 48).astype(np.uint8))
             in_nets = np.array([nl.port_bits[n] for n in st.in_names], dtype=np.int32)
             out_nets = np.array([nl.port_bits[n] for n in st.out_names], dtype=np.int32)
             self.prepared.append((st, in_nets, out_nets, np.ascontiguousarray(st.rows), st.sample))
@@ -441,23 +445,23 @@ class Engine:
                 raise RuntimeError(f"{st.name}: " + ("the fault-free lane did not settle" if rc == -1 else
                                                      f"kernel error {rc}"))
             self.last_gold = (gold, len(out_nets))   # fault-free outputs per sample (2 = X)
-            if st.expected is not None and (st.name, state) not in self.checked:   # the same in every batch
-                n_out = len(out_nets)
-                g = ["".join("x" if v == 2 else str(v) for v in gold[k * n_out:(k + 1) * n_out])
-                     for k in range(ns)]
+            want = self.want[ci]
+            if want is not None:   # in every batch: a faulty lane must never change the fault-free one
                 # "x" in the model: not compared (the gates may be defined there). On a netlist of
                 # standard cells an X where the model has a value is a lost observation, not an
                 # error: logic optimized across a tile loses values in three-valued simulation that
                 # the chip defines, and no fault is detected at an output that is X without it
-                ok = [all(e == "x" or a == e or (nl.mapped and state is None and a == "x") for a, e in zip(x, y))
-                      for x, y in zip(g, st.expected)]
-                if len(g) != len(st.expected) or not all(ok):
-                    bad = ok.index(False) if not all(ok) else min(len(g), len(st.expected))
-                    raise RuntimeError(f"{st.name}: fault-free lane differs from the model at sample {bad}")
-                self.checked.add((st.name, state))
+                if len(want) != len(gold):
+                    raise RuntimeError(f"{st.name}: fault-free lane differs from the model at sample "
+                                       f"{min(ns, len(st.expected))}")
+                bad = (want != 2) & (gold != want)
                 if nl.mapped and state is None:
-                    known = [a for x, y in zip(g, st.expected) for a, e in zip(x, y) if e != "x"]
-                    nl.x_lost[st.name] = (known.count("x"), len(known))
+                    bad &= gold != 2
+                if bad.any():
+                    raise RuntimeError(f"{st.name}: fault-free lane differs from the model at sample "
+                                       f"{int(np.flatnonzero(bad)[0]) // len(out_nets)}")
+                if nl.mapped and state is None and st.name not in nl.x_lost:
+                    nl.x_lost[st.name] = (int(((gold == 2) & (want != 2)).sum()), int((want != 2).sum()))
             v = res[1:len(batch) + 1]
             return np.where(v & 1, "D", np.where(v & 4, "T", np.where(v & 2, "P", "U"))).tolist()
 

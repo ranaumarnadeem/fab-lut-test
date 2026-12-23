@@ -9,7 +9,7 @@
  *    net changes); latches and flops never become constant here.
  * 2. Pad reach: backward from the non-constant sampled outputs over non-constant nets
  *    (combinational inputs, flop D and E: the vectors clock them).
- * 3. Class per fault: 1 K (configuration path), 2 C (stuck opposite to a constant),
+ * 3. Class per fault: 1 K (configuration path, or fan-in of a closed loop of gates), 2 C (stuck opposite to a constant),
  *    3 V (reaches a pad) - simulated; 0 N (stuck at its constant) or U (no pad reach) -
  *    the fault-free lane's status.
  */
@@ -39,10 +39,35 @@ int prune_classify(int n_nets, int n_cells, const int *type, const int *a, const
         if (!changed) break;
         if (pass == 255) return -1;
     }
-    unsigned char *reach = calloc((size_t)n_nets, 1);
+    unsigned char *reach = calloc((size_t)n_nets, 1), *loop = calloc((size_t)n_nets, 1);
     int *stack = malloc((size_t)n_nets * sizeof(int));
-    if (!reach || !stack) { free(reach); free(stack); return -2; }
+    if (!reach || !loop || !stack) { free(reach); free(loop); free(stack); return -2; }
     int sp = 0;
+    if (n_faults) {
+        /* A loop of non-constant gates keeps what the load left in it: its fan-in counts as
+         * configuration path. loop: 1 until every non-constant input of the net's gate is clear. */
+        for (int i = 0; i < n_cells; i++)
+            if (type[i] != LATCH && type[i] != DFF && val[out[i]] < 0) loop[out[i]] = 1;
+        for (int pass = 0, more = 1; more && pass < 256; pass++) {
+            more = 0;
+            for (int j = 0; j < n_cells; j++) {
+                int i = order[j];
+                if (type[i] == LATCH || type[i] == DFF || !loop[out[i]]) continue;
+                if (loop[a[i]] || ((type[i] == AND || type[i] == OR) && loop[b[i]])) continue;
+                loop[out[i]] = 0; more = 1;
+            }
+        }
+        for (int n = 0; n < n_nets; n++) if (loop[n]) stack[sp++] = n;
+        while (sp) {
+            int i = driver[stack[--sp]];
+            if (i < 0 || type[i] == LATCH || type[i] == DFF) continue;
+            int two = type[i] == AND || type[i] == OR;
+            for (int q = 0; q <= two; q++) {
+                int p = q ? b[i] : a[i];
+                if (!loop[p]) { loop[p] = 1; stack[sp++] = p; }
+            }
+        }
+    }
     for (int k = 0; k < n_out; k++) {
         int o = out_nets[k];
         if (val[o] < 0 && !reach[o]) { reach[o] = 1; stack[sp++] = o; }
@@ -50,10 +75,10 @@ int prune_classify(int n_nets, int n_cells, const int *type, const int *a, const
     while (sp) {
         int x = stack[--sp], i = driver[x];
         if (i < 0) continue;
-        int ins[2], ni = 0, t = type[i];
+        int ins[3], ni = 0, t = type[i];
         if (t == AND || t == OR) { ins[0] = a[i]; ins[1] = b[i]; ni = 2; }
         else if (t == NOT || t == BUF) { ins[0] = a[i]; ni = 1; }
-        else if (t == DFF) { ins[0] = b[i]; ins[1] = c[i]; ni = 2; }   /* E, D */
+        else if (t == DFF) { ins[0] = b[i]; ins[1] = c[i]; ins[2] = a[i]; ni = 3; }   /* E, D, clock (a flop may drive it) */
         else if (t == LATCH) { ins[0] = a[i]; ins[1] = b[i]; ni = 2; } /* not holding: E, D */
         for (int q = 0; q < ni; q++) {
             int p = ins[q];
@@ -62,12 +87,12 @@ int prune_classify(int n_nets, int n_cells, const int *type, const int *a, const
     }
     for (int k = 0; k < n_faults; k++) {
         int n = fnet[k];
-        if (kmask[n]) cls[k] = 1;
+        if (kmask[n] || loop[n]) cls[k] = 1;
         else if (val[n] >= 0 && val[n] != fpol[k]) cls[k] = 2;
         else if (val[n] >= 0) cls[k] = 0;
         else if (!reach[n]) cls[k] = 0;
         else cls[k] = 3;
     }
-    free(reach); free(stack);
+    free(reach); free(loop); free(stack);
     return 0;
 }

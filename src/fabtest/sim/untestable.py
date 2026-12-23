@@ -18,7 +18,8 @@ Not decided: faults whose cone reaches a flop clock (a stuck clock is not a next
 difference), windows over MAX_CELLS cells and solves over BUDGET conflicts, and UNSAT when the
 fault's cone holds a combinational loop: the CNF allows only fixed points, so a fault that
 makes a loop oscillate (no fixed point, but a visible difference on silicon) would come out
-UNSAT (REVIEW S1). A net that is itself a top output port is observed (a pass-through from an
+UNSAT (REVIEW S1). A loop on the fault-free side is no such case: a config whose fault-free circuit
+oscillates is no test (the fault-free check leaves it out), so a fixed point exists. A net that is itself a top output port is observed (a pass-through from an
 input port, with no cell on it: REVIEW S2).
 
 Statuses: U untestable (proof), T testable in its window, C not decided. why (after a

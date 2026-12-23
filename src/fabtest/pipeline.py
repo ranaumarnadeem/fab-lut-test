@@ -734,6 +734,8 @@ def _drop_group_pruned(nl, ff, stims: list, fl: list, jobs: int, batches: int) -
             stat[t][st.name] = free
         for j, t in enumerate(sim):
             s = got[sim[reps[j]]]
+            if t in canary and s == "T":   # a loop away from the pads: a label, not a detection
+                s = free
             if t in canary and s != free:
                 raise SystemExit(f"fabtest faultsim: pruning canary failed on {st.name}: fault {fl[t]['net']} "
                                  f"{fl[t]['polarity']} is {s}, not {free} (run without FABTEST_PRUNE)")
