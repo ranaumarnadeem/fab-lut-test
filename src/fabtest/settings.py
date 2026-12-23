@@ -248,7 +248,7 @@ class Settings:
             rows.append(("suite", self.suite(run) or "-", self.origin["suite"]))
             from fabtest import config
             cfg = config.load(work)
-            for sec in ("faultsim", "vectors", "report", "bels"):
+            for sec in ("faultsim", "transition", "vectors", "report", "bels"):
                 for k, v in cfg[sec].items():
                     rows.append((f"{sec}.{k}", json.dumps(v), cfg.get("_origin", {}).get(f"{sec}.{k}", "default")))
         for key, env in TOOLS.items():

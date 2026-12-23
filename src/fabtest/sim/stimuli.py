@@ -14,6 +14,8 @@ import pickle
 import random
 from pathlib import Path
 
+import numpy as np
+
 from fabtest.model import fabric
 from fabtest.model import sm_configs as sc
 
@@ -179,19 +181,86 @@ def _fabric_key(ff) -> str:
     return hashlib.sha1(f"{type(ff).__name__}:{ff.name}:{ff.n_rand}:{getattr(ff, 'bram', None)}:{src}".encode()).hexdigest()
 
 
-def _stim_cache(ff, data: dict, c: int) -> Path | None:
+class Program:
+    """How a config's vectors are clocked and which faults they are graded for.
+
+    clocking "step": one clock per vector, every output read (the stuck-at program). "free": the
+    same, and the clock runs at speed throughout. "burst": the inputs are held for a burst of clocks
+    at speed, then the clock stops, the outputs are read and the next vector is set; the bursts take
+    the lengths of `burst` in turn. Two lengths, because with the inputs held for B clocks a chain
+    of flops changes at only one clock of the burst per stage, and what changes at the last one is
+    not tested. faults: "stuck" or "transition" (a net's rise, polarity 0, or fall, 1, one clock late)."""
+
+    def __init__(self, faults: str = "stuck", clocking: str = "step", burst: tuple = ()):
+        if faults not in ("stuck", "transition") or clocking not in ("step", "free", "burst"):
+            raise SystemExit(f"fabtest: fault model {faults!r}, clocking {clocking!r}: stuck or transition; free or burst")
+        if clocking == "burst" and (not burst or min(burst) < 1 or max(burst) < 2):
+            raise SystemExit("fabtest: burst lengths: at least one of 2 clocks or more, e.g. 2,3")
+        if (faults == "transition") != (clocking != "step") and not (faults == "stuck" and clocking == "burst"):
+            raise SystemExit(f"fabtest: {faults} faults are not graded with clocking {clocking!r}")
+        self.faults, self.clocking = faults, clocking
+        self.burst = tuple(burst) if clocking == "burst" else ()
+
+    @property
+    def dir(self) -> str:
+        """Where a run keeps the fault simulation."""
+        if self.clocking == "step":
+            return "faultsim"
+        name = "-".join([self.clocking, *map(str, self.burst)])
+        return f"transition/{name}" + ("-stuck" if self.faults == "stuck" else "")
+
+    def meta(self) -> dict:
+        """The entry in sample.json (none for the stuck-at program: as before)."""
+        if self.clocking == "step":
+            return {}
+        return {"program": {"faults": self.faults, "clocking": self.clocking, "burst": list(self.burst)}}
+
+    def clocks(self, n: int) -> list[int]:
+        """The clocks of each of n vectors."""
+        return [self.burst[k % len(self.burst)] for k in range(n)] if self.burst else [1] * n
+
+
+STEP = Program()
+
+
+def _clocked(st, clocks: list[int], prog: Program):
+    """st, made of every vector repeated for its clocks, as the program: the outputs read after a
+    vector's last clock only, and the clock edges for the kernel (fsim.c: 1 slow window, 2 at speed)."""
+    exp, sample, expected = iter(st.expected), st.sample.copy(), []
+    edge = np.zeros(len(sample), dtype=np.uint8)
+    r = st.n_load
+    for n in clocks:
+        for i in range(n):
+            last = i == n - 1
+            if sample[r + 2]:
+                e = next(exp)
+                if last:
+                    expected.append(e)
+                else:
+                    sample[r + 2] = 0
+            edge[r + 1] = 2 if prog.clocking == "free" or not last else 1
+            r += 3
+    if r != len(sample):
+        raise RuntimeError(f"{st.name}: {r} rows for the program, {len(sample)} in the stimulus")
+    st.sample, st.expected = sample, expected
+    st.edge = edge if prog.faults == "transition" else None
+    return st
+
+
+def _stim_cache(ff, data: dict, c: int, prog: Program = STEP) -> Path | None:
     if os.environ.get("FABTEST_STIM_CACHE", "1") == "0":
         return None
     from fabtest.paths import BUILD
-    key = hashlib.sha1(f"{_code_hash()}:{_fabric_key(ff)}:{c}:".encode()
+    how = f"{prog.dir}:" if prog.meta() else ""
+    key = hashlib.sha1(f"{_code_hash()}:{_fabric_key(ff)}:{c}:{how}".encode()
                        + json.dumps(data["configs"][c], sort_keys=True).encode()).hexdigest()
     return BUILD / "cache" / "stims" / f"{key}.pkl"
 
 
-def build_stim(ff, data: dict, c: int):
-    """fastsim.Stim of config c (cached in build/cache/stims: keyed by the code, the fabric
+def build_stim(ff, data: dict, c: int, prog: Program = STEP):
+    """fastsim.Stim of config c under prog (cached in build/cache/stims: keyed by the code, the fabric
     model and the config; FABTEST_STIM_CACHE=0: always built)."""
-    cache = _stim_cache(ff, data, c)
+    cache = _stim_cache(ff, data, c, prog)
     if cache is not None and cache.exists():
         try:
             with cache.open("rb") as fh:
@@ -199,8 +268,12 @@ def build_stim(ff, data: dict, c: int):
         except Exception:   # unreadable (another numpy, a half-written file): built again
             pass
     sels, order, luts = config_setup(ff, data, c)
-    st = fabric.stim_clocked(ff, f"FF{c:02d}", sels, order, None, config_vectors(ff, data, c, sels),
+    vecs = config_vectors(ff, data, c, sels)
+    clocks = prog.clocks(len(vecs))
+    st = fabric.stim_clocked(ff, f"FF{c:02d}", sels, order, None, [v for v, n in zip(vecs, clocks) for _ in range(n)],
                              luts, partial=True)
+    if prog.clocking != "step":
+        st = _clocked(st, clocks, prog)
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_suffix(f".tmp{os.getpid()}")
@@ -214,34 +287,34 @@ _STIM_JOB = None
 
 
 def _stim_one(c: int):
-    ff, data = _STIM_JOB
-    return build_stim(ff, data, c)
+    ff, data, prog = _STIM_JOB
+    return build_stim(ff, data, c, prog)
 
 
-def build_stims_at(ff, data: dict, cs: list[int], jobs: int = 1) -> list:
+def build_stims_at(ff, data: dict, cs: list[int], jobs: int = 1, prog: Program = STEP) -> list:
     """[build_stim(ff, data, c) for c in cs], in order. jobs > 1: the stimuli not in the cache
     are built in forked workers (main process only; each writes the cache file, the result is
     the same as built here)."""
     import multiprocessing as mp
-    miss = [c for c in cs if (p := _stim_cache(ff, data, c)) is None or not p.exists()]
+    miss = [c for c in cs if (p := _stim_cache(ff, data, c, prog)) is None or not p.exists()]
     if jobs <= 1 or len(miss) <= 1 or mp.parent_process() is not None:
-        return [build_stim(ff, data, c) for c in cs]
+        return [build_stim(ff, data, c, prog) for c in cs]
     global _STIM_JOB
-    _STIM_JOB = (ff, data)
+    _STIM_JOB = (ff, data, prog)
     try:
         with mp.get_context("fork").Pool(min(jobs, len(miss))) as pool:
             built = dict(zip(miss, pool.map(_stim_one, miss, chunksize=1)))
     finally:
         _STIM_JOB = None
-    return [built[c] if c in built else build_stim(ff, data, c) for c in cs]
+    return [built[c] if c in built else build_stim(ff, data, c, prog) for c in cs]
 
 
 def build_stims(ff, cfg_path: Path, only: list[int] | None = None, quiet: bool = False,
-                jobs: int = 1) -> list:
+                jobs: int = 1, prog: Program = STEP) -> list:
     """Clocked chain stimuli of a config set; only: these config indices; jobs: see build_stims_at."""
     data = json.loads(Path(cfg_path).read_text())
     cs = [c for c in range(len(data["configs"])) if only is None or c in only]
-    stims = build_stims_at(ff, data, cs, jobs)
+    stims = build_stims_at(ff, data, cs, jobs, prog)
     if not quiet:
         for c, st in zip(cs, stims):
             print(f"  FF{c:02d}: {int(st.sample.sum())} samples", flush=True)

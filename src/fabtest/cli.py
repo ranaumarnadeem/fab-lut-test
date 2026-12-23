@@ -250,6 +250,20 @@ def cmd_route(a, st):
         print(f"fabtest route: new run {run.name}; `fabtest use {run.name}` makes it the current run")
 
 
+def _program(a, s):
+    """--model, --clocking, --burst: the stimuli.Program, defaults from fabtest.toml [transition]."""
+    from fabtest.sim import stimuli
+    if a.model == "stuck" and not a.clocking and not a.burst:
+        return stimuli.STEP
+    t = s.cfg["transition"]
+    how = a.clocking or ("burst" if a.burst else t["clocking"])
+    try:
+        burst = tuple(int(x) for x in (a.burst or t["burst"]).split(","))
+    except ValueError:
+        raise Fail(f"fabtest: --burst {a.burst or t['burst']}: clocks per burst, e.g. 2,3", 2) from None
+    return stimuli.Program(a.model, how, burst)
+
+
 def cmd_sim(a, st):
     from fabtest import pipeline, spec
     w = st.work()
@@ -262,8 +276,8 @@ def cmd_sim(a, st):
         v = st.session.get(k) if v is None else v
         return fs[k] if v is None else int(v)
     pipeline.faultsim(s, w, run, pick(a.sample, "sample"), pick(a.seed, "seed"), pick(a.chunk, "chunk"),
-                      _jobs(a, st, s), a.force, drop=a.drop, states=a.states)
-    text = pipeline.report(s, run)
+                      _jobs(a, st, s), a.force, drop=a.drop, states=a.states, prog=(prog := _program(a, s)))
+    text = pipeline.report(s, run, prog)
     return text, _report_data(text)
 
 
@@ -276,7 +290,8 @@ def cmd_report(a, st):
         if a.output:
             Path(a.output).write_text(json.dumps(out, indent=1))
         return text, {"configs": out}
-    text = pipeline.report(spec.load(w), _run(a, st, w))
+    s = spec.load(w)
+    text = pipeline.report(s, _run(a, st, w), _program(a, s))
     if a.output:
         Path(a.output).write_text(text)
     return text, _report_data(text)
@@ -490,6 +505,14 @@ def parser() -> argparse.ArgumentParser:
     def opt(p, text):
         p.add_argument("--opt", action="append", metavar="KEY[=VAL],...", help=text)
 
+    def program(p):
+        p.add_argument("--model", choices=("stuck", "transition"), default="stuck",
+                       help="faults: stuck-at (default), or transition: a net's rise or fall one clock late")
+        p.add_argument("--clocking", choices=("burst", "free"),
+                       help="burst: the inputs held for a few clocks at speed, outputs read after them; free: the "
+                            "clock runs at speed, one vector per clock (default: fabtest.toml [transition])")
+        p.add_argument("--burst", metavar="N,N", help="clocks per burst, in turn over the vectors (default 2,3)")
+
     p = add("run", "everything: init, synth, route, sim, report, export",
             usage="fabtest run [PROJECT] [options]")
     p.add_argument("--suite", default=argparse.SUPPRESS,
@@ -540,11 +563,13 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--states", type=int, metavar="N",
                    help="also count a fault detected from every one of N random power-up states "
                         "(default: 8 on hardened tiles, else 0)")
+    program(p)
     p = add("report", "coverage from the fault simulation results; report x: X per pad output and vector",
             usage="fabtest report [x] [options]")
     p.add_argument("-o", "--output", metavar="FILE", help="also write the report (x: the per-config entries, JSON)")
     p.add_argument("--only", help="x: config indices, e.g. 0,1 or 0-3")
     p.add_argument("--gates", action="store_true", help="x: also the gate-level fault-free run (model pessimism)")
+    program(p)
     p = add("check", "power: power-up check of the X-only faults; clock: clock-network faults under random "
                      "power-up states; bitgen: canonical .bin = FABulous bit_gen of the FASM",
             usage="fabtest check {power,clock,bitgen} [options]")

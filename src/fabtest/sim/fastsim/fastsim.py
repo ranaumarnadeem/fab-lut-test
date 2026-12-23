@@ -373,8 +373,8 @@ class Stim:
     edge: None, or per step the clock edges of a transition-fault program (kernel); with it the
     faults are transition faults (polarity 0 slow-to-rise, 1 slow-to-fall)."""
 
-    def __init__(self, name, in_names, rows, sample, out_names, expected, edge=None):
-        self.edge = edge
+    def __init__(self, name, in_names, rows, sample, out_names, expected, edge=None, n_load=0):
+        self.edge, self.n_load = edge, n_load   # n_load: the rows of the config load, before the first vector
         self.name, self.in_names, self.rows, self.sample = name, in_names, rows, sample
         self.out_names, self.expected = out_names, expected
 

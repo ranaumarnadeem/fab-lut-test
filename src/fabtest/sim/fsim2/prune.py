@@ -4,6 +4,7 @@ Under one config, most (fault, config) pairs cannot change a sampled output: the
 is held at its stuck value by the loaded configuration (class N), or no path of non-constant
 nets leads from it to a sampled pad (class U). Their status is U: no sampled output can
 differ from the fault-free one (P too needs a difference: an X against a definite value).
+A transition fault on a net held at either value is pruned too: it never switches.
 Only the other pairs are simulated, by the fastsim kernel, which stays the referee.
 
 Per config: one fault-free kernel run (W = 1) over the load rows with the net dump gives the
@@ -173,4 +174,7 @@ def classify(nl, st, items: list[tuple[int, int]], limit_factor: int, ncfg: int)
     fpol = np.array([p for _, p in items] or [0], dtype=np.int32)
     cls = np.zeros(max(1, len(items)), dtype=np.uint8)
     _call(nl, S, val, kmask, outs, fnet, fpol, cls[:len(items)] if items else cls[:0])
-    return cls[:len(items)]
+    cls = cls[:len(items)]
+    if st.edge is not None:   # a transition fault on a net that the config holds, at 0 or at 1
+        cls[cls == 2] = 0
+    return cls
