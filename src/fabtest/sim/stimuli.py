@@ -25,11 +25,12 @@ def config_setup(ff, data: dict, c: int) -> tuple[dict, list, dict]:
     LUT -> (table, i0_from_ci, ff, reset value)). All LUTs registered XOR (even c) / XNOR (odd
     c), I0 from Ci for the carry-mode LUTs ("__ci", fabtest pack), combinational for "__comb"
     (route --opt comb / combcfg); the constant LUTs (RegFile /
-    BRAM pinning) combinational."""
+    BRAM pinning) combinational. c: the config's number, or its "__n" marker (numbered)."""
     inv = {ff.tn(t): t for t in ff.tiles}
     sels = {inv[n]: s for n, s in data["configs"][c].items()}
     for t in ff.tiles:
         sels.setdefault(t, {})
+    c = next((s["__n"] for s in sels.values() if "__n" in s), c)
     tt = sc.cell.XNOR_TT if c % 2 else sc.cell.XOR_TT
     luts = {t: {x: (tt, 0, 1, 0) for x in sc.LUTS} for t in ff.lut_tiles}
     for t in ff.lut_tiles:
@@ -45,6 +46,16 @@ def config_setup(ff, data: dict, c: int) -> tuple[dict, list, dict]:
                 if f:
                     luts[t][x] = (a, i0, f, (c + k) % 2)
     return sels, sc.frame_order(c % sc.F), luts
+
+
+def numbered(ff, cfg: dict, c: int) -> dict:
+    """cfg, config c of its run, for another place in a config set (fabtest compact): a "__n" marker on
+    a W_IO tile keeps its number, which its LUT functions and frame order depend on, so that its
+    stimulus and the faults it detects stay the same."""
+    if any("__n" in s for s in cfg.values()):
+        return cfg
+    t = ff.tn(ff.io_tiles[0])
+    return {**cfg, t: {**cfg.get(t, {}), "__n": c}}
 
 
 def reset_pad(ff, sels: dict) -> int | None:

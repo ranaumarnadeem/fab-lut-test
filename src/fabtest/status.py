@@ -47,6 +47,8 @@ def status(work: Path, current: str | None = None, origin: str = "") -> str:
         a = _line(d / "report.txt", "all ")
         if a:
             parts.append("faults " + a.split(":", 1)[1].strip())
+        for t in sorted((d / "transition").glob("*/report.txt")):
+            parts.append(f"transition {t.parent.name} " + (_line(t, "all ") or ":?").split(":", 1)[1].strip())
         m = d / "export" / "manifest.json"
         if m.exists():
             mm = json.loads(m.read_text())

@@ -55,6 +55,9 @@ class Fail(SystemExit):
         self.status = status
 
 
+_ROOT: dict = {}   # the $FABTEST_ROOT that _paths set, what it was before, and the default paths
+
+
 def warn(msg: str) -> None:
     print(f"fabtest: {msg}", file=sys.stderr)
 
@@ -145,14 +148,22 @@ class Settings:
         """paths.WORK and paths.RESULTS from the root ($FABTEST_RESULTS, the old name of the
         results directory alone, still wins for it)."""
         from fabtest import paths
+        if _ROOT:   # an earlier command of this process: its root is not this one's
+            paths.WORK, paths.RESULTS = _ROOT["paths"]
+            if os.environ.get("FABTEST_ROOT") == _ROOT["set"]:
+                os.environ.pop("FABTEST_ROOT")
+                if _ROOT["env"] is not None:
+                    os.environ["FABTEST_ROOT"] = _ROOT["env"]
+        _ROOT.clear()
         root = self.get("root", "paths")
         if root is None:
             self.root = None
             return
+        _ROOT.update(env=os.environ.get("FABTEST_ROOT"), paths=(paths.WORK, paths.RESULTS))
         o = self.origin["root"]
         base = Path(o).parent if o.endswith(".toml") else Path.cwd()
         self.root = (base / Path(str(root)).expanduser()).resolve()
-        os.environ["FABTEST_ROOT"] = str(self.root)   # the commands a step starts
+        os.environ["FABTEST_ROOT"] = _ROOT["set"] = str(self.root)   # the commands a step starts
         paths.WORK = self.root / "build" / "fabtest"
         if not os.environ.get("FABTEST_RESULTS"):
             paths.RESULTS = self.root / "results"

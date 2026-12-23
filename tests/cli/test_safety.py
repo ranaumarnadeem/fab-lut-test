@@ -175,6 +175,69 @@ def t_runs(fails: list, w: Path) -> None:
     pipeline.compact(None, w, src, force=True)        # ... unless --force
     if not (base / "src_c2" / "configs.json").exists():
         fails.append("compact: the default run name, twice")
+    # results of other configs than the run's now: compact refuses them, the report says so
+    sj = src / "faultsim" / "sample.json"
+    meta = json.loads(sj.read_text())
+    sj.write_text(json.dumps({**meta, "configs": "other"}))
+    if "other configs" not in (refused(pipeline.compact, None, w, src, name="late") or ""):
+        fails.append("compact: a fault simulation of other configs is refused")
+    if "OUTDATED (other configs)" not in pipeline.report(s, src):
+        fails.append("report: a fault simulation of other configs is called outdated")
+    sj.write_text(json.dumps({**meta, "n": 5, "of": 9}))
+    if "INCOMPLETE: 3 of the 5" not in pipeline.report(s, src):
+        fails.append("report: an unfinished sample is called incomplete")
+    # one simulation of a run at a time (flock counts per open file: also within a process)
+    from fabtest import util
+    with util.only_one(src / "faultsim" / ".lock", "busy"):
+        if "another process" not in (refused(pipeline.faultsim, s, w, src) or ""):
+            fails.append("faultsim: a second one on the same run is refused")
+    # moved aside in an order that a crash cannot turn into a wrong result: sample.json last
+    order, rename = [], Path.rename
+    Path.rename = lambda p, q: (order.append(p.name), rename(p, q))[1]
+    try:
+        pipeline._retire(src / "faultsim", "a test")
+    finally:
+        Path.rename = rename
+    if len(order) < 3 or order[-1] != "sample.json":
+        fails.append(f"stale results are moved with sample.json last ({order})")
+
+
+def t_init(fails: list) -> None:
+    """An init that stops halfway is not up to date."""
+    from fabtest import project
+    w = BASE / "initwork"
+    project.init(DEMO_PROJECT, w)
+    keep = shutil.copytree
+
+    def crash(*a, **k):
+        raise KeyboardInterrupt
+    shutil.copytree = crash
+    try:
+        project.init(DEMO_PROJECT, w, force=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        shutil.copytree = keep
+    project.init(DEMO_PROJECT, w)
+    if not list((w / "project").rglob("*.v")):
+        fails.append("init: up to date after one that was interrupted")
+
+
+def t_globals(fails: list) -> None:
+    """The router options of pack and tail end with them."""
+    from fabtest import pipeline
+    from fabtest.patterns.config import fab_router as fr, tail
+    before = (fr.SR_PULSE, fr.MEM_INIT, fr.CHAINS, fr.OPTS)
+
+    @pipeline.pass_globals()
+    def step():
+        fr.SR_PULSE, fr.MEM_INIT, fr.CHAINS, fr.OPTS = 1, 1, 5, {"en": 1}
+        raise SystemExit("x")
+    refused(step)
+    if (fr.SR_PULSE, fr.MEM_INIT, fr.CHAINS, fr.OPTS) != before:
+        fails.append("router options: put back after a failed step")
+    if not hasattr(pipeline.pack, "__wrapped__") or not hasattr(tail.tail, "__wrapped__"):
+        fails.append("router options: pack and tail put them back")
 
 
 def t_stale(fails: list) -> None:
@@ -236,7 +299,7 @@ def main() -> None:
     shutil.rmtree(BASE, ignore_errors=True)
     BASE.mkdir(parents=True)
     w = demo_work()
-    for t in (t_atomic, t_built, t_suite, t_cli, t_stale, t_config_text):
+    for t in (t_atomic, t_built, t_suite, t_cli, t_stale, t_config_text, t_init, t_globals):
         t(fails)
     t_runs(fails, w)
     for f in fails:
