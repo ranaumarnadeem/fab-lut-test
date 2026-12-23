@@ -54,10 +54,11 @@ def project_hash(proj: Path) -> str:
 def work_dir(proj: Path, work: Path | None) -> Path:
     if work is not None:
         return work
-    return ROOT / "build" / "fabtest" / f"{proj.name}-{project_hash(proj)[:8]}"
+    from fabtest import paths
+    return paths.WORK / f"{proj.name}-{project_hash(proj)[:8]}"
 
 
-def init(proj: Path, work: Path | None = None, force: bool = False) -> Path:
+def init(proj: Path, work: Path | None = None, force: bool = False, quiet: bool = False) -> Path:
     from fabtest import spec as specmod
     proj = proj.resolve()
     if not (proj / "fabric.csv").exists():
@@ -71,7 +72,8 @@ def init(proj: Path, work: Path | None = None, force: bool = False) -> Path:
     if stamp_ok(w, "init", h) and not force:
         if not (w / "source.json").exists():   # work dirs of an older fabtest
             atomic_write_json(w / "source.json", {"project": str(proj)})
-        print(f"fabtest init: {w} is up to date")
+        if not quiet:
+            print(f"fabtest init: {w} is up to date")
         return w
     copy = w / "project"
     if copy.exists():

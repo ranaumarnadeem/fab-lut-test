@@ -68,7 +68,7 @@ def main() -> None:
     dt = time.time() - t0
     print(f"  second run: {dt:.0f} s")
     for step in ("synth", "route", "faultsim", "export"):
-        if f"fabtest {step}: " not in r.stdout or "up to date" not in r.stdout.split(f"fabtest {step}: ", 1)[1].split("\n")[0]:
+        if f"fabtest {step}: " not in r.stderr or "up to date" not in r.stderr.split(f"fabtest {step}: ", 1)[1].split("\n")[0]:
             fails.append(f"second run: {step} not up to date")
 
     r = fabtest("faultsim", w, "--run", "t_sep", "--configs-from", run / "configs.json", "--sample", sample, "--drop")

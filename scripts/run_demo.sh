@@ -10,8 +10,9 @@ CFG="${2:-$ROOT/tests/golden/configs/v3.json}"
 RUN="${3:-demo_v3}"
 SAMPLE="${4:-2000}"
 FT="$ROOT/scripts/fabtest"
-WORK=$("$FT" init "$PROJ" | sed -n 's/^fabtest init: .* -> //p; s/^fabtest init: \(.*\) is up to date$/\1/p')
-"$FT" synth "$WORK"
-"$FT" faultsim "$WORK" --run "$RUN" --configs-from "$CFG" --sample "$SAMPLE"
-"$FT" export "$WORK" --run "$RUN"
-"$ROOT/results/$(basename "$WORK")/$RUN/export/tb/run_icarus.sh"
+export FABTEST_DIR="$PROJ" FABTEST_RUN="$RUN"   # the project and the run of every command below
+"$FT" init
+"$FT" synth
+"$FT" sim --from "$CFG" --sample "$SAMPLE"
+EXPORT=$("$FT" export --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["export"])')
+"$EXPORT/tb/run_icarus.sh"

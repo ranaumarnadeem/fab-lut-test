@@ -23,6 +23,10 @@
   [report]
   exclude = []            # modules out of the test scope, e.g. ["BlockRAM_1KB", "RegFile_32x4"]:
                           # fabtest report adds a "fabric w/o memories" line (fabtest.memscope)
+  [paths]
+  root = ""               # where work dirs and runs go (fabtest.settings; usually in the user file)
+  [defaults]
+  suite = ""              # fabtest run and fabtest route without --suite
 
 The route caps default to the demo's values, scaled up by tile count (a fabric with
 more tiles than the demo's 158 gets proportionally larger caps; smaller ones keep the
@@ -72,6 +76,9 @@ DEFAULTS = {
     "vectors": {"random": 54},
     "report": {"exclude": []},
 }
+# read by fabtest.settings, not part of a work dir's settings; also in the user file
+FRONT = {"paths": {"root": ""}, "defaults": {"suite": ""},
+         "tools": {"fabulous_python": "", "bit_gen": "", "autombist": "", "yosys": ""}}
 SCALED = ("max_pop", "max_reach", "loop_max_moves", "bram_max_pop", "back_max_pop")
 SUITES = Path(__file__).resolve().parent / "suites"
 NAME = "fabtest.toml"
@@ -98,23 +105,48 @@ def _merge(base: dict, over: dict, where: str) -> dict:
     return out
 
 
+def checked(path: Path) -> dict:
+    """A settings file (a project's fabtest.toml or the user file) as it is, after the check
+    of its sections, keys and types."""
+    d = _read(Path(path))
+    _merge({**DEFAULTS, **FRONT}, d, str(path))
+    return d
+
+
 def load(work: Path, n_tiles: int | None = None) -> dict:
-    """Settings of a work dir: defaults (route caps scaled by n_tiles), then
-    <work>/project/fabtest.toml (the copy `fabtest init` made; a warning when the
-    project's own file changed since)."""
-    d = copy.deepcopy(DEFAULTS)
+    """Settings of a work dir: defaults (route caps scaled by n_tiles), then the user file
+    (fabtest.settings), then <work>/project/fabtest.toml (the copy `fabtest init` made; a
+    warning when the project's own file changed since), then the environment's
+    FABTEST_<SECTION>_<KEY> for the integer and string keys (e.g. FABTEST_FAULTSIM_SAMPLE,
+    FABTEST_VECTORS_RANDOM: experiments without a work-dir copy; sample.json keeps the
+    vectors). "_origin": {"section.key": where a value other than the default came from}."""
+    from fabtest import settings
+    d = {**copy.deepcopy(DEFAULTS), **copy.deepcopy(FRONT)}
     if n_tiles and n_tiles > DEMO_TILES:
         for k in SCALED:
             d["route"][k] = int(round(d["route"][k] * n_tiles / DEMO_TILES))
+    origin = {}
     f = Path(work) / "project" / NAME
     _check_source(Path(work))
-    d = _merge(d, _read(f), str(f)) if f.exists() else d
-    env = os.environ.get("FABTEST_VECTORS_RANDOM", "")
-    if env:   # experiments: [vectors] random without a work-dir copy (sample.json keeps it)
-        try:
-            d["vectors"]["random"] = int(env)
-        except ValueError:
-            raise SystemExit(f"fabtest: FABTEST_VECTORS_RANDOM={env!r} is not an integer")
+    for src in (settings.user_file(), f):
+        if src.is_file():
+            over = _read(src)
+            d = _merge(d, over, str(src))
+            origin.update({f"{s}.{k}": str(src) for s, v in over.items() for k in v})
+    for sec in DEFAULTS:
+        for k, v in d[sec].items():
+            name = f"FABTEST_{sec}_{k}".upper()
+            env = os.environ.get(name, "")
+            if not env or type(v) not in (int, str):
+                continue
+            try:
+                d[sec][k] = type(v)(env)
+            except ValueError:
+                raise SystemExit(f"fabtest: {name}={env!r} is not an integer")
+            origin[f"{sec}.{k}"] = f"env {name}"
+    for sec in FRONT:
+        del d[sec]
+    d["_origin"] = origin
     return d
 
 
@@ -196,7 +228,7 @@ def suite(name: str) -> dict:
         if po:   # the pass's own options over the suite's [opts]
             q["opts"] = {**q.get("opts", {}), **po}
         out.append({"configs": ps["configs"], "chains": chains, **q})
-    return {"name": d.get("name", p.stem), "passes": out}
+    return {"name": d.get("name", p.stem), "passes": out, "route": ropt}
 
 
 TAIL = {"tail": "router", "round": 8, "kinds": ["mux", "carry", "ensr"], "solver": "greedy",

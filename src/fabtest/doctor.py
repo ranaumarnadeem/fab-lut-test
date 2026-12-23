@@ -71,12 +71,15 @@ def checks() -> list[tuple[str, bool, str | None, str]]:
     ab = (os.environ.get("AUTOMBIST") or "autombist").split()[0]
     out.append(("autoMBIST", False, (_run([ab, "--version"]) or "installed") if shutil.which(ab) else None,
                 "memtest (set $AUTOMBIST)"))
+    tk = importlib.util.find_spec("tkinter") is not None and importlib.util.find_spec("_tkinter") is not None
+    out.append(("Tcl (tkinter)", False, "installed" if tk else None,
+                "the session shell, fabtest shell (Debian / Ubuntu: apt install python3-tk)"))
     return out
 
 
-def doctor() -> tuple[str, bool]:
+def doctor(rows=None) -> tuple[str, bool]:
     """The report and whether every required tool is there."""
-    rows = checks()
+    rows = rows or checks()
     w = max(len(r[0]) for r in rows)
     L = ["fabtest doctor:"]
     for name, req, ver, need in rows:

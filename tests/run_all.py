@@ -40,6 +40,7 @@ QUICK = {
     "stall": [T / "patterns" / "test_route_stall.py"],
     "batch": [T / "patterns" / "test_batch.py"],   # F1 work dir, else SKIP
     "cli": [T / "cli" / "test_cli.py"],
+    "front": [T / "cli" / "test_front.py"],   # settings, old spellings, shell; F1 part when there
     "safety": [T / "cli" / "test_safety.py"],
     "suite": [T / "cli" / "test_suite_tail.py"],   # F1 work dir, else SKIP
     "loops": [T / "patterns" / "test_loop_graph.py", "--moves", "10"],
@@ -75,7 +76,7 @@ EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), abo
 
 
 # no FABulous project, no yosys, no local data: numpy, pybind11, python-sat and a C compiler
-CI = ["vectors", "fgrade", "wioreg", "rfproto", "brproto", "sat", "oracle", "powerup", "states", "guards", "stil", "suiteopts", "loader"]
+CI = ["vectors", "fgrade", "wioreg", "rfproto", "brproto", "sat", "oracle", "powerup", "states", "guards", "stil", "suiteopts", "loader", "front"]
 
 
 def main() -> None:
