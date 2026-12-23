@@ -57,6 +57,19 @@ def main() -> int:
     one = [fastsim.Engine(nl, [st], 1, 200).run_one([items[2]], 0, state=(k, 1))[0] for k in range(1, 9)]
     if set(one) != {"D", "U"}:
         bad.append(f"en stuck at 1 from single states: {one}, expected both D and U")
+    # a kernel that gives up on the fault-free lane next to more than one fault: same statuses, by halves
+    real, want = fastsim.kernel, fastsim.Engine(nl, [free], 1, 200).run_one(items, 0)
+    for most, ok in ((1, True), (-1, False)):
+        fastsim.kernel = lambda *a, **k: -1 if len(a[7]) > most else real(*a, **k)
+        try:
+            got = fastsim.Engine(nl, [free], 1, 200).run_one(items, 0)
+            if not ok or got != want:
+                bad.append(f"halved batches: {got}, expected {want if ok else 'an error'}")
+        except RuntimeError:
+            if ok:
+                bad.append("a batch whose fault-free lane does not settle is not halved")
+        finally:
+            fastsim.kernel = real
     st.expected = ["10x", "00x", "00x"]
     try:
         fastsim.by_states(nl, st, items, 1, 1, 1)

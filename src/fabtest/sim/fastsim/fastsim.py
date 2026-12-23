@@ -413,7 +413,10 @@ class Engine:
         """The batch under config ci only (run_faults runs (batch, config) pairs in parallel).
         dump: (h, l) uint64 [n_nets], filled with every net's final value (W = 1).
         state: (seed, step): a power-up state (power_state), only the outputs the model defines
-        are looked at, and the fault-free lane must give every one of them."""
+        are looked at, and the fault-free lane must give every one of them.
+        Oscillating faults can use up the evaluations before the fault-free lane has settled: when
+        that lane settles alone, the batch is halved. (The batch can change the label of an
+        undetected fault, T against U or P; not whether it is detected.)"""
         lib, nl, W = self.lib, self.nl, self.W
         fnet = [b for b, _ in batch]
         fpol = [p for _, p in batch]
@@ -428,8 +431,15 @@ class Engine:
             rc = kernel(lib, nl, W, in_nets, rows, sample, out_nets, fnet, fpol, res, gold, self.limit,
                         dump=dump, edge=getattr(st, "edge", None), **kw)
             gold = gold[:ns * len(out_nets)]
+            if rc == -1 and batch and dump is None:
+                self.run_one([], ci, state=state)   # raises when the fault-free circuit itself does not settle
+                if len(batch) == 1:
+                    raise RuntimeError(f"{st.name}: the fault-free lane does not settle next to fault {batch[0]}")
+                h = len(batch) // 2
+                return self.run_one(batch[:h], ci, state=state) + self.run_one(batch[h:], ci, state=state)
             if rc != 0:
-                raise RuntimeError(f"{st.name}: the fault-free lane did not settle")
+                raise RuntimeError(f"{st.name}: " + ("the fault-free lane did not settle" if rc == -1 else
+                                                     f"kernel error {rc}"))
             self.last_gold = (gold, len(out_nets))   # fault-free outputs per sample (2 = X)
             if st.expected is not None and (st.name, state) not in self.checked:   # the same in every batch
                 n_out = len(out_nets)
