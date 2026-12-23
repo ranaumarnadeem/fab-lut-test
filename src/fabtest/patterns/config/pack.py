@@ -338,7 +338,7 @@ def _objective(cand: dict, weight, out: list) -> int:
 def _solve(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsat", order: str = "weight",
            jobs: int = 4) -> tuple[list, str]:
     """cand: (target, bin) -> {mux: code}. Bins of targets: CP-SAT (solver="cpsat", when
-    OR-Tools is installed), else greedy first fit (by weight). solver="hint": greedy first fit
+    OR-Tools is installed and finds a solution in time_limit), else greedy first fit (by weight). solver="hint": greedy first fit
     (order: _greedy), then CP-SAT started from it (AddHint, min(jobs, 2) workers); the better
     of the two by the CP-SAT objective is kept."""
     if solver == "hint":
@@ -367,18 +367,7 @@ def _solve_cp(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsa
         except ImportError:
             pass
     if cp_model is None:
-        bins = [dict() for _ in range(K)]
-        out = [[] for _ in range(K)]
-        done = set()
-        for (key, b) in sorted(cand, key=lambda kb: -weight(kb[0])):
-            if key in done:
-                continue
-            r = cand[(key, b)]
-            if all(bins[b].get(m, c) == c for m, c in r.items()):
-                bins[b].update(r)
-                out[b].append(key)
-                done.add(key)
-        return out, "greedy first fit" + (" (OR-Tools not installed: pip install ortools)" if solver == "cpsat" else "")
+        return _greedy(cand, weight, K), "greedy first fit" + (" (OR-Tools not installed: pip install ortools)" if solver == "cpsat" else "")
     mdl = cp_model.CpModel()
     x = {kb: mdl.NewBoolVar("") for kb in cand}
     uses = defaultdict(list)
@@ -419,7 +408,8 @@ def _solve_cp(cand: dict, weight, K: int, time_limit: float, solver: str = "cpsa
     sol.parameters.num_workers = workers
     st = sol.Solve(mdl)
     if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return [[] for _ in range(K)], f"CP-SAT {sol.StatusName(st)}"
+        # no solution within the time limit (a large problem or a busy machine)
+        return _greedy(cand, weight, K), f"CP-SAT {sol.StatusName(st)} after {time_limit:g} s: greedy first fit"
     out = [[] for _ in range(K)]
     for (key, b), v in x.items():
         if sol.Value(v):
