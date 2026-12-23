@@ -13,10 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import DEMO_PROJECT, ROOT, TEST_RUNS, demo_work  # noqa: E402
 
-CMDS = ["run", "init", "info", "synth", "route", "faultsim", "report", "untestable", "compact", "pack", "clockcheck",
-        "export",
-        "cfgtest",
-        "bitgen-check", "memtest"]
+CMDS = ["run", "init", "info", "synth", "route", "sim", "faultsim", "report", "check", "prove", "compact", "pack",
+        "tail", "gaps", "export", "cfgtest", "memtest", "doctor", "status", "config", "use", "shell"]
 
 
 def fabtest(*args) -> subprocess.CompletedProcess:
@@ -33,7 +31,7 @@ def main() -> None:
             fails.append(f"{c} --help")
     w = demo_work()
     r = fabtest("init", DEMO_PROJECT)
-    if "up to date" not in r.stdout:
+    if "up to date" not in r.stderr:
         fails.append("init: cached work dir")
     r = fabtest("info", w, "--bels")
     want = ["kind lut", "kind io", "muladd", "regfile32x4", "pass4", "blockram_1kb"]

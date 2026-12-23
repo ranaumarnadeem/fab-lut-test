@@ -21,7 +21,7 @@ def _line(f: Path, start: str) -> str | None:
     return next((ln.strip() for ln in f.read_text().splitlines() if ln.strip().startswith(start)), None)
 
 
-def status(work: Path) -> str:
+def status(work: Path, current: str | None = None, origin: str = "") -> str:
     from fabtest import paths, project
     L = [f"fabtest status: {work}"]
     src = json.loads((work / "source.json").read_text()).get("project") if (work / "source.json").exists() else None
@@ -60,7 +60,9 @@ def status(work: Path) -> str:
         u = _line(d / "cfgtest" / "report.txt", "coverage of the faults not proven")
         if u:
             parts.append("testable " + u.split(":", 1)[1].split()[0])
-        L.append(f"    {d.name:16} {_age(d)} ago: " + ("; ".join(parts) or "configs only"))
+        L.append(f"  {'*' if d.name == current else ' '} {d.name:16} {_age(d)} ago: " + ("; ".join(parts) or "configs only"))
+    if current and dirs:
+        L.append(f"  * the run a command takes without -r ({origin}; fabtest use NAME sets it)")
     mt = runs / "memtest" / "report.txt"
     if mt.exists():
         L.append(f"  memtest      report {_age(mt)} ago ({mt})")

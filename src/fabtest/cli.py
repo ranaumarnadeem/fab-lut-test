@@ -1,58 +1,42 @@
-"""fabtest command line (run, init, info, synth, route, faultsim, report, powerup, untestable,
-compact, pack, clockcheck, export, cfgtest, bitgen-check, xreport, memtest).
+"""fabtest command line.
 
-  python3 -m fabtest run <FABulous project> [--suite default] [--run NAME] [--configs N]
-                         [--sample N] [--jobs N] [--no-export] [--cfgtest] [--work DIR] [--force]
-  python3 -m fabtest init <FABulous project> [--work DIR] [--force]
-  python3 -m fabtest info <work dir> [--bels]
-  python3 -m fabtest synth <work dir> [--jobs 4]
-  python3 -m fabtest route <work dir> [--run NAME] [--configs 24] [--chains 2] [--extend]
-                           [--sr-pulse] [--mem-init] [--opt KEY[=VAL] ...]
-  python3 -m fabtest faultsim <work dir> [--run NAME] [--configs-from JSON] [--sample 2000] [--jobs N] [--force]
-                              [--drop]
-  python3 -m fabtest report <work dir> [--run NAME]
-  python3 -m fabtest powerup <work dir> [--run NAME] [--sample 400] [--max-u 10]
-  python3 -m fabtest untestable <work dir> [--run NAME] [--jobs N]
-  python3 -m fabtest clockcheck <work dir> [--run NAME] [--states 4] [--configs 8] [--from 0]
-  python3 -m fabtest compact <work dir> [--run NAME] [--target 99 | --configs N] [--to NAME] [--by items]
-      [--opt fgrade=1]
-  python3 -m fabtest pack <work dir> [--run NAME] [--configs 8] [--types LUT4AB,DSP_top] [--to NAME] [--solver cpsat|greedy]
-      [--kinds mux,carry,ensr] [--opt KEY[=VAL] ...]
-  python3 -m fabtest gaps <work dir> [--run NAME] [--jobs 2] [--limit N]
-  python3 -m fabtest tail <work dir> [--run NAME] --to N [--round 8] [--mode router|pack|auto] [--pick 1|3]
-      [--kinds mux,carry,ensr] [--solver greedy|cpsat|hint] [--weights GAPS_JSON] [--opt KEY[=VAL] ...]
-  python3 -m fabtest export <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--canonical] [--port-test [--led]]
-  python3 -m fabtest cfgtest <work dir> [--run NAME] [--configs-from JSON] [--only 0,1] [--jobs N] [--led] [--untestable]
-  python3 -m fabtest doctor
-  python3 -m fabtest status <work dir>
-  python3 -m fabtest stil <work dir> [--run NAME] [--replay FF00,FF01]
-  python3 -m fabtest bitgen-check <work dir> [--run NAME | --configs-from JSON] [--only 0,1,2,3]
-  python3 -m fabtest xreport <work dir> [--run NAME] [--only 0,1] [--gates] [--json OUT]
-  python3 -m fabtest memtest <work dir> [--run NAME] [--split] [--seed 1] [--inject N] [--ports] [--jobs N] [--force]
+  cd <FABulous project>          (or -C DIR, or $FABTEST_DIR; a work dir or a run works too)
+  fabtest run                    everything: init, synth, route, sim, report, export
+  fabtest init | info | synth | status | config | doctor
+  fabtest route [-r NAME] [--configs 24] [--suite NAME] [--extend] [--opt KEY=VAL,...]
+  fabtest sim [-r NAME] [--sample N] [-s SEED] [--drop] [--from JSON]       (also: faultsim)
+  fabtest report [x]             coverage; x: the X sources per pad and vector
+  fabtest check power|clock|bitgen
+  fabtest prove                  SAT proof of the undetected faults no test can detect
+  fabtest compact | pack | tail | gaps      fewer / more configs (--as NAME: the new run)
+  fabtest export [stil] | cfgtest | memtest
+  fabtest use NAME               the fabric's current run
+  fabtest shell [-f FILE]        Tcl session shell (fabtest -f FILE: run a script)
 
-<work dir>: build/fabtest/<fabric> (fabtest init), or the FABulous project itself (its work
-dir, made by init when needed); every run writes results/<fabric>/<run>/. Nothing a step made
-is deleted without --force (run, faultsim): results whose inputs changed are moved aside.
+Set once (fabtest.settings; `fabtest config` shows each value and where it came from): the
+data root ([paths] root in ~/.config/fabtest/config.toml, or $FABTEST_ROOT), the suite
+([defaults] suite), the run (-r, $FABTEST_RUN, fabtest use). Results go to stdout, progress
+to stderr (-q: none); --json: the result as JSON. Exit status: 0, 1 a failed step, 2 usage,
+3 a precondition (no project here, no such run), 4 a missing tool.
+
+The commands and options of fabtest 0.1 (a work dir as first argument, faultsim
+--configs-from, compact / pack --to, tail --to N --name, powerup, clockcheck, bitgen-check,
+xreport, stil, untestable) still work and say on stderr what replaces them. Nothing a step
+made is deleted without --force: results whose inputs changed are moved aside.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
+import os
+import re
 import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 
-
-def _work(p: str) -> Path:
-    """A work dir, or a FABulous project (its work dir, made by fabtest init when needed)."""
-    w = Path(p)
-    if (w / "spec.json").exists():
-        return w
-    if (w / "fabric.csv").exists():
-        from fabtest import project
-        return project.init(w)
-    raise SystemExit(f"fabtest: {p} is neither a fabtest work dir (no spec.json) nor a FABulous project "
-                     "(no fabric.csv); make the work dir with `fabtest init <FABulous project>`")
-
+from fabtest.settings import Fail, Settings, warn
 
 def _version() -> str:
     from fabtest import __version__
@@ -72,46 +56,6 @@ class _Version(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         print(_version())
         parser.exit()
-
-
-def cmd_run(a) -> None:
-    global _RUN
-    from fabtest import pipeline
-    _RUN = pipeline.run_all(Path(a.project), a.suite, a.run, a.configs, a.sample, a.jobs, not a.no_export,
-                     Path(a.work) if a.work else None, a.cfgtest, a.force, a.full_sim)
-
-
-def cmd_init(a) -> None:
-    from fabtest import project
-    project.init(Path(a.project), Path(a.work) if a.work else None, a.force)
-
-
-def cmd_info(a) -> None:
-    from fabtest import spec
-    s = spec.load(_work(a.work))
-    print(s.summary())
-    for y, row in enumerate(s.grid):
-        print(f"  Y{y:2d} " + " ".join(f"{(t or '.'):>14s}" for t in row))
-    if a.bels:
-        from fabtest import bels as belreg
-        from fabtest.bels import std
-        kinds = belreg.classify(s)
-        count = Counter(t for _, t in s.tiles())
-        for typ in sorted(count):
-            k = kinds[typ]
-            print(f"  {typ:16s} x{count[typ]:<3d} kind {k['kind']}" + (f" ({k['why']})" if k["why"] else ""))
-            for (m, plug), n in sorted(Counter((m, pl) for _, m, pl in k["plugins"]).items()):
-                print(f"      {m:40s} x{n}  {plug}")
-        for m in s.d["top"]["macros"]:
-            plug = None if m["module"] in s.d.get("opaque", ()) else std.macro_for(m["module"])
-            print(f"  macro {m['module']} {m['inst']}: {plug.name if plug else 'opaque (X source)'}")
-
-
-def cmd_synth(a) -> None:
-    from fabtest import spec, synth
-    w = _work(a.work)
-    s = spec.load(w)
-    synth.build(s, w, _jobs(a, s), a.force)
 
 
 _RUN: Path | None = None   # the run a command worked on: main() records it in run.json
@@ -139,69 +83,6 @@ def _record(run: Path, argv: list[str], t0: float, error: str | None) -> None:
         atomic_write_json(f, hist)
 
 
-def _run(a, w: Path, create: bool = False) -> Path:
-    global _RUN
-    from fabtest import pipeline
-    run = pipeline.run_dir(w, a.run, create)
-    _RUN = run
-    if getattr(a, "configs_from", None):
-        pipeline.use_configs(run, Path(a.configs_from))
-    print(f"fabtest: run {run}")
-    return run
-
-
-def _jobs(a, s) -> int:
-    """--jobs, else fabtest.toml [faultsim] jobs."""
-    return a.jobs or s.cfg["faultsim"]["jobs"]
-
-
-def _opts(items) -> dict:
-    """--opt KEY[=VAL] (repeatable): {KEY: VAL}, VAL an int when it reads as one, else the
-    string; a bare KEY is 1."""
-    out = {}
-    for s in items or ():
-        k, eq, v = s.partition("=")
-        k = k.strip()
-        if not k:
-            raise SystemExit(f"fabtest: --opt {s}: KEY or KEY=VAL")
-        if not eq:
-            out[k] = 1
-            continue
-        try:
-            out[k] = int(v)
-        except ValueError:
-            out[k] = v
-    return out
-
-
-def cmd_route(a) -> None:
-    from fabtest import pipeline, spec
-    opts = _opts(a.opt)
-    w = _work(a.work)
-    pipeline.route(spec.load(w), _run(a, w, create=True), a.configs, a.chains, a.extend,
-                   sr_pulse=a.sr_pulse, mem_init=a.mem_init, opts=opts,
-                   inherit=not (a.sr_pulse or a.mem_init or opts))   # --extend: the last pass's
-
-
-def cmd_faultsim(a) -> None:
-    from fabtest import pipeline, spec
-    w = _work(a.work)
-    s = spec.load(w)
-    run = _run(a, w, create=bool(a.configs_from))
-    pipeline.use_configs(run, None)
-    fs = s.cfg["faultsim"]
-    pick = lambda v, k: fs[k] if v is None else v   # noqa: E731
-    pipeline.faultsim(s, w, run, pick(a.sample, "sample"), pick(a.seed, "seed"), pick(a.chunk, "chunk"),
-                      pick(a.jobs, "jobs"), a.force, drop=a.drop)
-    print(pipeline.report(s, run), end="")
-
-
-def cmd_report(a) -> None:
-    from fabtest import pipeline, spec
-    w = _work(a.work)
-    print(pipeline.report(spec.load(w), _run(a, w)), end="")
-
-
 def _only(x):
     """--only: config indices, e.g. 0,1 or 0-3,8."""
     if not x:
@@ -216,243 +97,474 @@ def _only(x):
     return out
 
 
-def cmd_powerup(a) -> None:
-    from fabtest import pipeline, spec
-    w = _work(a.work)
+class _Old(argparse.Action):
+    """An option of fabtest 0.1: works, and says what it is called now."""
+
+    def __init__(self, option_strings, dest, new="", const=None, nargs=None, type=None, **kw):
+        self.new = new
+        super().__init__(option_strings, dest, nargs=nargs, const=const, type=type, default=argparse.SUPPRESS,
+                         help=argparse.SUPPRESS)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        warn(f"{option_string} is now {self.new} (the old spelling goes with fabtest 0.3)")
+        setattr(namespace, self.dest, self.const if self.nargs == 0 else values)
+
+
+def _work(p: str) -> Path:
+    """The work dir of a directory: a FABulous project (made by fabtest init when needed), a
+    work dir or a run."""
+    return Settings(start=p).work()
+
+
+def _jobs(a, st, s) -> int:
+    """-j, set_db jobs / $FABTEST_JOBS, else fabtest.toml [faultsim] jobs."""
+    return int(a.jobs or st.get("jobs") or s.cfg["faultsim"]["jobs"])
+
+
+def _opts(items) -> dict:
+    """--opt KEY[=VAL][,KEY[=VAL]...] (repeatable): {KEY: VAL}, VAL an int when it reads as
+    one, else the string; a bare KEY is 1."""
+    out = {}
+    for s in (x for item in items or () for x in item.split(",")):
+        k, eq, v = s.partition("=")
+        k = k.strip()
+        if not k:
+            raise Fail(f"fabtest: --opt {s}: KEY or KEY=VAL", 2)
+        if not eq:
+            out[k] = 1
+            continue
+        try:
+            out[k] = int(v)
+        except ValueError:
+            out[k] = v
+    return out
+
+
+def _run(a, st, w: Path, create: bool = False, writer: bool = False, new: bool = False) -> Path:
+    """The run of a command (settings.run_name); new: a run this command makes, named only by
+    -r / set_db run / $FABTEST_RUN (else a timestamp)."""
+    global _RUN
+    from fabtest import pipeline
+    if new:
+        name = st.session.get("run") or os.environ.get("FABTEST_RUN")
+        origin = "new" if not name else "named"
+    else:
+        name, origin = st.run_name(w, writer)
+    run = pipeline.run_dir(w, name, create)
+    _RUN = run
+    if getattr(a, "configs_from", None):
+        pipeline.use_configs(run, Path(a.configs_from))
+    print(f"fabtest: run {run} ({origin})")
+    return run
+
+
+def _report_data(text: str) -> dict:
+    """The numbers of a fabtest report text."""
+    parts = {}
+    for ln in text.splitlines():
+        m = re.match(r"\s+(\S.*?)\s+(\d+) (?:faults: |sampled:)\s+([\d.]+)%(?: \+- ([\d.]+))?", ln)
+        if m:
+            parts[m[1]] = {"faults": int(m[2]), "coverage": float(m[3]), **({"pm95": float(m[4])} if m[4] else {})}
+    m = re.search(r"(\d+) configs", text)
+    return {"coverage": parts.get("all", {}).get("coverage"), "configs": int(m[1]) if m else None, "parts": parts}
+
+
+def cmd_run(a, st):
+    global _RUN
+    from fabtest import pipeline
+    proj = st.found["project"]
+    if proj is None:
+        raise Fail(f"fabtest run: no FABulous project at or above {st.start} (fabric.csv): cd into one, "
+                   "or fabtest run PROJECT", 3)
+    suite = st.suite() or "default"
+    sample = a.sample if a.sample is not None else st.session.get("sample")
+    _RUN = pipeline.run_all(proj, suite, st.session.get("run") or os.environ.get("FABTEST_RUN"), a.total,
+                            None if sample is None else int(sample), a.jobs or (int(st.get("jobs")) if st.get("jobs") else None),
+                            not a.no_export, Path(a.work) if a.work else None, a.cfgtest, a.force, a.full_sim)
+    text = (_RUN / "report.txt").read_text()
+    return text, {"suite": suite, **_report_data(text)}
+
+
+def cmd_init(a, st):
+    from fabtest import project
+    proj = st.found["project"]
+    if proj is None:
+        raise Fail(f"fabtest init: no FABulous project at or above {st.start} (fabric.csv): cd into one, "
+                   "or fabtest init PROJECT", 3)
+    w = project.init(proj, Path(a.work) if a.work else None, a.force)
+    return "", {"project": str(proj), "work": str(w)}
+
+
+def cmd_info(a, st):
+    from fabtest import spec
+    w = st.work()
     s = spec.load(w)
-    print(pipeline.powerup(s, w, _run(a, w), a.sample, a.seed, a.max_u, _jobs(a, s)), end="")
+    L = [s.summary()]
+    for y, row in enumerate(s.grid):
+        L.append(f"  Y{y:2d} " + " ".join(f"{(t or '.'):>14s}" for t in row))
+    if a.bels:
+        from fabtest import bels as belreg
+        from fabtest.bels import std
+        kinds = belreg.classify(s)
+        count = Counter(t for _, t in s.tiles())
+        for typ in sorted(count):
+            k = kinds[typ]
+            L.append(f"  {typ:16s} x{count[typ]:<3d} kind {k['kind']}" + (f" ({k['why']})" if k["why"] else ""))
+            for (m, plug), n in sorted(Counter((m, pl) for _, m, pl in k["plugins"]).items()):
+                L.append(f"      {m:40s} x{n}  {plug}")
+        for m in s.d["top"]["macros"]:
+            plug = None if m["module"] in s.d.get("opaque", ()) else std.macro_for(m["module"])
+            L.append(f"  macro {m['module']} {m['inst']}: {plug.name if plug else 'opaque (X source)'}")
+    return "\n".join(L) + "\n", {"rows": s.rows, "cols": s.cols, "grid": s.grid,
+                                 "tiles": dict(Counter(t for _, t in s.tiles()))}
 
 
-def cmd_untestable(a) -> None:
-    from fabtest import pipeline, spec
-    w = _work(a.work)
+def cmd_synth(a, st):
+    from fabtest import spec, synth
+    w = st.work()
     s = spec.load(w)
-    print(pipeline.untestable(s, w, _run(a, w), _jobs(a, s)), end="")
+    synth.build(s, w, _jobs(a, st, s), a.force)
 
 
-def cmd_clockcheck(a) -> None:
+def cmd_route(a, st):
+    from fabtest import config, pipeline, spec
+    from fabtest.util import atomic_write_json
+    opts = _opts(a.opt)
+    w = st.work()
+    run = _run(a, st, w, create=True, writer=True) if a.extend else _run(a, st, w, create=True, new=True)
+    named = st.session.get("suite") or os.environ.get("FABTEST_SUITE")
+    given = bool(a.sr_pulse or a.mem_init or opts or named)
+    sr, mi = a.sr_pulse, a.mem_init
+    suite = None
+    if not a.extend or given:   # --extend alone: the options of the run's last pass
+        suite = st.suite(run) if a.extend else st.suite()
+    if suite:
+        base = config.suite(suite)["route"]
+        sr, mi, opts = sr or bool(base.get("sr_pulse")), mi or bool(base.get("mem_init")), {**base.get("opts", {}), **opts}
+        print(f"fabtest route: the options of suite {suite} ({st.origin['suite']})")
+        if not a.extend:
+            atomic_write_json(run / "suite.json", {"suite": suite})
+    pipeline.route(spec.load(w), run, a.configs, a.chains, a.extend, sr_pulse=sr, mem_init=mi, opts=opts,
+                   inherit=a.extend and not given)
+    if not a.extend and st.run_name(w)[0] != run.name:
+        print(f"fabtest route: new run {run.name}; `fabtest use {run.name}` makes it the current run")
+
+
+def cmd_sim(a, st):
     from fabtest import pipeline, spec
-    w = _work(a.work)
-    print(pipeline.clockcheck(spec.load(w), w, _run(a, w), a.states, a.configs, start=a.start), end="")
+    w = st.work()
+    s = spec.load(w)
+    run = _run(a, st, w, create=bool(a.configs_from), writer=True)
+    pipeline.use_configs(run, None)
+    fs = s.cfg["faultsim"]
+
+    def pick(v, k):
+        v = st.session.get(k) if v is None else v
+        return fs[k] if v is None else int(v)
+    pipeline.faultsim(s, w, run, pick(a.sample, "sample"), pick(a.seed, "seed"), pick(a.chunk, "chunk"),
+                      _jobs(a, st, s), a.force, drop=a.drop)
+    text = pipeline.report(s, run)
+    return text, _report_data(text)
 
 
-def cmd_compact(a) -> None:
+def cmd_report(a, st):
     from fabtest import pipeline, spec
-    w = _work(a.work)
+    w = st.work()
+    if a.topic == "x":
+        from fabtest.sim import xdiag
+        text, out = xdiag.xreport(spec.load(w), w, _run(a, st, w), _only(a.only), a.gates)
+        if a.output:
+            Path(a.output).write_text(json.dumps(out, indent=1))
+        return text, {"configs": out}
+    text = pipeline.report(spec.load(w), _run(a, st, w))
+    if a.output:
+        Path(a.output).write_text(text)
+    return text, _report_data(text)
+
+
+def cmd_check(a, st):
+    from fabtest import pipeline, spec
+    w = st.work()
+    s = spec.load(w)
+    if a.topic == "power":
+        return pipeline.powerup(s, w, _run(a, st, w), 400 if a.sample is None else a.sample,
+                                2 if a.seed is None else a.seed, a.max_u, _jobs(a, st, s))
+    if a.topic == "clock":
+        idx = _only(a.only) or list(range(8))
+        if idx != list(range(idx[0], idx[0] + len(idx))):
+            raise Fail(f"fabtest check clock: --only {a.only}: one range of configs, e.g. 0-7", 2)
+        return pipeline.clockcheck(s, w, _run(a, st, w), a.states, len(idx), start=idx[0])
+    from fabtest import export
+    cfg = Path(a.configs_from) if a.configs_from else pipeline.run_dir(w, st.run_name(w)[0]) / "configs.json"
+    ok = export.bitgen_check(s, w, cfg, _only(a.only) or [0, 1])
+    return f"fabtest check bitgen: {'pass' if ok else 'FAIL'}\n", {"pass": ok}, 0 if ok else 1
+
+
+def cmd_prove(a, st):
+    from fabtest import pipeline, spec
+    w = st.work()
+    s = spec.load(w)
+    return pipeline.untestable(s, w, _run(a, st, w, writer=True), _jobs(a, st, s))
+
+
+def cmd_compact(a, st):
+    from fabtest import pipeline, spec
+    w = st.work()
     s = spec.load(w)
     if a.by == "reverse":   # fabtest tail's reverse-order compaction
         from fabtest.patterns.config import tail
-        tail.reverse_compact(s, w, _run(a, w), a.to, _jobs(a, s))
-        return
+        tail.reverse_compact(s, w, _run(a, st, w), a.as_, _jobs(a, st, s))
+        return None
     opts = _opts(a.opt)
     if set(opts) - {"fgrade"}:
-        raise SystemExit(f"fabtest compact: --opt {', '.join(sorted(set(opts) - {'fgrade'}))}: only fgrade")
+        raise Fail(f"fabtest compact: --opt {', '.join(sorted(set(opts) - {'fgrade'}))}: only fgrade", 2)
     fg = bool(opts.get("fgrade"))
     if fg and a.by != "items":
-        raise SystemExit("fabtest compact: --opt fgrade needs --by items")
-    pipeline.compact(s, w, _run(a, w), a.target, a.configs, a.to, a.by, _jobs(a, s), fgrade=fg, force=a.force)
+        raise Fail("fabtest compact: --opt fgrade needs --by items", 2)
+    pipeline.compact(s, w, _run(a, st, w), a.target, a.keep, a.as_, a.by, _jobs(a, st, s), fgrade=fg, force=a.force)
 
 
-def cmd_xreport(a) -> None:
-    import json
-    from fabtest import spec
-    from fabtest.sim import xdiag
-    w = _work(a.work)
-    text, out = xdiag.xreport(spec.load(w), w, _run(a, w), _only(a.only), a.gates)
-    print(text, end="")
-    if a.json:
-        Path(a.json).write_text(json.dumps(out, indent=1))
+def _carry_suite(src: Path, dst) -> None:
+    """A run made from another keeps the suite it was routed with."""
+    if isinstance(dst, Path) and dst.is_dir() and (src / "suite.json").exists() and not (dst / "suite.json").exists():
+        (dst / "suite.json").write_text((src / "suite.json").read_text())
 
 
-def cmd_pack(a) -> None:
+def cmd_pack(a, st):
     from fabtest import pipeline, spec
     opts = _opts(a.opt)
-    w = _work(a.work)
+    w = st.work()
     s = spec.load(w)
-    pipeline.pack(s, w, _run(a, w), a.configs, a.to, a.time, a.types.split(",") if a.types else None, _jobs(a, s),
-                  a.solver, tuple(k for k in a.kinds.split(",") if k), opts=opts, weights=a.weights, order=a.order,
-                  force=a.force)
+    run = _run(a, st, w)
+    out = pipeline.pack(s, w, run, a.configs, a.as_, a.time, a.types.split(",") if a.types else None,
+                        _jobs(a, st, s), a.solver, tuple(k for k in a.kinds.split(",") if k), opts=opts,
+                        weights=a.weights, order=a.order, force=a.force)
+    _carry_suite(run, out.parent if isinstance(out, Path) and out.is_file() else out)
 
 
-def cmd_tail(a) -> None:
+def cmd_tail(a, st):
     from fabtest import spec
     from fabtest.patterns.config import tail
-    w = _work(a.work)
+    if a.total is None:
+        raise Fail("fabtest tail: --total N (configs in all) is needed", 2)
+    w = st.work()
     s = spec.load(w)
-    tail.tail(s, w, _run(a, w), a.to, a.round, a.mode, tuple(k for k in a.kinds.split(",") if k), a.pick,
-              _jobs(a, s), a.name, a.solver, a.time, a.weights, a.order, _opts(a.opt), a.max_targets)
+    run = _run(a, st, w)
+    out = tail.tail(s, w, run, a.total, a.round, a.mode, tuple(k for k in a.kinds.split(",") if k), a.pick,
+                    _jobs(a, st, s), a.as_, a.solver, a.time, a.weights, a.order, _opts(a.opt), a.max_targets)
+    _carry_suite(run, out.parent if isinstance(out, Path) and out.is_file() else out)
 
 
-def cmd_gaps(a) -> None:
+def cmd_gaps(a, st):
     from fabtest import spec
     from fabtest.sim import gaps
-    w = _work(a.work)
+    w = st.work()
     s = spec.load(w)
-    print(gaps.gaps(s, w, _run(a, w), _jobs(a, s), a.limit), end="")
+    return gaps.gaps(s, w, _run(a, st, w), _jobs(a, st, s), a.limit)
 
 
-def cmd_export(a) -> None:
+def cmd_export(a, st):
     from fabtest import export, pipeline, spec
-    w = _work(a.work)
-    run = _run(a, w, create=bool(a.configs_from))
+    w = st.work()
+    if a.topic == "stil":
+        from fabtest.export import stil
+        return stil.stil(spec.load(w), w, _run(a, st, w, writer=True), a.replay.split(",") if a.replay else None)
+    run = _run(a, st, w, create=bool(a.configs_from), writer=True)
     pipeline.use_configs(run, None)
     export.export(spec.load(w), w, run, _only(a.only), a.canonical, a.port_test, a.led)
+    return "", {"export": str(run / "export")}
 
 
-def cmd_cfgtest(a) -> None:
-    from fabtest import cfgtest, spec
-    w = _work(a.work)
+def cmd_cfgtest(a, st):
+    from fabtest import cfgtest, pipeline, spec
+    w = st.work()
     s = spec.load(w)
     if a.build_only:
         cfgtest.build(s, w, a.force)
-        return
+        return None
     if a.force:
         cfgtest.build(s, w, True)
-    from fabtest import pipeline
-    run = _run(a, w, create=bool(a.configs_from))
+    run = _run(a, st, w, create=bool(a.configs_from), writer=True)
     pipeline.use_configs(run, None)
+    text = ""
     if not (a.untestable and cfgtest.up_to_date(w, run, _only(a.only), a.led)):
-        print(cfgtest.run(s, w, run, _only(a.only), _jobs(a, s), a.led), end="")
+        text += cfgtest.run(s, w, run, _only(a.only), _jobs(a, st, s), a.led)
     if a.untestable:
-        print(cfgtest.untestable(s, w, run), end="")
+        text += cfgtest.untestable(s, w, run)
+    return text
 
 
-def cmd_doctor(a) -> None:
-    from fabtest import doctor
-    text, ok = doctor.doctor()
-    print(text, end="")
-    if not ok:
-        raise SystemExit(1)
-
-
-def cmd_status(a) -> None:
-    from fabtest import status
-    print(status.status(_work(a.work)), end="")
-
-
-def cmd_stil(a) -> None:
-    from fabtest import spec
-    from fabtest.export import stil
-    w = _work(a.work)
-    run = _run(a, w)
-    print(stil.stil(spec.load(w), w, run, a.replay.split(",") if a.replay else None), end="")
-
-
-def cmd_bitgen_check(a) -> None:
-    import sys
-    from fabtest import export, spec
-    w = _work(a.work)
-    from fabtest import pipeline
-    cfg = Path(a.configs_from) if a.configs_from else pipeline.run_dir(w, a.run) / "configs.json"
-    ok = export.bitgen_check(spec.load(w), w, cfg, _only(a.only) or [0, 1])
-    print(f"fabtest bitgen-check: {'pass' if ok else 'FAIL'}")
-    sys.exit(0 if ok else 1)
-
-
-def cmd_memtest(a) -> None:
+def cmd_memtest(a, st):
     from fabtest import memtest, spec
     if a.inject < 0:
-        raise SystemExit(f"fabtest memtest: --inject {a.inject}: a number of faults per type")
-    w = _work(a.work)
+        raise Fail(f"fabtest memtest: --inject {a.inject}: a number of faults per type", 2)
+    w = st.work()
     s = spec.load(w)
-    print(memtest.memtest(s, w, a.run, a.split, a.seed, a.inject, a.inject_seed, _jobs(a, s), a.force, a.ports), end="")
+    name = st.session.get("run") or os.environ.get("FABTEST_RUN")
+    return memtest.memtest(s, w, name, a.split, a.pnr_seed, a.inject, a.inject_seed, _jobs(a, st, s), a.force, a.ports)
 
 
-def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(prog="fabtest")
-    ap.add_argument("--version", action=_Version)
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("run", help="everything: init, synth, route, faultsim, report, export")
-    p.add_argument("project", help="FABulous project (with the generated fabric RTL)")
-    p.add_argument("--suite", default="default", help="suite name (src/fabtest/suites) or file")
-    p.add_argument("--run", help="run name (default: the suite name)")
-    p.add_argument("--configs", type=int, help="configs in all (default: the suite's)")
+def cmd_doctor(a, st):
+    from fabtest import doctor
+    rows = doctor.checks()
+    text, ok = doctor.doctor(rows)
+    data = {"ok": ok, "tools": [{"tool": n, "required": r, "version": v, "needed_by": need} for n, r, v, need in rows]}
+    return text, data, 0 if ok else 4
+
+
+def cmd_status(a, st):
+    from fabtest import paths, status
+    w = st.work()
+    cur, origin = st.run_name(w)
+    return status.status(w, cur, origin), {"project": str(st.found["project"] or ""), "results": str(paths.RESULTS / w.name),
+                                           "current": cur, "runs": [r.name for r in st.runs(w)]}
+
+
+def cmd_config(a, st):
+    try:
+        w = st.work()
+    except Fail:
+        w = None
+    rows = st.table(w)
+    n, v = max(len(r[0]) for r in rows), max(len(r[1]) for r in rows)
+    return "".join(f"{k:{n}}  {val:{v}}  ({o})\n" for k, val, o in rows), {k: {"value": val, "from": o} for k, val, o in rows}
+
+
+def cmd_use(a, st):
+    w = st.work()
+    if a.clear:
+        st.use(w, None)
+        return f"fabtest use: {w.name} has no current run now\n", {"current": None}
+    if a.args:
+        st.use(w, a.args[0])
+    name, origin = st.run_name(w)
+    return f"fabtest use: run {name or '-'} ({origin})\n", {"current": name, "from": origin}
+
+
+TOPICS = {"report": ("x",), "export": ("stil",), "check": ("power", "clock", "bitgen")}
+OLD = {   # command of fabtest 0.1: (command, topic) now
+    "untestable": ("prove", None), "powerup": ("check", "power"), "clockcheck": ("check", "clock"),
+    "bitgen-check": ("check", "bitgen"), "xreport": ("report", "x"), "stil": ("export", "stil")}
+CMDS = {"run": cmd_run, "init": cmd_init, "info": cmd_info, "synth": cmd_synth, "route": cmd_route, "sim": cmd_sim,
+        "faultsim": cmd_sim, "report": cmd_report, "check": cmd_check, "prove": cmd_prove, "compact": cmd_compact,
+        "pack": cmd_pack, "tail": cmd_tail, "gaps": cmd_gaps, "export": cmd_export, "cfgtest": cmd_cfgtest,
+        "memtest": cmd_memtest, "doctor": cmd_doctor, "status": cmd_status, "config": cmd_config, "use": cmd_use}
+
+
+def _common(p, top: bool = False, js: bool = True) -> None:
+    """The options every command takes, before or after the command word."""
+    d = None if top else argparse.SUPPRESS
+    p.add_argument("-C", "--dir", default=d, metavar="DIR",
+                   help="act as if started in DIR: a FABulous project, a work dir or a run")
+    p.add_argument("-r", "--run", default=d, metavar="NAME", help="the run the command works in")
+    p.add_argument("-j", "--jobs", type=int, default=d, metavar="N", help="threads / processes (default: fabtest.toml)")
+    p.add_argument("-q", "--quiet", action="store_true", default=False if top else d, help="no progress on stderr")
+    if js:
+        p.add_argument("--json", action="store_true", default=False if top else d, help="the result as JSON on stdout")
+
+
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="fabtest", allow_abbrev=False,
+                                 description="Configuration-only manufacturing test for FABulous eFPGA fabrics. "
+                                             "Run it inside a FABulous project (or -C DIR).",
+                                 epilog="fabtest COMMAND -h: the options of a command. fabtest config: the settings "
+                                        "in effect and where each comes from.")
+    ap.add_argument("-V", "--version", action=_Version)
+    ap.add_argument("-f", "--file", metavar="FILE", help="run a Tcl script of fabtest commands (fabtest shell)")
+    _common(ap, top=True)
+    sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
+
+    def add(name, help=None, aliases=(), js=True, **kw):
+        p = sub.add_parser(name, allow_abbrev=False, aliases=list(aliases), **({"help": help} if help else {}), **kw)
+        _common(p, js=js)
+        p.add_argument("args", nargs="*", help=argparse.SUPPRESS)
+        return p
+
+    def force(p, text):
+        p.add_argument("-f", "--force", action="store_true", help=text)
+
+    def from_(p, text="a stored config set: copied into the run"):
+        p.add_argument("--from", dest="configs_from", metavar="JSON", help=text)
+        p.add_argument("--configs-from", dest="configs_from", action=_Old, new="--from")
+
+    def opt(p, text):
+        p.add_argument("--opt", action="append", metavar="KEY[=VAL],...", help=text)
+
+    p = add("run", "everything: init, synth, route, sim, report, export",
+            usage="fabtest run [PROJECT] [options]")
+    p.add_argument("--suite", default=argparse.SUPPRESS,
+                   help="suite name (src/fabtest/suites) or file (default: [defaults] suite, else default)")
+    p.add_argument("--total", type=int, metavar="N", help="configs in all (default: the suite's)")
+    p.add_argument("--configs", dest="total", type=int, action=_Old, new="--total")
     p.add_argument("--sample", type=int, help="sampled faults, 0: every fault (default: fabtest.toml)")
-    p.add_argument("--jobs", type=int, help="threads (default: fabtest.toml)")
     p.add_argument("--no-export", action="store_true")
     p.add_argument("--cfgtest", action="store_true", help="also the configuration-logic test")
-    p.add_argument("--work", help="work dir (default: build/fabtest/<project>-<hash>)")
-    p.add_argument("--force", action="store_true",
-                   help="a run holding other configs or another fault sample: move them aside and redo")
+    p.add_argument("--work", help="work dir (default: <root>/build/fabtest/<project>-<hash>)")
+    force(p, "a run holding other configs or another fault sample: move them aside and redo")
     p.add_argument("--full-sim", action="store_true",
                    help="simulate every fault under every config (default: a fault is dropped once "
                         "detected; same coverage). For compact, and the best config order in export's plan")
-    p = sub.add_parser("init", help="copy and parse a FABulous project")
-    p.add_argument("project")
+    p = add("init", "copy and parse a FABulous project", usage="fabtest init [PROJECT] [options]")
     p.add_argument("--work")
-    p.add_argument("--force", action="store_true")
-    p = sub.add_parser("info", help="show what fabtest knows about a fabric")
-    p.add_argument("work")
+    force(p, "also when up to date")
+    p = add("info", "show what fabtest knows about a fabric")
     p.add_argument("--bels", action="store_true")
-    p = sub.add_parser("synth", help="gate-level netlist and fault list")
-    p.add_argument("work")
-    p.add_argument("--jobs", type=int, help="yosys processes (default: fabtest.toml)")
-    p.add_argument("--force", action="store_true", help="also when up to date")
-    p = sub.add_parser("route", help="routed test configs (LUT chain backbone)")
-    p.add_argument("work")
-    p.add_argument("--configs", type=int, default=24)
+    p = add("synth", "gate-level netlist and fault list")
+    force(p, "also when up to date")
+    p = add("route", "routed test configs (LUT chain backbone)")
+    p.add_argument("--configs", type=int, default=24, metavar="N", help="configs to route (default 24)")
     p.add_argument("--chains", type=int, help="chains per row (default 2; --extend: the last pass's)")
     p.add_argument("--extend", action="store_true",
-                   help="add configs to the run's configs.json (without --sr-pulse / --mem-init / --opt: "
-                        "the options of its last pass)")
+                   help="add configs to the run's configs.json (without --sr-pulse / --mem-init / --opt / "
+                        "--suite: the options of its last pass)")
+    p.add_argument("--suite", default=argparse.SUPPRESS,
+                   help="the route options of a suite ([opts], sr_pulse, mem_init), --opt on top of them "
+                        "(default: [defaults] suite; --extend: the suite the run was routed with)")
     p.add_argument("--sr-pulse", action="store_true",
                    help="LUT flops' SR from a pad, 1 in the first vector only (rotated pad, reset tree)")
     p.add_argument("--mem-init", action="store_true",
                    help="with the SR pulse: BlockRAM words written in the first 8 vectors, the pulse after them")
-    p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
-                   help="experiment option (repeatable; fab_router.OPTS), e.g. idx0=1152 (bias offset), cutfix")
-    p.add_argument("--run", help="run name (default: a new timestamped run)")
-    p = sub.add_parser("faultsim", help="sampled fault simulation, resumable in chunks")
-    p.add_argument("work")
+    opt(p, "experiment options (repeatable; fab_router.OPTS), e.g. idx0=1152,cutfix")
+    p = add("sim", "sampled fault simulation, resumable in chunks", aliases=("faultsim",))
     p.add_argument("--sample", type=int, help="0: every fault (default: fabtest.toml, 2000)")
-    p.add_argument("--seed", type=int)
+    p.add_argument("-s", "--seed", type=int, help="seed of the fault sample (default: fabtest.toml)")
     p.add_argument("--chunk", type=int)
-    p.add_argument("--jobs", type=int)
-    p.add_argument("--configs-from", help="a stored config set: copied into the run")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--force", action="store_true",
-                   help="the run holds another sample: move it to faultsim/stale/ and simulate this one")
+    from_(p)
+    force(p, "the run holds another sample: move it to faultsim/stale/ and simulate this one")
     p.add_argument("--drop", action="store_true",
                    help="fault dropping: configs in order, each only on the faults no earlier config "
                         "detects (- in the chunks; faultsim/curve.json)")
-    p = sub.add_parser("report", help="coverage from the fault simulation results")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p = sub.add_parser("powerup", help="power-up check of the X-only faults of a run")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--sample", type=int, default=400)
-    p.add_argument("--seed", type=int, default=2)
-    p.add_argument("--max-u", type=int, default=10, help="largest undecided set enumerated")
-    p.add_argument("--jobs", type=int, help="threads (default: fabtest.toml)")
-    p = sub.add_parser("untestable", help="SAT proof of the undetected faults that no test can detect")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
-    p = sub.add_parser("clockcheck", help="clock-network faults under random power-up states")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--states", type=int, default=4, help="random power-up states per fault")
-    p.add_argument("--configs", type=int, default=8, help="N of the run's configs (default: the first 8)")
-    p.add_argument("--from", dest="start", type=int, default=0, help="the first config index (default 0)")
-    p = sub.add_parser("compact", help="fewer configs: greedy set cover of the fault simulation")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--target", type=float, help="percent of what all configs detect (default 100)")
-    p.add_argument("--configs", type=int, help="keep the N best configs instead")
-    p.add_argument("--to", help="name of the new run (default: <run>_c<N>)")
+    p = add("report", "coverage from the fault simulation results; report x: X per pad output and vector",
+            usage="fabtest report [x] [options]")
+    p.add_argument("-o", "--output", metavar="FILE", help="also write the report (x: the per-config entries, JSON)")
+    p.add_argument("--only", help="x: config indices, e.g. 0,1 or 0-3")
+    p.add_argument("--gates", action="store_true", help="x: also the gate-level fault-free run (model pessimism)")
+    p = add("check", "power: power-up check of the X-only faults; clock: clock-network faults under random "
+                     "power-up states; bitgen: canonical .bin = FABulous bit_gen of the FASM",
+            usage="fabtest check {power,clock,bitgen} [options]")
+    p.add_argument("--sample", type=int, help="power: sampled X-only faults (default 400)")
+    p.add_argument("-s", "--seed", type=int, help="power: seed of that sample (default 2)")
+    p.add_argument("--max-u", type=int, default=10, help="power: largest undecided set enumerated")
+    p.add_argument("--states", type=int, default=4, help="clock: random power-up states per fault")
+    p.add_argument("--only", help="clock: a range of configs (default 0-7); bitgen: config indices (default 0,1)")
+    from_(p, "bitgen: a config JSON (default: the run's configs)")
+    p = add("prove", "SAT proof of the undetected faults that no test can detect")
+    p = add("compact", "fewer configs: greedy set cover of the fault simulation")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--target", type=float, help="percent of what all configs detect (default 100)")
+    g.add_argument("--keep", type=int, metavar="N", help="keep the N best configs instead")
+    g.add_argument("--configs", dest="keep", type=int, action=_Old, new="--keep")
+    p.add_argument("--as", dest="as_", metavar="NAME", help="name of the new run (default: <run>_c<N>)")
+    p.add_argument("--to", dest="as_", action=_Old, new="--as")
     p.add_argument("--by", choices=("faults", "items", "reverse"), default="faults",
                    help="cover the run's fault simulation, or the router items of every config; reverse: "
                         "simulate the configs last to first with dropping, keep those with a first detection")
-    p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
-                   help="fgrade=1 (with --by items): the items of the route --opt fgrade grade")
-    p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
-    p.add_argument("--force", action="store_true", help="replace an earlier compaction of the run")
-    p = sub.add_parser("pack", help="more configs for the undetected faults: fault-targeted bin packing")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--configs", type=int, default=8, help="configs to add")
-    p.add_argument("--to", help="name of the new run (default: <run>_p<N>)")
+    opt(p, "fgrade=1 (with --by items): the items of the route --opt fgrade grade")
+    force(p, "replace an earlier compaction of the run")
+    p = add("pack", "more configs for the undetected faults: fault-targeted bin packing")
+    p.add_argument("--configs", type=int, default=8, metavar="N", help="configs to add (default 8)")
+    p.add_argument("--as", dest="as_", metavar="NAME", help="name of the new run (default: <run>_p<N>)")
+    p.add_argument("--to", dest="as_", action=_Old, new="--as")
     p.add_argument("--types", help="only faults of these tile types, e.g. LUT4AB,DSP_top,DSP_bot")
     p.add_argument("--solver", choices=("cpsat", "greedy", "hint"), default="cpsat",
                    help="bin packing: CP-SAT (OR-Tools; greedy when not installed), greedy first fit, or "
@@ -465,111 +577,160 @@ def main(argv=None) -> None:
     p.add_argument("--kinds", default="mux",
                    help="target kinds: mux (switch-matrix codes), carry (LUTs with I0 from Ci), "
                         "ensr (non-constant EN / SR of the LUT flops), e.g. mux,carry,ensr")
-    p.add_argument("--opt", action="append", metavar="KEY[=VAL]",
-                   help="experiment option (repeatable; fab_router.OPTS), as fabtest route --opt")
-    p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
-    p.add_argument("--force", action="store_true", help="replace an earlier packing of the run")
-    p = sub.add_parser("tail", help="more configs in rounds, each simulated with dropping before the next")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run); its fault simulation in drop mode")
-    p.add_argument("--to", type=int, required=True, help="configs in all")
+    opt(p, "experiment options, as fabtest route --opt, over those of the run's last pass")
+    force(p, "replace an earlier packing of the run")
+    p = add("tail", "more configs in rounds, each simulated with dropping before the next")
+    p.add_argument("--total", type=int, metavar="N", help="configs in all (needed)")
+    p.add_argument("--to", dest="total", type=int, action=_Old, new="--total")
     p.add_argument("--round", type=int, default=8, help="configs per round")
     p.add_argument("--mode", choices=("router", "pack", "auto"), default="router")
     p.add_argument("--kinds", default="mux,carry,ensr", help="pack target kinds")
     p.add_argument("--pick", type=int, default=1, help="candidate rounds per round (bias offsets 1152 apart); "
                                                        "the one detecting most sampled faults is kept")
-    p.add_argument("--name", help="the new run (default: <run>_<mode><to>)")
+    p.add_argument("--as", dest="as_", metavar="NAME", help="the new run (default: <run>_<mode><total>)")
+    p.add_argument("--name", dest="as_", action=_Old, new="--as")
     p.add_argument("--solver", choices=("cpsat", "greedy", "hint"), default="greedy")
     p.add_argument("--time", type=float, default=120, help="CP-SAT time limit per round, seconds")
     p.add_argument("--order", choices=("weight", "rarity"), default="weight")
     p.add_argument("--weights", help="a fabtest gaps JSON for pack's fault weights")
     p.add_argument("--max-targets", type=int, default=1000, help="pack target codes per round")
-    p.add_argument("--opt", action="append", metavar="KEY[=VAL]", help="as fabtest route --opt (e.g. reopen=2)")
-    p.add_argument("--jobs", type=int, help="threads / processes (default: fabtest.toml)")
-    p = sub.add_parser("gaps", help="why the undetected faults are missed: fault dictionary and classes")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--jobs", type=int, help="processes (default: fabtest.toml)")
+    opt(p, "as fabtest route --opt (e.g. reopen=2)")
+    p = add("gaps", "why the undetected faults are missed: fault dictionary and classes")
     p.add_argument("--limit", type=int, help="only the first N undetected faults (a smoke)")
-    p = sub.add_parser("export", help="bitstreams, vectors, Icarus testbench, plan, manifest")
-    p.add_argument("work")
-    p.add_argument("--configs-from", help="a stored config set: copied into the run")
-    p.add_argument("--run", help="run name (default: the latest run)")
+    p = add("export", "bitstreams, vectors, Icarus testbench, plan, manifest; export stil: the export as an "
+                      "IEEE 1450 STIL test program", usage="fabtest export [stil] [options]")
+    from_(p)
     p.add_argument("--only", help="config indices, e.g. 0,1 or 0-3")
     p.add_argument("--canonical", action="store_true", help="frames 0..F-1 (bit_gen order)")
     p.add_argument("--port-test", action="store_true", help="also the configuration-port test (bitbang, UART)")
     p.add_argument("--led", action="store_true", help="with --port-test: also the checksum and status LED test")
-    p = sub.add_parser("cfgtest", help="configuration logic (ConfigFSM, frame registers, UART, bitbang)")
-    p.add_argument("work")
-    p.add_argument("--configs-from", help="a stored config set: copied into the run")
-    p.add_argument("--run", help="run name (default: the latest run)")
+    p.add_argument("--replay", help="stil: patterns to replay from the STIL file on the fabric RTL, e.g. FF00,FF01")
+    p = add("cfgtest", "configuration logic (ConfigFSM, frame registers, UART, bitbang)")
+    from_(p)
     p.add_argument("--only", help="the configs loaded (default: the first two kept)")
-    p.add_argument("--jobs", type=int)
     p.add_argument("--build-only", action="store_true", help="the netlist and fault list only")
-    p.add_argument("--force", action="store_true", help="rebuild the netlist")
+    force(p, "rebuild the netlist")
     p.add_argument("--led", action="store_true",
                    help="also the checksum and status LED (about 4.2 million clocks more)")
     p.add_argument("--untestable", action="store_true",
                    help="SAT proof of the missed faults (after the run; a run up to date is kept)")
-    p = sub.add_parser("doctor", help="are the tools there that the steps need")
-    p = sub.add_parser("status", help="what a work dir holds and the latest results of its runs")
-    p.add_argument("work")
-    p = sub.add_parser("stil", help="the export as an IEEE 1450 STIL test program")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--replay", help="patterns to replay from the STIL file on the fabric RTL, e.g. FF00,FF01")
-    p = sub.add_parser("bitgen-check", help="canonical .bin = FABulous bit_gen of the FASM")
-    p.add_argument("work")
-    p.add_argument("--configs-from", help="a config JSON (default: the run's configs)")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--only", help="config indices (default 0,1)")
-    p = sub.add_parser("xreport", help="X per pad output and vector of each config, and its source nets")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: the latest run)")
-    p.add_argument("--only", help="config indices, e.g. 0,1 or 0-3")
-    p.add_argument("--gates", action="store_true", help="also the gate-level fault-free run (model pessimism)")
-    p.add_argument("--json", help="write the per-config entries to this file")
-    p = sub.add_parser("memtest", help="BlockRAM test: a soft memory BIST in the fabric (autoMBIST, nextpnr)")
-    p.add_argument("work")
-    p.add_argument("--run", help="run name (default: memtest, or memtest_split)")
+    p = add("memtest", "BlockRAM test: a soft memory BIST in the fabric (autoMBIST, nextpnr); "
+                       "-r: its run (default memtest, or memtest_split)")
     p.add_argument("--split", action="store_true", help="one config per data pattern instead of one for all five")
-    p.add_argument("--seed", type=int, default=1, help="nextpnr's placement seed")
+    p.add_argument("--pnr-seed", type=int, default=1, help="nextpnr's placement seed")
+    p.add_argument("--seed", dest="pnr_seed", type=int, action=_Old, new="--pnr-seed")
     p.add_argument("--inject", type=int, default=0, metavar="N",
                    help="then N random storage faults per type, simulated on the BlockRAM RTL")
     p.add_argument("--inject-seed", type=int, default=1)
     p.add_argument("--ports", action="store_true",
                    help="then every stuck-at fault of the BlockRAMs' port logic, simulated on gates (needs fabtest synth)")
-    p.add_argument("--jobs", type=int, help="fault simulations at a time (default: fabtest.toml)")
-    p.add_argument("--force", action="store_true", help="build again (the earlier build moves to stale/)")
-    a = ap.parse_args(argv)
-    cmds = {   # one line per command
-        "run": cmd_run,
-        "init": cmd_init,
-        "info": cmd_info,
-        "synth": cmd_synth,
-        "route": cmd_route,
-        "faultsim": cmd_faultsim,
-        "report": cmd_report,
-        "powerup": cmd_powerup,
-        "untestable": cmd_untestable,
-        "compact": cmd_compact,
-        "pack": cmd_pack,
-        "clockcheck": cmd_clockcheck,
-        "export": cmd_export,
-        "cfgtest": cmd_cfgtest,
-        "doctor": cmd_doctor,
-        "status": cmd_status,
-        "stil": cmd_stil,
-        "bitgen-check": cmd_bitgen_check,
-        "xreport": cmd_xreport,
-        "gaps": cmd_gaps,
-        "tail": cmd_tail,
-        "memtest": cmd_memtest,
-    }
-    import sys
-    import time
-    t0, err = time.time(), None
+    force(p, "build again (the earlier build moves to stale/)")
+    add("doctor", "are the tools there that the steps need")
+    add("status", "what a work dir holds and the latest results of its runs")
+    add("config", "the settings in effect and where each comes from")
+    p = add("use", "make NAME the fabric's current run (no NAME: show it)", usage="fabtest use [NAME | --clear]")
+    p.add_argument("--clear", action="store_true", help="no current run")
+    p = add("shell", "Tcl session shell: the commands above, set_db / get_db for the session's settings")
+    p.add_argument("-f", "--file", metavar="FILE", help="run this script first")
+    p.add_argument("-i", "--interactive", action="store_true", help="with -f: stay at the prompt after the script")
+    # the commands of fabtest 0.1: not listed, they say what replaces them
+    add("untestable")
+    p = add("powerup")
+    p.add_argument("--sample", type=int)
+    p.add_argument("--seed", type=int)
+    p.add_argument("--max-u", type=int, default=10)
+    p = add("clockcheck")
+    p.add_argument("--states", type=int, default=4)
+    p.add_argument("--configs", type=int, default=8)
+    p.add_argument("--from", dest="start", type=int, default=0)
+    p = add("bitgen-check")
+    p.add_argument("--configs-from")
+    p.add_argument("--only")
+    p = add("xreport", js=False)
+    p.add_argument("--only")
+    p.add_argument("--gates", action="store_true")
+    p.add_argument("--json", dest="output")
+    p = add("stil")
+    p.add_argument("--replay")
+    return ap
+
+
+def _legacy(a) -> None:
+    """A command of fabtest 0.1 as the one that replaced it."""
+    new, topic = OLD[a.cmd]
+    warn(f"'{a.cmd}' is now '{new}{' ' + topic if topic else ''}' (the old name goes with fabtest 0.3)")
+    if a.cmd == "clockcheck":
+        a.only = f"{a.start}-{a.start + a.configs - 1}"
+    if a.cmd == "xreport":
+        a.json = False
+    for k, v in (("only", None), ("configs_from", None), ("sample", None), ("seed", None), ("max_u", 10),
+                 ("states", 4), ("gates", False), ("output", None), ("replay", None)):
+        if not hasattr(a, k):
+            setattr(a, k, v)
+    a.cmd, a.topic = new, topic
+
+
+@contextlib.contextmanager
+def _progress(quiet: bool):
+    """Everything a step prints (and the tools it starts) goes to stderr, or nowhere: stdout
+    is the result's."""
+    sys.stdout.flush()
+    keep = os.dup(1)
+    null = os.open(os.devnull, os.O_WRONLY) if quiet else None
+    os.dup2(2 if null is None else null, 1)
     try:
-        cmds[a.cmd](a)
+        yield
+    finally:
+        sys.stdout.flush()
+        os.dup2(keep, 1)
+        os.close(keep)
+        if null is not None:
+            os.close(null)
+
+
+def execute(argv: list[str], session: dict | None = None) -> tuple[dict, int]:
+    """One command: (its result as a dict, exit status). The result text (or, with --json,
+    the dict) goes to stdout. session: settings of a session shell, under the flags."""
+    global _RUN
+    import time
+    ap = parser()
+    a = ap.parse_args(argv)
+    if a.cmd is None:
+        if not a.file:
+            ap.error("a command is needed (fabtest -h)")
+        a.cmd, a.interactive, a.args = "shell", False, []
+    topic = None
+    if a.cmd in OLD:
+        _legacy(a)
+        topic = a.topic
+    args = list(a.args)
+    if a.cmd in TOPICS and topic is None and args and args[0] in TOPICS[a.cmd]:
+        topic = args.pop(0)
+    start = a.dir
+    if a.cmd != "use" and args and (a.cmd in ("run", "init") or Path(args[0]).is_dir()):
+        if a.cmd not in ("run", "init"):
+            warn(f"the directory argument ({args[0]}) is not needed any more: cd into the project, a work dir "
+                 "or a run, or pass -C DIR (the argument goes with fabtest 0.3)")
+        start = args.pop(0)
+    if a.cmd == "check" and topic is None:
+        ap.error("check: one of power, clock, bitgen")
+    if args and a.cmd != "use" or len(args) > 1:
+        ap.error(f"{a.cmd}: unexpected argument {args[0]}")
+    a.topic, a.args = topic, args
+    ses = dict(session or {})
+    for k in ("run", "suite"):
+        if getattr(a, k, None):
+            ses[k] = getattr(a, k)
+    quiet = a.quiet or bool(ses.get("quiet"))
+    if a.cmd == "shell":   # its commands come back through execute
+        ses.update({k: v for k, v in (("project", start), ("jobs", a.jobs), ("quiet", quiet or None)) if v})
+        from fabtest import shell
+        return {"command": "shell"}, shell.run(a.file, ses, interactive=a.file is None or a.interactive)
+    _RUN, t0, err, out = None, time.time(), None, None
+    try:
+        with _progress(quiet):
+            st = Settings(ses, start)
+            out = CMDS[a.cmd](a, st)
     except SystemExit as e:
         err = None if e.code in (None, 0) else str(e.code)[:300]
         raise
@@ -578,4 +739,23 @@ def main(argv=None) -> None:
         raise
     finally:
         if _RUN is not None:
-            _record(_RUN, list(argv if argv is not None else sys.argv[1:]), t0, err)
+            _record(_RUN, list(argv), t0, err)
+    out = out if isinstance(out, tuple) else (out, None)
+    text, data, status = out if len(out) == 3 else (*out, 0)
+    data = {"command": a.cmd + (f" {topic}" if topic else ""), **({"run": str(_RUN)} if _RUN is not None else {}),
+            **(data or {})}
+    if a.json:
+        print(json.dumps(data, indent=1))
+    elif text:
+        print(text, end="")
+    sys.stdout.flush()
+    return data, status
+
+
+def main(argv=None) -> None:
+    try:
+        _, status = execute(list(sys.argv[1:] if argv is None else argv))
+    except Fail as e:
+        print(e.code, file=sys.stderr)
+        sys.exit(e.status)
+    sys.exit(status)

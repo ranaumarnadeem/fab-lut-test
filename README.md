@@ -10,7 +10,8 @@ and the expected outputs for a tester, and measures their stuck-at fault coverag
 gate-level netlist of the whole fabric.
 
 ```bash
-scripts/fabtest run /path/to/fabulous_project      # init, synth, route, faultsim, report, export
+cd /path/to/fabulous_project
+fabtest run      # init, synth, route, sim, report, export
 ```
 
 Each config routes signals from the input pads through the switch matrices, LUTs and BELs
@@ -99,26 +100,21 @@ option is off by default except two that are on when the route has an SR pulse
 
 The recipe: 24 router configs, a pack tail to 48, the router extension to 88, then 8 more
 with the EN and W_IO options of the last two rows. In one
-command: `fabtest run <project> --suite recommended` (see Running). Step by step:
+command: `fabtest run --suite recommended` (see Running). Step by step, in the FABulous
+project (the suite file holds the options of the table, so no command repeats them):
 
 ```bash
-W=build/fabtest/<fabric>
-S="--sr-pulse --mem-init --opt chainvar=31 --opt jitter=5 --opt novel=40 --opt novelf=1 --opt meminit=3"
-S="$S --opt rffix=1 --opt rfinit=2 --opt en=4 --opt enoff=2 --opt carry=4 --opt enfix=1"
-S="$S --opt carrylate=2 --opt fgrade=1 --opt rfproto=1 --opt brproto=1 --opt m8=4 --opt m8off=1"
-S="$S --opt passreg=4 --opt passoff=2 --opt passkind=3 --opt dspmode=4 --opt dspoff=3 --opt dspbits=63"
-S="$S --opt carrytop=1 --opt xpulse=1"
-scripts/fabtest route $W --run s --configs 24 $S
-scripts/fabtest faultsim $W --run s --drop --sample 10000
-scripts/fabtest tail $W --run s --to 48 --mode pack --round 8 --kinds mux,carry --solver greedy --name h
-scripts/fabtest route $W --run h --extend --configs 40 $S     # 40 more: 88 configs
-scripts/fabtest route $W --run h --extend --configs 8 $S --opt en=1 --opt enoff=0 \
-    --opt enpads=8 --opt enrot=1 --opt wioreg=1                # 8 more: 96 configs
-scripts/fabtest faultsim $W --run h --drop --sample 10000     # only the new configs are simulated
+fabtest route -r s --suite recommended                # 24 configs
+fabtest sim -r s --drop --sample 10000
+fabtest tail -r s --total 48 --mode pack --kinds mux,carry --as h
+fabtest use h                                         # h is the run of the commands below
+fabtest route --extend --configs 40 --suite recommended    # 40 more: 88 configs
+fabtest route --extend --configs 8 --opt en=1,enoff=0,enpads=8,enrot=1,wioreg=1   # 8 more: 96 configs
+fabtest sim --drop --sample 10000                     # only the new configs are simulated
 ```
 
 On the demo the commands take about half an hour; `fabtest run` about an hour, half of it
-the report's fault simulation. `fabtest run` and `faultsim --drop` simulate the configs in order,
+the report's fault simulation. `fabtest run` and `sim --drop` simulate the configs in order,
 each on the faults no earlier config detects, and write the coverage after every config to
 `faultsim/curve.json`. `fabtest run --full-sim` simulates every fault under every config: the same
 coverage, needed for `compact` by faults and for the best config order in the export's plan. 96 configs and 64 vectors are the recommended budget: 256 configs add
@@ -161,9 +157,9 @@ bitstreams, vectors and report, and never part of the coverage above.
 
 ```bash
 export OSS_CAD_SUITE=/path/to/oss-cad-suite             # nextpnr-generic and yosys
-scripts/fabtest memtest build/fabtest/<fabric>          # -> results/<fabric>/memtest/
-scripts/fabtest memtest build/fabtest/<fabric> --inject 300   # + random storage faults per type
-scripts/fabtest memtest build/fabtest/<fabric> --ports        # + every port logic fault (2 minutes)
+fabtest memtest                # -> results/<fabric>/memtest/
+fabtest memtest --inject 300   # + random storage faults per type
+fabtest memtest --ports        # + every port logic fault (2 minutes)
 results/<fabric>/memtest/export/tb/run_icarus.sh        # replay on the fabric RTL (demo: about 2 hours)
 ```
 
@@ -266,28 +262,30 @@ Tested on Ubuntu 24.04 (Linux or WSL).
   it pack falls back to greedy first fit and says so
 
 `scripts/env.sh` sets the tool paths (default: a FABulous venv in `../ext`) and puts `src/`
-on `PYTHONPATH`; `scripts/fabtest` runs the command line from the checkout. Packaging (Nix
-is the likely route) will live in `package/`.
+on `PYTHONPATH`; `scripts/fabtest` runs the command line from the checkout (`pip install -e .`
+gives a plain `fabtest`, as the examples below write it). Packaging (Nix is the likely route)
+will live in `package/`.
 
 ```bash
 . scripts/env.sh
-scripts/fabtest doctor        # which tools are there, and which steps a missing one stops
+fabtest doctor        # which tools are there, and which steps a missing one stops
 ```
 
 ## Running
 
-One command, from a FABulous project with the generated fabric RTL to the test program:
+One command, in a FABulous project with the generated fabric RTL, to the test program:
 
 ```bash
-scripts/fabtest run /path/to/fabulous_project --suite recommended   # -> results/<fabric>/recommended/
+cd /path/to/fabulous_project
+fabtest run --suite recommended   # -> results/<fabric>/recommended/
 ```
 
 It does init, synth, route (the suite's passes), faultsim, report and export (and with
 `--cfgtest` the configuration-logic test), each step
 skipped when its inputs did not change: a second run, or one after a crash, only does what
 is left (faultsim resumes per chunk, routing from its last checkpoint, a tail step by its
-rounds). `--configs N` cuts the suite to N configs, `--sample N` sets the sampled faults
-(0: every fault), `--run NAME` the run directory.
+rounds). `--total N` cuts the suite to N configs, `--sample N` sets the sampled faults
+(0: every fault), `-r NAME` the run directory.
 
 Nothing a step made is deleted on its own:
 
@@ -361,35 +359,117 @@ opaque = []             # BEL or macro modules modelled as X sources (not tested
 random = 54             # random vectors per config (cheap: ~1 clock each)
 ```
 
-The steps one by one:
+The steps one by one, in the FABulous project (any directory below it, its work dir or a run
+directory works too; from elsewhere `-C DIR`):
 
 ```bash
-scripts/fabtest init /path/to/fabulous_project          # copy + parse -> build/fabtest/<fabric>
-scripts/fabtest status build/fabtest/<fabric>           # what is built, the latest results of each run
-scripts/fabtest info build/fabtest/<fabric> --bels      # tiles, BELs and the plugin of each
-scripts/fabtest synth build/fabtest/<fabric>            # gate-level netlist and fault list
-scripts/fabtest route build/fabtest/<fabric> --run r1 --configs 24
-scripts/fabtest faultsim build/fabtest/<fabric> --run r1 --sample 2000
-scripts/fabtest powerup build/fabtest/<fabric> --run r1 --sample 400
-scripts/fabtest untestable build/fabtest/<fabric> --run r1   # SAT: undetected faults no test detects
-scripts/fabtest compact build/fabtest/<fabric> --run r1 --target 99 --by items   # fewest configs
-scripts/fabtest pack build/fabtest/<fabric> --run r1 --configs 8   # configs for the undetected faults
-scripts/fabtest pack build/fabtest/<fabric> --run r1 --configs 8 --kinds mux,carry,ensr   # also LUT carry, EN / SR
-scripts/fabtest clockcheck build/fabtest/<fabric> --run r1   # clock network, random power-up states (--from N: configs from N)
-scripts/fabtest export build/fabtest/<fabric> --run r1  # bitstreams, vectors, testbench, plan
-results/<fabric>/r1/export/tb/run_icarus.sh             # replay on the generated RTL
-scripts/fabtest cfgtest build/fabtest/<fabric> --run r1 # configuration logic, every fault (--led, --untestable)
-scripts/fabtest export build/fabtest/<fabric> --run r1 --port-test   # + the config-port test (--led: + LED)
-scripts/fabtest stil build/fabtest/<fabric> --run r1 --replay FF00,FF01   # the export as STIL (IEEE 1450)
-scripts/fabtest bitgen-check build/fabtest/<fabric> --run r1 --only 0,1,2,3
-scripts/fabtest memtest build/fabtest/<fabric>          # BlockRAM storage and port logic (see Memory test)
+fabtest init                   # copy + parse -> build/fabtest/<fabric>
+fabtest status                 # what is built, the latest results of each run, the current run
+fabtest info --bels            # tiles, BELs and the plugin of each
+fabtest synth                  # gate-level netlist and fault list
+fabtest route -r r1            # 24 configs into the new run r1 (--configs N)
+fabtest use r1                 # r1 is the run of the commands below (or -r r1 on each)
+fabtest sim --sample 2000      # fault simulation (also: fabtest faultsim)
+fabtest report                 # the coverage again; report x: X per pad output and vector
+fabtest check power            # power-up check of the X-only faults
+fabtest prove                  # SAT: undetected faults no test detects
+fabtest compact --target 99 --by items   # fewest configs (--keep N: the N best; --as NAME: the new run)
+fabtest pack                   # 8 configs for the undetected faults (--configs N)
+fabtest pack --kinds mux,carry,ensr      # also LUT carry, EN / SR
+fabtest check clock            # clock network, random power-up states (--only 8-15: those configs)
+fabtest export                 # bitstreams, vectors, testbench, plan
+results/<fabric>/r1/export/tb/run_icarus.sh   # replay on the generated RTL
+fabtest cfgtest                # configuration logic, every fault (--led, --untestable)
+fabtest export --port-test     # + the config-port test (--led: + LED)
+fabtest export stil --replay FF00,FF01   # the export as STIL (IEEE 1450)
+fabtest check bitgen --only 0-3
+fabtest memtest                # BlockRAM storage and port logic (see Memory test)
 ```
 
-`scripts/run_demo.sh` does init, synth, faultsim, export and the Icarus replay on the demo
+`scripts/run_demo.sh` does init, synth, sim, export and the Icarus replay on the demo
 fabric with a stored config set. Every run writes its own directory `results/<fabric>/<run>/`
 (`configs.json`, `faultsim/`, `report.txt`, `export/`, and `run.json`: every command run on it,
-with its start, duration, result and versions); `faultsim` and `export` take
-`--configs-from JSON` to start a run from a stored config set. `results/` is local.
+with its start, duration, result and versions); `sim` and `export` take `--from JSON` to start
+a run from a stored config set. `results/` is local.
+
+Every command takes `-C DIR`, `-r NAME` (the run), `-j N` (jobs), `-q` (no progress) and
+`--json`, before or after the command word. The result (a report, a status) goes to stdout,
+progress to stderr; `--json` prints the result as JSON (`fabtest report --json`: the coverage
+per part). Exit status: 0, 1 a failed step, 2 usage, 3 a precondition (no project here, no
+such run), 4 a missing tool.
+
+### Set once
+
+`fabtest config` prints every setting in effect and where it comes from. Highest first: a
+flag, a `FABTEST_*` environment variable, the project's `fabtest.toml`, the user file
+`~/.config/fabtest/config.toml`, the default.
+
+```toml
+# ~/.config/fabtest/config.toml
+[paths]
+root = "~/runs/myfabric"     # work dirs in <root>/build/fabtest, runs in <root>/results
+                             # (default: the checkout; also $FABTEST_ROOT)
+[defaults]
+suite = "recommended"        # fabtest run and fabtest route without --suite (also $FABTEST_SUITE)
+[tools]
+fabulous_python = ""         # a Python with FABulous; also bit_gen, autombist, yosys
+```
+
+The user file also takes the sections of `fabtest.toml` (`[faultsim]`, `[vectors]`, ...), and a
+project's `fabtest.toml` takes `[paths]` and `[defaults]`. The integer and string keys have an
+environment form `FABTEST_<SECTION>_<KEY>` (`FABTEST_FAULTSIM_SAMPLE=10000`).
+
+The run of a command, first match: `-r NAME`, `$FABTEST_RUN`, the run directory the command is
+started in, the fabric's current run (`fabtest use NAME`; `fabtest use --clear`), the fabric's
+only run, the run whose configs changed last. Every command prints the run it took and why; one
+that writes into a run says so when it had to take the last one. `route` without `--extend`
+always makes a new run (named by `-r`, else by the time). A run made by `route --suite` keeps
+its suite: `route --extend --opt KEY=VAL` on it means the suite's options with that change.
+
+### Session shell
+
+`fabtest shell` is a Tcl prompt and `fabtest -f flow.tcl` runs a script (Tcl is the one Python
+ships; Debian / Ubuntu: `apt install python3-tk`). Every command is a Tcl command with the
+arguments of the command line; `set_db` holds the settings for the session only; a command
+returns its `--json` result as a dict. A script stops at the first failing command, names the
+file and line, and exits with that command's status. Tcl's own `info` keeps its name: fabtest
+info is `fabric`.
+
+```tcl
+set_db root    ~/runs/myfabric
+set_db project /path/to/fabulous_project
+set_db suite   recommended
+set_db run     r1
+synth
+route --configs 24
+set r [sim --sample 2000 --drop]
+puts "coverage [dict get $r coverage] with [dict get $r configs] configs"
+if {[dict get $r coverage] < 95} { pack; sim --drop }
+export
+```
+
+### Names of fabtest 0.1
+
+They still work and say on stderr what replaces them; they go with fabtest 0.3.
+
+| fabtest 0.1 | now |
+|---|---|
+| `fabtest CMD <work dir> ...` | `cd` into the project (or `-C DIR`), no directory argument |
+| `faultsim` | `sim` (`faultsim` stays) |
+| `untestable` | `prove` |
+| `powerup`, `clockcheck`, `bitgen-check` | `check power`, `check clock`, `check bitgen` |
+| `xreport --json FILE` | `report x -o FILE` |
+| `stil` | `export stil` |
+| `--configs-from JSON` | `--from JSON` |
+| `run --configs N`, `tail --to N` | `--total N` |
+| `compact --configs N` | `--keep N` |
+| `compact / pack --to NAME`, `tail --name NAME` | `--as NAME` |
+| `clockcheck --from I --configs N` | `check clock --only I-J` |
+| `memtest --seed N` | `--pnr-seed N` |
+| `--opt a=1 --opt b=2` | also `--opt a=1,b=2` |
+| `FABTEST_RESULTS` | `FABTEST_ROOT` (results and work dirs); the old one still sets the results alone |
+| `FABLUT_VENV`, `FABLUT_EXT`, `FASTSIM_OSC`, `FASTSIM_NETLIST_CACHE` | `FABTEST_VENV`, `FABTEST_EXT`, `FABTEST_FASTSIM_OSC`, `FABTEST_FASTSIM_NETLIST_CACHE` |
+| progress on stdout | on stderr (`2>&1` to keep one log) |
 
 Tests (the demo fabric; R1 compares the fault statuses of 10k sampled faults on the demo's
 netlist with `tests/golden/demo_r1.json` and reports SKIP before `fabtest synth`):

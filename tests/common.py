@@ -7,6 +7,10 @@ from pathlib import Path
 
 # the tests check stimulus generation itself: never from the stimulus cache
 os.environ.setdefault("FABTEST_STIM_CACHE", "0")
+# nor with the settings of whoever runs them (fabtest.settings: user file, root, run, suite)
+os.environ["FABTEST_CONFIG"] = os.devnull
+for _k in ("FABTEST_ROOT", "FABTEST_RUN", "FABTEST_DIR", "FABTEST_SUITE"):
+    os.environ.pop(_k, None)
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:

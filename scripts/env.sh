@@ -2,7 +2,9 @@
 # Defaults assume ../ext next to this repo (FABulous venv with yowasp-yosys); override as needed.
 _FABTEST_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 _FABTEST_EXT="${FABLUT_EXT:-$_FABTEST_ROOT/../ext}"
-export FABLUT_VENV="${FABLUT_VENV:-$_FABTEST_EXT/venv}"
+_FABTEST_EXT="${FABTEST_EXT:-$_FABTEST_EXT}"
+export FABLUT_VENV="${FABTEST_VENV:-${FABLUT_VENV:-$_FABTEST_EXT/venv}}"   # FABLUT_*: the older names
+export FABTEST_VENV="$FABLUT_VENV"
 export YOSYS="${YOSYS:-yowasp-yosys}"
 export PYTHONPATH="$_FABTEST_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 

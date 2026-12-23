@@ -108,7 +108,7 @@ def end_to_end(fails: list, work: Path, k: int, sample: int) -> None:
             return
     shutil.copy(cfgs(k), base / "app" / "configs.json")   # the run extended (route --extend, pack, tail)
     r = fabtest("faultsim", work, "--run", "app", *common, "--drop")
-    if r.returncode != 0 or "append" not in r.stdout:
+    if r.returncode != 0 or "append" not in r.stderr:
         fails.append(f"faultsim append: no append ({r.stdout[-1500:]}{r.stderr[-800:]})")
         return
     full, drop = rows(base / "full" / "faultsim"), rows(base / "drop" / "faultsim")
@@ -123,7 +123,7 @@ def end_to_end(fails: list, work: Path, k: int, sample: int) -> None:
         if not q.exists() or q.read_bytes() != p.read_bytes():
             fails.append(f"append vs scratch: {p.name} differs")
     r = fabtest("faultsim", work, "--run", "app", *common, "--drop")
-    if "up to date" not in r.stdout:
+    if "up to date" not in r.stderr:
         fails.append("append: a second faultsim is not up to date")
     n_full = sum(any(f[c] == "D" for c in names) for f in full)
     print(f"  {k} configs, {len(full)} faults: {n_full} detected in full mode, drop and append the same"

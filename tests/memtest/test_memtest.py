@@ -90,7 +90,7 @@ def command(w: Path) -> str:
     check(len(man["pins"]["bad"]) == 7, "one flag per BlockRAM")
     t0 = (ex / "manifest.json").stat().st_mtime_ns
     r = subprocess.run([*cmd, "--ports"], capture_output=True, text=True, env=env)
-    check("up to date" in r.stdout and (ex / "manifest.json").stat().st_mtime_ns == t0, "a second call keeps the build")
+    check("up to date" in r.stderr and (ex / "manifest.json").stat().st_mtime_ns == t0, "a second call keeps the build")
     if r.returncode and "run fabtest synth" in r.stderr:
         return r.stderr.strip().splitlines()[-1]
     check(r.returncode == 0, "memtest --ports\n" + (r.stdout + r.stderr)[-1500:])
