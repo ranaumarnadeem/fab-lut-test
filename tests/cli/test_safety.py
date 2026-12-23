@@ -202,6 +202,38 @@ def t_runs(fails: list, w: Path) -> None:
         fails.append(f"stale results are moved with sample.json last ({order})")
 
 
+def t_export(fails: list, w: Path) -> None:
+    """What an export takes from the run and leaves of an older one, without building one."""
+    from fabtest import export, pipeline, spec as specmod
+    from fabtest.cfgtest import kept_configs
+    s = specmod.load(w)
+    run = BASE / "results" / w.name / "exp"
+    _run_files(run)
+    ex = run / "export"
+    ex.mkdir()
+    (ex / "manifest.json").write_text("{}")
+    if "configs 0 to 1" not in (refused(export.export, s, w, run, [7]) or "") or not (ex / "manifest.json").exists():
+        fails.append("export --only of a config that is not there: refused, the export kept")
+    plan = export.cover_plan(run, {"FF01": 1.0})
+    if [p["config"] for p in plan] != ["FF01"] or round(plan[-1]["coverage"]) != 67:
+        fails.append(f"export plan: only over the exported configs ({plan})")
+    if kept_configs(s, w, run) != [0, 1]:
+        fails.append("cfgtest: the configs of the run's fault simulation")
+    sj = run / "faultsim" / "sample.json"
+    sj.write_text(json.dumps({**json.loads(sj.read_text()), "configs": "other"}))
+    if pipeline.outdated(s, w, run, run / "faultsim") != "other configs" or not refused(kept_configs, s, w, run):
+        fails.append("cfgtest: a fault simulation of other configs is refused")
+
+
+def t_tools(fails: list) -> None:
+    from fabtest import doctor
+    f = BASE / "broken"
+    f.write_text("#!/bin/sh\necho error while loading shared libraries\nexit 127\n")
+    f.chmod(0o755)
+    if doctor._run([str(f)]) is not None or not doctor._run(["sh", "-c", "echo 1.0"]):
+        fails.append("doctor: a tool that fails is missing")
+
+
 def t_init(fails: list) -> None:
     """An init that stops halfway is not up to date."""
     from fabtest import project
@@ -299,9 +331,10 @@ def main() -> None:
     shutil.rmtree(BASE, ignore_errors=True)
     BASE.mkdir(parents=True)
     w = demo_work()
-    for t in (t_atomic, t_built, t_suite, t_cli, t_stale, t_config_text, t_init, t_globals):
+    for t in (t_atomic, t_built, t_suite, t_cli, t_stale, t_config_text, t_init, t_globals, t_tools):
         t(fails)
     t_runs(fails, w)
+    t_export(fails, w)
     for f in fails:
         print("  FAIL " + f)
     print(f"test_safety: {'pass' if not fails else 'FAIL'} ({len(fails)} failures)")

@@ -13,7 +13,10 @@ fan-in then joins the configuration path). A latch is a constant of the config w
 enable is constant 0 given the other constant latches (fixpoint). prune.c propagates the
 constants and classifies the faults; a pruned fault is U, since it cannot change a sampled
 output (pipeline._drop_group_pruned). A fault in the fan-in of a latch E / D or a flop
-clock is always simulated (it can change what is loaded).
+clock is always simulated (it can change what is loaded), as is one in the fan-in of a closed loop
+of gates (it can change what the loop holds after the load). Not on a hardened netlist: there a
+LUT that is constant as a function (S or not S) looks like a gate of a loop, and nearly every
+fault would count. The router leaves no closed loop in a config; the canaries watch it.
 
 Checked against stored statuses with results/s4/prunecheck.py (exp/speed); every build with
 pruning on can re-simulate a seeded share of the pruned pairs (FABTEST_PRUNE_CANARY, per mille).
@@ -111,7 +114,8 @@ def _run1(nl, st, nrows: int, sample, outs, limit_factor: int, dump=None):
 def _call(nl, S, val, kmask, outs, fnet, fpol, cls) -> None:
     p = _p()
     rc = _lib().prune_classify(nl.n_nets, nl.n_cells, p(nl.type), p(nl.a), p(nl.b), p(nl.c), p(nl.out),
-                               p(S["order"]), p(val), p(kmask), p(S["driver"]), len(outs), p(outs),
+                               p(S["order"]), p(val), p(kmask), p(S["driver"]),
+                               int(len(cls) > 0 and not nl.mapped), len(outs), p(outs),
                                len(fnet) if len(cls) else 0, p(fnet), p(fpol), p(cls))
     if rc != 0:
         raise RuntimeError(f"fsim2.prune: classify failed ({rc})")

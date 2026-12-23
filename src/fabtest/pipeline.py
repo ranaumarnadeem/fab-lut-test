@@ -786,6 +786,8 @@ def _drop_group(nl, stims: list, fl: list, jobs: int) -> tuple[dict, list]:
 
 def outdated(spec, work: Path | None, run: Path, fdir: Path) -> str | None:
     """Why a run's fault simulation is not of its configs, netlist and code as they are now."""
+    if not (fdir / "sample.json").exists():
+        return "an unknown sample"
     if work is None or not (work / "synth" / "netlist.json").exists() or not (run / "configs.json").exists():
         return None
     meta = json.loads((fdir / "sample.json").read_text())

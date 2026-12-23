@@ -6,7 +6,7 @@
 // fabtest_tb.v; +nv=0: none, as for the LED session).
 `timescale 1ps/1ps
 module fabtest_ports_tb;
-localparam NI = @NI@, NO = @NO@, NV_MAX = 4096, NP_MAX = @NP_MAX@;
+localparam NI = @NI@, NO = @NO@, NV_MAX = @NV_MAX@, NP_MAX = @NP_MAX@;
 @DECL@
 always #500000 CLK = ~CLK;
 eFPGA_top dut (

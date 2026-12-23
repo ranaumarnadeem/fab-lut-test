@@ -468,6 +468,7 @@ def build(spec, work: Path, jobs: int = 4, force: bool = False, netlist: str | N
             and (out / "faults.csv").exists():
         print(f"fabtest synth: {out} is up to date")
         return out
+    (work / "stamps" / "synth.json").unlink(missing_ok=True)   # stopped halfway: not up to date
     tiles = out / "tiles"
     tiles.mkdir(parents=True, exist_ok=True)
     mods = _top_modules(spec)

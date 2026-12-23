@@ -223,6 +223,8 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
         raise SystemExit(f"fabtest tail: {run.name} needs a complete drop-mode fault simulation "
                          "(faultsim --drop) of its configs")
     out = run.parent / (name or f"{run.name}_{mode}{to}")
+    how = {"mode": mode, "round": rnd, "pick": pick, "kinds": list(kinds), "solver": solver, "weights": weights,
+           "order": order, "opts": dict(opts or {}), "source": {k: meta[k] for k in ("seed", "n", "cfg_shas")}}
     if out.resolve() == run.resolve():
         raise SystemExit("fabtest tail: --name is the run itself: choose another name")
     if out.exists():
@@ -232,8 +234,12 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
             ours = False
         if not ours:
             raise SystemExit(f"fabtest tail: {out} exists and is not a tail of {run.name}: choose another --name")
-        print(f"fabtest tail: {out.name} resumed", flush=True)
         tl = json.loads((out / "tail.json").read_text())
+        other = [k for k, v in how.items() if k in tl and tl[k] != v]   # not written by an older fabtest: not compared
+        if other:
+            raise SystemExit(f"fabtest tail: {out.name} was made with another {', '.join(other)} (source: the configs or "
+                             f"sample of {run.name}): choose another --name")
+        print(f"fabtest tail: {out.name} resumed", flush=True)
     else:
         (out / "faultsim").mkdir(parents=True)
         for f in ("configs.json", "work.json"):
@@ -242,8 +248,7 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
         for p in fdir.iterdir():
             if p.is_file() and (p.name.startswith("chunk_") or p.name in ("sample.json", "configs.json", "curve.json")):
                 shutil.copy(p, out / "faultsim" / p.name)
-        tl = {"from": str(run), "mode": mode, "round": rnd, "pick": pick, "kinds": list(kinds), "solver": solver,
-              "weights": weights, "order": order, "opts": dict(opts or {}), "rounds": []}
+        tl = {"from": str(run), **how, "rounds": []}
         atomic_write_text(out / "tail.json", json.dumps(tl, indent=0))
     ofd = out / "faultsim"
     m = json.loads((ofd / "sample.json").read_text())
