@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The router's stall rule (fab_router.route_all): a config without gain is tried again as the
 next config kind (RETRY_STEP), so one kind with nothing left to show cannot end the route; the
-route ends after 3 configs in a row without gain, or a whole kind period (--opt carry=4: 4).
+route ends after 3 configs in a row without gain, or a whole kind period (--opt carry=4: 4);
+--opt keep=1 keeps every config.
 
 On the demo model with build_config and the grade stubbed (a config shows one open item, or
 none when its bias is a "bad" kind): no routing, a few seconds.
@@ -34,6 +35,7 @@ def main() -> None:
         ("one bad kind", lambda b: b % 4 == 1, {}, 4, 4, [0, 1, 1 + step, 2, 3]),
         ("nothing to show", lambda b: True, {}, 4, 0, [0, step, 2 * step]),
         ("nothing, kind period 4", lambda b: True, {"carry": 4}, 4, 0, [0, step, 2 * step, 3 * step]),
+        ("nothing, every config kept", lambda b: True, {"keep": 1}, 4, 4, [0, 1, 2, 3]),
     ]
     fails = 0
     for name, kind, opts, n, want, want_tried in cases:
