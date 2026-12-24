@@ -101,6 +101,8 @@ MEM_INIT_N = 8
 #   packjit=1 (with jitter): pack candidates get the jitter
 #   vseed=1   per-config random vectors: "__vec" {"seed": bias} (stimuli.base_vectors)
 #   vtail=K   structured tail in the last vectors, K zero / flush ("__vec" "tail"); vtail_len=N its length
+#   launch=1  an item counts as shown only where the mux output depends on a flop (launched): in an
+#             at-speed burst the inputs are held, so a net fed by pads alone never switches at speed
 #   keep=1    every config is kept, also one that shows no open item (route_all): for a pass
 #             that is there for a mode the items do not count, such as the EN tree in every
 #             config; without it a small fabric with every item shown ends the pass at once
@@ -1953,6 +1955,22 @@ def _grade_as_driven(arr, sels: dict, **kw) -> dict:
         arr.invec.update(keep)
 
 
+def launched(arr, sels: dict, shown: dict) -> dict:
+    """The part of a grade that also holds in an at-speed burst (--opt launch=1): the muxes whose
+    output depends on a flop (LUT flop, W_IO input flop, memory read) without crossing another
+    one. A net fed by pads and constants only switches when the inputs are set, before the first
+    clock at speed."""
+    from fabtest.sim import stimuli
+    sels_, _order, luts = stimuli.config_setup(arr, {"configs": [{arr.tn(t): s for t, s in sels.items()}]}, 0)
+    fast: set = set()
+    for n, op, a in arr.ops(sels_, luts):   # in topological order
+        if op == "l" and a[1] in (0, 0xFFFF):   # a constant LUT
+            continue
+        if op in ("q", "r", "Q") or any(p in fast for p in fabric._deps(op, a)):
+            fast.add(n)
+    return {key: items for key, items in shown.items() if arr.canon(key[0], arr.MT(key[0])[key[1]].net) in fast}
+
+
 def _take(open_work: dict, key, items, seen: dict) -> int:
     """Items of open_work[key] a config shows: closed (removed), the count returned. With
     --opt reopen=N (N > 1) an item is closed by the N-th config that shows it, and every
@@ -2010,7 +2028,8 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
     seen: dict = defaultdict(int)   # --opt reopen: configs that showed each open item so far
     for cfg in prior or ():
         sels = {t: dict(cfg[arr.tn(t)]) for t in arr.tiles}
-        for key, items in grade_as_driven(arr, sels).items():
+        shown = grade_as_driven(arr, sels)
+        for key, items in (launched(arr, sels, shown) if int(opt("launch")) else shown).items():
             if key in open_work:
                 _take(open_work, key, items, seen)
     if prior and verbose:
@@ -2033,7 +2052,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
             if open_work.get(key) and not (open_work[key] & shown.get(key, set())):
                 hist[(t, o)] += 1
         gained = 0
-        for key, items in shown.items():
+        for key, items in (launched(arr, sels, shown) if int(opt("launch")) else shown).items():
             if key in open_work:
                 gained += _take(open_work, key, items, seen)
         left = sum(len(v) for v in open_work.values())
