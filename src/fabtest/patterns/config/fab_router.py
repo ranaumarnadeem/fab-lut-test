@@ -190,9 +190,10 @@ class Graph:
         def edge(a, b, c):
             self.fixed[a].append((b, c))
             self.fixed_pred[b].append(a)
+        direct = max(0.0, float(opt("wioreg")) - 1) if getattr(arr, "wq", False) else 0.0
         for t in arr.io_tiles:   # W_IO BELs: pad in -> A_O, A_I / A_T -> pad out
             for p in "AB":
-                edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_O"), 0.0)
+                edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_O"), direct)
                 if getattr(arr, "wq", False):   # the registered pad input, one edge later
                     edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_Q"), 0.0)
                 edge(cn(t, f"{p}_I"), cn(t, f"{p}_I_top"), 0.0)
