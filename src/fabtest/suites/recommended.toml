@@ -1,7 +1,8 @@
 # The recommended recipe (README): 24 router configs with the recommended options, a pack
 # tail to 48 built on its own fault sample (seed 3, not the report's), 40 more router
 # configs, then 8 with an EN tree in every config entering each tile through a rotated
-# J_EN_BEG0 leg and the W_IO registered pad inputs (enrot, wioreg): 96 configs. On the demo
+# J_EN_BEG0 leg (enrot): 96 configs. Every router config may take a pad through its W_IO
+# input flop (wioreg): in an at-speed burst only the flop launches a new value. On the demo
 # about half an hour.
 name = "recommended"
 sr_pulse = true
@@ -33,6 +34,7 @@ dspoff = 3
 dspbits = 63
 carrytop = 1
 xpulse = 1
+wioreg = 1
 
 [[pass]]
 configs = 24
@@ -59,4 +61,3 @@ en = 1
 enoff = 0
 enpads = 8
 enrot = 1
-wioreg = 1
