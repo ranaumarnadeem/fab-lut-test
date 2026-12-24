@@ -33,21 +33,21 @@ built on it, and the options were tuned on other samples:
 | | without memories | all faults |
 |---|---|---|
 | defaults (`route --mem-init`, no options) | 92.48% | 92.28% |
-| recommended options (below) | **98.61%** | 98.30% |
-| plus X-only faults detected for every power-up state (`fabtest check power`, estimated) | | 98.40% |
-| over testable faults only (`fabtest prove`) | | 98.34% |
+| recommended options (below) | **98.67%** | 98.36% |
+| plus X-only faults detected for every power-up state (`fabtest check power`, estimated) | | 98.46% |
+| over testable faults only (`fabtest prove`) | | 98.40% |
 
 Transition faults (a net that rises or falls one clock late, `fabtest sim --model transition`), same
 96 configs and vectors, graded on two samples of 10,000 faults:
 
 | clocking | what the pads must do | coverage |
 |---|---|---|
-| `burst` (default): 2 or 3 clocks at speed per vector, inputs held, outputs read after them | nothing at speed | 89.39%, 89.76% |
+| `burst` (default): 2 or 3 clocks at speed per vector, inputs held, outputs read after them | nothing at speed | 95.31%, 95.35% |
 
-In a burst only a flop starts a transition, so what is missing is mostly logic that a config
-drives straight from a pad: on F1 the same configs reach 87.75%, and 96.81% with
-`--clocking free`, where inputs and outputs run at the speed of the clock. Longer bursts and four
-times the vectors together add 0.2 points there.
+In a burst only a flop starts a transition, so the last 48 configs start their routes and the
+memory pins at the pads' input flops. With `--clocking free`, where inputs and outputs also run at
+the speed of the clock, the same configs reach 98.20%. The lowest parts in a burst are BlockRAM
+(41%), W_IO (73%) and RAM_IO (79%).
 
 | other parts | coverage |
 |---|---|
@@ -72,15 +72,15 @@ passes the replay on the complete fabric RTL like the port test (`R n` lines in 
 vectors: the line above holds for n more clocks).
 
 Per tile type (recommended / defaults): LUT4AB 99.1% / 95.0%, RegFile 97.7% / 81.5%,
-top-level wiring 96.9% / 89.5%, RAM_IO 94.8% / 85.5%, DSP 98.2% / 95.7%, W_IO 100% / 92.2%.
-The mean X share at the pads is 14.7% (defaults: 43.6%). Another sample (seed 31) gives 98.53%
+top-level wiring 97.5% / 89.5%, RAM_IO 94.3% / 85.5%, DSP 98.2% / 95.7%, W_IO 100% / 92.2%.
+The mean X share at the pads is 11.2% (defaults: 43.6%). Another sample (seed 31) gives 98.53%
 for the recipe. Every config passes a fault-free check
 against the gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous
 `bit_gen` (96 of 96 each).
 Validated on four more fabrics built with FABulous (F1 to F4: other layouts, generic
-multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.97%
+multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 98.03%
 without memories with the recommended recipe (exact, on all 61,428 faults outside the tail's
-10,000-fault sample; 71 configs, the router runs out of items before 96).
+10,000-fault sample; 96 configs).
 
 "Without memories" leaves the BlockRAM macros (`fabtest memtest`, below) and the RegFile
 storage to memory BIST; their port logic, switch matrices and pass-throughs stay in
@@ -110,12 +110,14 @@ option is off by default except two that are on when the route has an SR pulse
 | `xpulse=1` | a second SR pulse where it leaves the fewest X outputs (includes `dspxfix`) |
 | `en=1 enoff=0 enpads=8 enrot=1` (last 8 configs) | an EN tree in every config, its pads tried as sources, entering each tile through a J_EN_BEG0 leg that turns per config and tile |
 | `keep=1` (last 8 configs) | configs that show no new item are kept: on a small fabric the EN configs would be dropped |
-| `wioreg=1` (last 48 configs) | the W_IO registered pad inputs (A_Q / B_Q): in a burst they launch transitions |
+| `wioreg=3` (last 48 configs) | routes prefer the W_IO registered pad inputs (A_Q / B_Q): in a burst they launch transitions |
+| `launch=1` (last 48 configs) | an item counts as shown only where a flop launches it |
+| `memq=1` (last 48 configs) | the RegFile and BlockRAM pins start at the pads' input flops too |
 
-The recipe: 24 router configs, a pack tail to 48, the router extension to 88 with `wioreg=1`,
-then 8 more with the options of the last three rows. In one
+The recipe: 24 router configs, a pack tail to 48, the router extension to 88 with
+`wioreg=3`, `launch=1` and `memq=1`, then 8 more with the options of the last five rows. In one
 command: `fabtest run --suite recommended` (see Running). Step by step, in the FABulous
-project (the suite file holds the options of the table above the last three rows, so no command
+project (the suite file holds the options of the table above the last five rows, so no command
 repeats them):
 
 ```bash
@@ -123,8 +125,8 @@ fabtest route -r s --suite recommended                # 24 configs
 fabtest sim -r s --drop --sample 10000
 fabtest tail -r s --total 48 --mode pack --kinds mux,carry --as h
 fabtest use h                                         # h is the run of the commands below
-fabtest route --extend --configs 40 --suite recommended --opt wioreg=1    # 40 more: 88 configs
-fabtest route --extend --configs 8 --opt en=1,enoff=0,enpads=8,enrot=1,wioreg=1,keep=1   # 8 more: 96 configs
+fabtest route --extend --configs 40 --suite recommended --opt wioreg=3,launch=1,memq=1    # 40 more: 88 configs
+fabtest route --extend --configs 8 --opt en=1,enoff=0,enpads=8,enrot=1,wioreg=3,launch=1,memq=1,keep=1   # 8 more: 96 configs
 fabtest sim --drop --sample 10000                     # only the new configs are simulated
 ```
 
@@ -229,17 +231,17 @@ small as F1 (48 LUTs) and F4 (120 LUTs, 3 BlockRAMs) have no room for it; the co
 faults are those of the placed and routed gates, with buffers and clock trees. The top level
 that joins the tiles is still the generated RTL. Every other command works as before.
 
-F1 (4 x 5 tiles) hardened with sky130, 71 configs of the recommended recipe routed on the
+F1 (4 x 5 tiles) hardened with sky130, 96 configs of the recommended recipe routed on the
 RTL, 64 vectors each, 10,000 sampled faults (seed 5). Both columns count a fault that is
 detected by three-valued simulation or from each of 8 random power-up states:
 
 | F1 | hardened tiles | RTL synthesis |
 |---|---|---|
 | fault list | 28,470 | 71,428 |
-| all faults | 92.12% | 98.75% |
-| faults with a path to an output pad | **97.45%** | **98.89%** |
-| of these: LUT4AB | 99.39% | 99.63% |
-| RAM_IO | 96.95% | 97.10% |
+| all faults | 92.12% | 98.81% |
+| faults with a path to an output pad | **97.45%** | **98.95%** |
+| of these: LUT4AB | 99.39% | 99.69% |
+| RAM_IO | 96.95% | 97.18% |
 | W_IO | 99.26% | 100% |
 | BlockRAM | 83.08% | 83.20% |
 | top-level wiring | 71.72% | 82.35% |
@@ -250,9 +252,9 @@ detected by three-valued simulation or from each of 8 random power-up states:
 - **Power-up states:** the hardened logic contains loops that are closed only as a structure.
   In three-valued simulation they start X and stay X, although on a chip they settle. Each
   config is therefore also run from random power-up states, and the fault-free run must match
-  the model in every one (71 of 71 configs). Detection from 8 states is strong evidence, not a
+  the model in every one (96 of 96 configs). Detection from 8 states is strong evidence, not a
   proof for every state. `sim --states N` sets the number (default 0 on RTL synthesis,
-  where three-valued simulation alone gives F1 97.54%).
+  where three-valued simulation alone gives F1 97.59%).
 
 ## How it was measured
 
