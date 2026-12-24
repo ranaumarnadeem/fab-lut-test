@@ -3,8 +3,8 @@
 (model/fabric.py). On a stand-in array: seq_expected keeps the pad of the edge before (X until
 the first edge), the generated step equals the interpreted one, the two-valued model reads the
 pad, and _deps keeps the pad as the only input. The router's grade cache keeps the grades of a
-config with and without the option apart, and --opt launch=1 counts only what a flop drives. No
-local data needed."""
+config with and without the option apart, --opt launch=1 counts only what a flop drives, and with
+memq=1 a memory pin's route starts at the pad's input flop. No local data needed."""
 from __future__ import annotations
 
 import os
@@ -72,6 +72,12 @@ def main() -> None:
                           MT=lambda t: {o: SimpleNamespace(net=o) for o in "abcde"})
     got = fr.launched(arr, {"t": {}}, {("t", o, 0): {1} for o in "abcde"})
     assert [o for _t, o, _k in got] == ["a", "c"], got
+    # --opt memq=1: the memory pins from the pad's input flop, only in a pass with wioreg
+    for wq, memq, want in ((True, 1, "io/A_Q"), (True, 0, "io/A_O"), (False, 1, "io/A_O")):
+        fr.OPTS = {"memq": memq}
+        g = SimpleNamespace(arr=SimpleNamespace(wq=wq, io_tiles=["io"], canon=lambda t, n: f"{t}/{n}"))
+        assert fr.mem_src(SimpleNamespace(g=g), "io/A_O") == want, (wq, memq)
+    fr.OPTS = {}
     print("test_wioreg: PASS")
 
 
