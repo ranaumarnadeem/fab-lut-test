@@ -2,7 +2,8 @@
 """route --opt wioreg: the W_IO registered pad inputs A_Q / B_Q as op r in the model
 (model/fabric.py). On a stand-in array: seq_expected keeps the pad of the edge before (X until
 the first edge), the generated step equals the interpreted one, the two-valued model reads the
-pad, and _deps keeps the pad as the only input. No local data needed."""
+pad, and _deps keeps the pad as the only input. The router's grade cache keeps the grades of a
+config with and without the option apart. No local data needed."""
 from __future__ import annotations
 
 import os
@@ -58,6 +59,11 @@ def main() -> None:
     assert v["out"] == 0b1010 and v["out2"] == 0b0101, v
     # dependencies: the pad only (no loop through the register, controllability from the pad)
     assert fabric._deps("r", "P0") == ["P0"]
+    # grade cache: a config of a pass without the option is graded again in a pass that has it
+    from fabtest.patterns.config import fab_router as fr
+    key = [fr._grade_cache(SimpleNamespace(name="stand_in", n_rand=1, wq=wq, tn=str), {"t": {"m": 1}})[0]
+           for wq in (False, True, False)]
+    assert key[0] == key[2] != key[1], key
     print("test_wioreg: PASS")
 
 

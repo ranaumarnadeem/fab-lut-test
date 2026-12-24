@@ -1875,6 +1875,7 @@ _GRADE_CODE = None
 def _grade_cache(arr, sels: dict):
     """Cache file of a whole-config grade (build/cache/grades): keyed by the code the grade
     depends on (stimuli's code hash, fgrade.py, this file), the fabric model, --opt fgrade and
+    wioreg (arr.wq: a config of an earlier pass grades differently in a pass that has it) and
     the config as configs.json stores it. FABTEST_GRADE_CACHE=0: no cache; =check: every hit
     is graded again and compared (a mismatch stops). None when the config cannot be keyed."""
     mode = os.environ.get("FABTEST_GRADE_CACHE", "1")
@@ -1896,7 +1897,8 @@ def _grade_cache(arr, sels: dict):
         cfg = json.dumps({arr.tn(t): s for t, s in sels.items() if s}, sort_keys=True)
     except (TypeError, ValueError):
         return None, mode   # a value JSON does not take (a set): graded every time
-    key = hashlib.sha1(f"{_GRADE_CODE}:{stimuli._fabric_key(arr)}:{int(bool(opt('fgrade')))}:".encode()
+    wq = int(bool(getattr(arr, "wq", False)))   # --opt wioreg: the pass's, not the config's marker
+    key = hashlib.sha1(f"{_GRADE_CODE}:{stimuli._fabric_key(arr)}:{int(bool(opt('fgrade')))}:{wq}:".encode()
                        + cfg.encode()).hexdigest()
     return BUILD / "cache" / "grades" / f"{key}.pkl", mode
 
