@@ -197,6 +197,9 @@ def _route(spec, run: Path, n_configs: int, chains: int | None = 2, extend: bool
             sr_pulse, mem_init, opts = bool(po["sr_pulse"]), bool(po["mem_init"]), po["opts"]
         if chains is None:
             chains = po["chains"]
+        if (po["sr_pulse"] or po["mem_init"]) and not (sr_pulse or mem_init):
+            print("fabtest route: warning: the run's last pass has an SR pulse, this one does not (--suite, "
+                  "--sr-pulse or --mem-init)")
         state0 = _route_state(run)
         if state0 is None:
             print(f"fabtest route: no search state for {out} ({STATE}): the new configs start afresh")

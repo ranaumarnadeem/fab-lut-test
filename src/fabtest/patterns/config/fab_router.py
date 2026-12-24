@@ -101,6 +101,9 @@ MEM_INIT_N = 8
 #   packjit=1 (with jitter): pack candidates get the jitter
 #   vseed=1   per-config random vectors: "__vec" {"seed": bias} (stimuli.base_vectors)
 #   vtail=K   structured tail in the last vectors, K zero / flush ("__vec" "tail"); vtail_len=N its length
+#   keep=1    every config is kept, also one that shows no open item (route_all): for a pass
+#             that is there for a mode the items do not count, such as the EN tree in every
+#             config; without it a small fabric with every item shown ends the pass at once
 #   reopen=N  n-detect items (route_all, _take): an item stays open until N configs have shown
 #             it (each config drives the other inputs of the mux from other routes and pads)
 #   fgrade=1  grade_as_driven grades with the RegFile / BlockRAM reads evaluated from the words
@@ -2036,7 +2039,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
         if verbose:
             print(f"  config {len(configs):2d}: +{gained} items, {left} of {total} open "
                   f"({time.time() - t0:.0f} s)", flush=True)
-        if gained == 0:
+        if gained == 0 and not int(opt("keep")):
             return False
         if opt("novel") or opt("fillnovel"):   # observe.py: the kept config's observed codes
             from fabtest.patterns.config import observe
@@ -2050,7 +2053,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
     # lost: configs without gain that the next bias goes past: all of the batches', those since the
     # last kept config of the sequential router (a batch has tried the biases after a lost one)
     nbatch, lost, retry = max(1, int(opt("batch", 1))), 0, 0
-    while len(configs) < max_configs and any(open_work.values()):
+    while len(configs) < max_configs and (any(open_work.values()) or int(opt("keep"))):
         t0 = time.time()
         n = min(nbatch, max_configs - len(configs) - int(opt("batchtail")))
         if n > 1:
