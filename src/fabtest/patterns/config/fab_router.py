@@ -964,6 +964,9 @@ def drive_input(cfg, net: str, avoid=frozenset(), take_open: bool = True) -> boo
         ok = root.get(net) not in avoid
         BIDIR_STATS["already" if ok else "same signal"] += 1
         return ok
+    if avoid and all(root.get(n) in avoid for n in ctrl):   # no other signal in this config (one input pad):
+        BIDIR_STATS["failed"] += 1                          # the search below could not end
+        return False
     ow = getattr(cfg, "_open_work", None) if BIDIR >= 2 else None
     om = cfg._open_muxes(ow) if ow else set()
     const = _const_nets(cfg)
