@@ -118,7 +118,8 @@ def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
     config its own random part or a structured tail); the BlockRAM pads' init values ("__ini" on
     their W_IO tiles: route --mem-init) in the first vectors; with a reset pad, that pad 1 in
     vector "__rst_at" (default the first; a list: 1 in each of those vectors, route --opt rst2)
-    and 0 in every other (the SR pulse)."""
+    and 0 in every other (the SR pulse); with "__pin" markers (route --opt pindir) 1 up to the
+    first of them."""
     vecs = base_vectors(ff, sels)
     at = 0
     for t in getattr(ff, "io_tiles", ()):
@@ -131,6 +132,11 @@ def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
     j = reset_pad(ff, sels)
     if j is not None:
         ats = set(at) if isinstance(at, list) else {at}
+        dirs = fabric.pin_dirs(ff, sels)
+        if dirs is not None:   # "__pin": the reset pad also releases the driving pads, so it is high
+            ats |= set(range(min(ats)))   # from the first vector; then the tester lets their pins go (0)
+            drv = sum(1 << i for i, v in enumerate(dirs.values()) if v == "o")
+            vecs = [v if k in ats else v & ~drv for k, v in enumerate(vecs)]
         vecs = [v | (1 << j) if k in ats else v & ~(1 << j) for k, v in enumerate(vecs)]
     return vecs
 

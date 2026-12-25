@@ -26,7 +26,7 @@ from collections import defaultdict
 
 from fabtest.model import fabric  # noqa: E402
 from fabtest.model import sm_configs as sc  # noqa: E402
-from fabtest.patterns.config import lutmodes  # noqa: E402
+from fabtest.patterns.config import lutmodes, pindir  # noqa: E402
 
 M = fabric.M
 # BEL edges of the LUT4AB tile (LUT I -> O / Co, MUX8LUT)
@@ -120,6 +120,7 @@ MEM_INIT_N = 8
 #             address bits 1..7 (rotating) from role pads on both ports, bit 0 and the data from
 #             role pads, all 8 words written in the init vectors, then the 7 vectors of
 #             br_proto_roles after the pulse; the role pads are shared with rfproto's role map
+#   pindir=1  (with the SR pulse) the config tests the fabric through shared pins: pindir.py
 #   batch=P   (batch.py) P configs at a time in P processes, each on its own share of the open
 #             codes; the result depends on P, not on timing. batchtail=N: the last N configs of the
 #             pass one after another again
@@ -343,13 +344,15 @@ class Cfg:
     (push_obs / pop_obs: a point-to-point route observes only its targets); cut: the
     constant LUT outputs (no input -> output edge)."""
 
-    def __init__(self, g: Graph):
+    def __init__(self, g: Graph, outs=None):
+        """outs: the nets the config observes (pindir.outs), None: every pad output."""
+        outs = g.out_nets if outs is None else outs
         self.g = g
         self.sel = Sel()
-        self.obs = set(g.out_nets)
+        self.obs = set(outs)
         self.cut: set = set()
         self._obs_saved: list = []
-        for n in list(g.out_nets):
+        for n in list(outs):
             self._mark(n)
 
     def obs_has(self, n) -> bool:
@@ -610,15 +613,16 @@ def _native_router(g: Graph):
 class NativeCfg(Cfg):
     """Cfg with its search state and searches in C++ (native/router.cpp); same results."""
 
-    def __init__(self, g: Graph, r):
+    def __init__(self, g: Graph, r, outs=None):
+        outs = g.out_nets if outs is None else outs
         self.g, self._r = g, r
         r.reset()
         self._nid, self._names = g._nid, g._nnames
         self.sel = _Sel(r, g.pos)
         self._open_src = None
-        for n in g.out_nets:
+        for n in outs:
             r.obs_add(self._nid[n])
-        for n in list(g.out_nets):
+        for n in list(outs):
             self._mark(n)
 
     def _id(self, n) -> int:
@@ -667,10 +671,11 @@ class NativeCfg(Cfg):
         return [(self.g.ids[m], k) for m, k in res]
 
 
-def make_cfg(g: Graph) -> Cfg:
+def make_cfg(g: Graph, bias: int = 0) -> Cfg:
     """NativeCfg when the native module builds (FABTEST_NATIVE=0: always Python), else Cfg."""
     r = _native_router(g)
-    return Cfg(g) if r is None else NativeCfg(g, r)
+    outs = pindir.outs(g, bias)
+    return Cfg(g, outs) if r is None else NativeCfg(g, r, outs)
 
 
 def sels_of(g: Graph, sel: dict) -> dict:
@@ -699,7 +704,7 @@ def build_config(g: Graph, open_work: dict, hist: dict, bias: int, seed=None, fi
     if g is not g0 and (opt("novel") or opt("fillnovel") or opt("order") or opt("reobs")):
         from fabtest.patterns.config import observe   # carry graph: observe.py's run state of g0
         observe.share_state(g0, g)
-    cfg = make_cfg(g)
+    cfg = make_cfg(g, bias)
     cfg.bias, cfg._open_work = bias, open_work
     if opt("jitter"):   # observe.py: route costs varied per config
         from fabtest.patterns.config import observe
@@ -826,6 +831,7 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         sels[t]["__cbits"] = CBITS_PATTERN[bias % len(CBITS_PATTERN)]
         if getattr(g.arr, "wq", False):   # --opt wioreg: A_Q / B_Q modelled (fabric.Array.ops, op r)
             sels[t]["__wq"] = 1
+    pindir.mark(cfg, sels)   # --opt pindir: which pads drive ("__pin")
     for t, c in getattr(cfg, "lut_const", {}).items():   # before the loop check: constants
         sels[t]["__lut"] = dict(c)
     for t, xs in getattr(cfg, "lut_ci", {}).items():     # carry-mode LUTs (fabtest pack)
@@ -885,7 +891,7 @@ def _ctrl(cfg) -> set:
     g = cfg.g
     const = _const_nets(cfg)
     lutcut = cfg.__dict__.get("_lutcut", ())
-    c = set(g.arr.border_in) - {getattr(cfg, "sr_pad", None)}   # the reset pad: no test signal
+    c = set(stim_pads(cfg))
     root = {n: n for n in c}   # the signal a net carries: its pad, or the LUT it comes out of
     stack = list(c)
     while stack:
@@ -1121,17 +1127,24 @@ def pad_port(arr, net):
     return None
 
 
+def stim_pads(cfg) -> list:
+    """The border inputs that carry test signals: not the reset pad, not the driving pads (pindir)."""
+    no = {getattr(cfg, "sr_pad", None)} | cfg.__dict__.get("pin_drv", set())
+    return [p for p in cfg.g.arr.border_in if p not in no]
+
+
 def sr_avoid(cfg) -> set:
     """The reset pad of an SR-pulse config and its fabric-side net (A_O / B_O of its W_IO):
     no RegFile / BlockRAM pin takes it (a write enable or address stuck after the first
-    vector leaves the memory unwritten: X reads into the chains)."""
+    vector leaves the memory unwritten: X reads into the chains). With pindir the driving
+    pads too (cfg.pin_avoid)."""
     if getattr(cfg, "sr_pad", None) is None:
         return set()
     from fabtest.model import wio_model as wm
     arr = cfg.g.arr
     j = arr.border_in.index(cfg.sr_pad)
     t, p = arr.io_tiles[j // len(wm.PADS_IN)], wm.PADS_IN[j % len(wm.PADS_IN)]
-    return {cfg.sr_pad, arr.canon(t, p.removesuffix("_top"))}
+    return {cfg.sr_pad, arr.canon(t, p.removesuffix("_top"))} | cfg.__dict__.get("pin_avoid", set())
 
 
 def _rot(seq, k: int) -> list:
@@ -1586,6 +1599,8 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
     if OPTS:   # --opt carry: X stoppers and carry-mode LUTs (lutmodes, T2 carry graph only)
         lutmodes.carry_setup(cfg, bias)
     sel0 = cfg.sel.mark()
+    pindir.setup(cfg, bias)   # --opt pindir: the pads' directions, routed first
+    dir_pins = cfg.sel.since(sel0)
     # RegFile: W_en = 1, address bit 0 / 1 = pad on W, NOT pad on A and B (a NAND helper LUT:
     # 4 words per config, a read never returns a word before it is written once), bits 2..4
     # the config index on all three ports, data from pads: the RegFile is a 4-bit register
@@ -1754,8 +1769,12 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         we_rf = {q for q, v in cfg.rf_proto.items() if v == "we"}   # rfproto=1: 1 through the init
         pads = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | set(cfg.mem_init) | we_rf), bias + k)
         cap, cfg.g.max_pop = cap_c, BRAM_MAX_POP
+        tri = None   # pindir: too few inputs for three pads of its own: those of an earlier BlockRAM
         if not bpo:
-            pa = bit0(pads)
+            shared = [b for b in _rot(bram_init, k) if None not in b] \
+                if pindir.on() and len(pads) < 3 and bram_init else []
+            pa = bit0([b[0] for b in shared] or pads)
+            tri = next((b for b in shared if b[0] == pa), None)
         if pa is None:
             fails += 1
             cfg.g.max_pop = cap
@@ -1773,7 +1792,8 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         used = {pa}
         for par in (0, 1):
             bits = [i for i in range(par, 32, 2) if not (we_pad and i == 20)]
-            for src in [x for x in (br_fits(cfg, bcand, ("bf", "bn")[par]) if bpo else pads) if x not in used]:
+            for src in [x for x in (br_fits(cfg, bcand, ("bf", "bn")[par]) if bpo else [tri[1 + par]] if tri else pads)
+                        if x not in used]:
                 before = cfg.sel.mark()
                 got = [route_to(cfg, src, {bp["wr_data"][i]}, True) for i in bits]
                 if sum(got) >= len(bits) - 4:
@@ -1804,14 +1824,14 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 dmiss += 1
         if MEM_INIT and (cfg.sr_pad is not None or (OPTS and lutmodes.free_pad(bias))):
             cfg.mem_init.update(init)   # combpad: the init values without a reset pad
-            if n_init == MEM_INIT_N and not bpo:   # brproto=1: the role pads keep their init values
+            if n_init == MEM_INIT_N and not bpo and tri is None:   # brproto=1: the role pads keep their init values
                 bram_init.append(ipads)
             if mi2:   # the pulse after the last init write; with C5 one vector later
                 cfg.mem_rst_at = max(getattr(cfg, "mem_rst_at", 0), n_init - 1 + cval[5])
         cfg.g.max_pop = cap
     rf_miss = rf_init_roles(cfg, rf_wsrc, bram_init) if opt("rfinit") and MEM_INIT and cfg.sr_pad is not None \
         else None
-    cfg.pinned = cfg.sel.since(sel0) if (rf or br) else set()   # RegFile / BRAM routes: never moved
+    cfg.pinned = cfg.sel.since(sel0) if (rf or br) else set(dir_pins)   # RegFile / BRAM routes: never moved
     if OPTS:   # --opt carry / en: the X stoppers pinned, the EN helper LUT (leaves the chains)
         lutmodes.after_pins(cfg, bias, fails + cfail)   # T4's cfail: C bits at GND against the plan
     if opt("chainvar"):   # observe.py: chain variety per config
@@ -1825,7 +1845,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         n = len(order)
         segs = [order[i * n // CHAINS:(i + 1) * n // CHAINS] for i in range(CHAINS)]
         # chain ends: a pad output of the row's W_IO each (fabric), else any observed net
-        pads = pads_near(arr, y, ("A_I_top", "B_I_top", "A_T_top", "B_T_top"))[:4] \
+        pads = pindir.end_pads(cfg, y, ("A_I_top", "B_I_top", "A_T_top", "B_T_top")) \
             if arr.fabric else []
         for si, seg in enumerate(segs):
             if not seg:   # a row with fewer free LUTs than CHAINS: no chain here
@@ -1856,6 +1876,8 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         rep["br_proto"] = [bstat[0], bstat[1], len(br)]   # BlockRAMs on the protocol, address bits on pads
     if cfg.sr_pad is not None:   # after the chains: the reset tree takes what they leave
         rep["sr_tiles"], rep["sr_fails"] = sr_tree(cfg)
+    if cfg.__dict__.get("pin_drv") is not None:
+        rep["pin_out"], rep["pin_miss"] = len(cfg.pin_drv), cfg.pin_miss
     if OPTS:   # --opt comb / combcfg / en: LUT modes, the EN tree (lutmodes)
         rep.update(lutmodes.after_chains(cfg, bias))
     return rep

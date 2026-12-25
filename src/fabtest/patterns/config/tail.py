@@ -155,7 +155,7 @@ def reverse_compact(spec, work: Path, run: Path, name: str | None = None, jobs: 
     n = meta["n"]
     import random
     smp = sorted(random.Random(meta["seed"]).sample(range(len(faults)), n)) if n < len(faults) else list(range(n))
-    nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    nl = fastsim.Netlist("fabtest", pipeline.netlist_of(work, run))
     arr = pipeline.model(spec)
     det = bytearray(n)
     first = {}
@@ -265,7 +265,7 @@ def tail(spec, work: Path, run: Path, to: int, rnd: int = 8, mode: str = "router
     if po["mem_init"]:
         fr.MEM_INIT = 1
     fr.OPTS = {**po["opts"], **(opts or {})}
-    nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    nl = fastsim.Netlist("fabtest", pipeline.netlist_of(work, out))
     with (work / "synth" / "faults.csv").open() as fh:
         faults = {f["id"]: f for f in csv.DictReader(fh)}
     codes = pk.load_codes(arr, weights) if weights else None

@@ -55,6 +55,8 @@ import heapq
 import math
 from collections import defaultdict, deque
 
+from fabtest.patterns.config import pindir
+
 
 def _fr():
     from fabtest.patterns.config import fab_router
@@ -88,7 +90,7 @@ def chain_block(cfg, bias: int) -> tuple[int, int]:
         nch = cyc[(bias + ri) % len(cyc)] if mask & 1 else fr.CHAINS
         nch = max(1, min(nch, n)) if n else 0
         segs = [order[i * n // nch:(i + 1) * n // nch] for i in range(nch)]
-        pads = fr.pads_near(arr, y, ("A_I_top", "B_I_top", "A_T_top", "B_T_top"))[:4] \
+        pads = pindir.end_pads(cfg, y, _PADS) \
             if arr.fabric else []
         for si, seg in enumerate(segs):
             if not seg:
@@ -196,7 +198,7 @@ def chain_block_x(cfg, bias: int, mask: int, cyc: list) -> tuple[int, int]:
         for ri, y in enumerate(ys):
             nch, rev, st, off, pr = _knobs(mask, bias, ri, cyc)
             row = sorted((t for t in arr.lut_tiles if t[1] == y), key=lambda t: t[0] if rev else -t[0])
-            pads_row = fr.pads_near(arr, y, _PADS)[:4] if arr.fabric else []
+            pads_row = pindir.end_pads(cfg, y, _PADS) if arr.fabric else []
             groups.append((ri, [o for t in row for o in letters(t, st, off)], nch, pr, pads_row))
     elif mode == "snake":   # boustrophedon through all rows: consecutive tiles stay adjacent
         order, nch, pr = [], 0, None
@@ -249,7 +251,9 @@ def chain_block_x(cfg, bias: int, mask: int, cyc: list) -> tuple[int, int]:
             if pads is not None:   # rows: the row's own pads, chain si at (si + h) % 4
                 ok = bool(pads) and nch > 1 and fr.route_to(cfg, end, {pads[(si + hp) % len(pads)]})
             else:   # snake / columns: a free pad of the rows nearest to the chain end
-                cand = [p for p in fr.pads_near(arr, seg[-1][0][1], _PADS) if p not in used][:4] \
+                only = cfg.__dict__.get("pin_out")   # --opt pindir
+                cand = [p for p in fr.pads_near(arr, seg[-1][0][1], _PADS)
+                        if p not in used and (only is None or p in only)][:4] \
                     if arr.fabric else []
                 pick = cand[hp % len(cand)] if cand else None
                 ok = pick is not None and nch > 1 and fr.route_to(cfg, end, {pick})

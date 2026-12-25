@@ -70,7 +70,8 @@ def config_x(ff, data: dict, c: int, nl=None) -> dict:
     flop_of = {ff.canon(t, f"L{x}_O"): (t, x) for (t, x) in regs}
     fin = {(t, x): (fabric.lut_index_nets(ff, t, x, luts[t][x][1]), ff.canon(t, f"L{x}_SR"),
                     ff.canon(t, f"L{x}_EN")) for (t, x) in regs}
-    pads = [k for k, n in enumerate(ff.border_out) if PADS.search(n)]
+    outs = fabric.observed(ff, sels)   # the pad outputs; the shared pins of route --opt pindir
+    pads = [k for k, n in enumerate(outs) if outs is not ff.border_out or PADS.search(n)]
     origin = {f: frozenset({f"power-up {ff.tn(f[0])}"}) for f in regs}
 
     def label_c(n):
@@ -154,7 +155,7 @@ def config_x(ff, data: dict, c: int, nl=None) -> dict:
         memo2: dict = {}
         xs = set()
         for j in pads:
-            n = ff.border_out[j]
+            n = outs[j]
             if _isx(post[n]):
                 xs.add(j)
                 xpad[j] += 1
@@ -162,7 +163,7 @@ def config_x(ff, data: dict, c: int, nl=None) -> dict:
                     by_src[s] += 1
         model_x.append(xs)
         xvec.append(len(xs))
-        post_src.append({j: srcs(post, ff.border_out[j], memo2, origin) for j in xs})
+        post_src.append({j: srcs(post, outs[j], memo2, origin) for j in xs})
 
     post_src: list[dict] = []
     flags, _exp = fabric.seq_expected(ff, sels, None, vecs, luts, partial=True, trace=trace)
@@ -173,7 +174,7 @@ def config_x(ff, data: dict, c: int, nl=None) -> dict:
          "x_model": round(100 * sum(xvec) / max(nv * npad, 1), 3),
          "x_vectors_after_pulse": len(after), "first_x_after_pulse": after[0] if after else None,
          "last_x": max((k for k in range(nv) if xvec[k]), default=None),
-         "per_pad": {ff.border_out[j]: round(100 * xpad[j] / nv, 1) for j in pads},
+         "per_pad": {outs[j]: round(100 * xpad[j] / nv, 1) for j in pads},
          "per_vector": "".join("." if n == 0 else str(min(n, 9)) for n in xvec),
          "sources": dict(by_src.most_common())}
     if nl is not None and pads:
@@ -184,7 +185,7 @@ def config_x(ff, data: dict, c: int, nl=None) -> dict:
         except RuntimeError as err:   # the fault-free check fails: the config is left out anyway
             e["gates_error"] = str(err)
             return e
-        oi = pads   # st.out_names in border_out order (as trackcmp.x_profile reads them)
+        oi = pads   # st.out_names in the order of outs (as trackcmp.x_profile reads them)
         samp = [k for k in range(nv) if flags[k]]
         gx = [0] * nv
         pess, pess_src = 0, Counter()
@@ -211,7 +212,7 @@ def xreport(spec, work, run, only=None, gates: bool = False, top: int = 6) -> tu
     nl = None
     if gates:
         from fabtest.sim.fastsim import fastsim
-        nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+        nl = fastsim.Netlist("fabtest", pipeline.netlist_of(work, run))
     out, L = [], [f"fabtest xreport: {run.name}, {len(data['configs'])} configs"
                   f"{' (model and gates)' if gates else ' (model)'}",
                   "  per vector: . = no pad output X, n = n pad outputs X; pulse = the SR pulse vector",

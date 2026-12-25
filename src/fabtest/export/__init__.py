@@ -426,6 +426,10 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
     n_cfg = len(data["configs"])
     if only is not None and not all(0 <= c < n_cfg for c in only):   # before anything is removed
         raise SystemExit(f"fabtest export: --only {','.join(map(str, only))}: the run has configs 0 to {n_cfg - 1}")
+    from fabtest.sim import pins as shared
+    if shared.used_by(data):
+        raise SystemExit("fabtest export: these configs test through shared pins (route --opt pindir=1); the export "
+                         "writes pad inputs and outputs apart and cannot write them yet")
     # manifest.json marks a finished export (fabtest run trusts it): it goes first and is
     # written last, so an interrupted export is never taken as up to date
     (out / "manifest.json").unlink(missing_ok=True)

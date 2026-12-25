@@ -44,6 +44,36 @@ def _deps(op: str, a) -> list[str]:
     return list(a)
 
 
+def pin_dirs(arr, sels: dict) -> dict | None:
+    """(W_IO tile, "A" / "B") -> "o" (the pad drives the pin once the reset pad falls) or "i" (an
+    input), from the "__pin" markers of a config that tests through shared pins (route --opt
+    pindir); None in any other config."""
+    d = {(t, p): m[k] for t in getattr(arr, "io_tiles", ()) if (m := sels.get(t, {}).get("__pin"))
+         for k, p in enumerate("AB")}
+    return d or None
+
+
+def observed(arr, sels: dict) -> list[str]:
+    """The nets a config is read at: every border output; with "__pin" markers the pins of the
+    pads that drive."""
+    d = pin_dirs(arr, sels)
+    return arr.border_out if d is None else [arr.canon(t, f"{p}_O") for (t, p), v in d.items() if v == "o"]
+
+
+def grade_ops(arr, sels: dict) -> tuple[list, list[str]]:
+    """(ops, observed nets) of the router's grade. In a "__pin" config the pin of a driving pad is a
+    net of its own, "<net>|pin", and what the fabric reads from that pad is the tester's value: the
+    grade has every LUT combinational, so a memory pin on such a pad would close a loop through the
+    memory that the registered fabric does not have."""
+    ops, d = arr.ops(sels), pin_dirs(arr, sels)
+    if d is None:
+        return ops, arr.border_out
+    outs = set(observed(arr, sels))
+    first = [(n, "b", a[1]) for n, _op, a in ops if n in outs]
+    return first + [(f"{n}|pin", op, a) if n in outs else (n, op, a) for n, op, a in ops], \
+        [f"{n}|pin" for n in observed(arr, sels)]
+
+
 def _muladd_bit(get, a, width: int) -> int:
     """Op Mb: Q bit k of a MULADD at config 0 from the inputs it depends on (the others 0,
     which cannot change bit k); get(net) -> bit vector."""
@@ -164,11 +194,15 @@ class Array:
             if self.ttype(t) == "W_IO":   # W_IO BELs (model/wio_model.py)
                 from fabtest.model import wio_model as wm
                 wq = sel.get("__wq") or getattr(self, "wq", False)
-                for p in "AB":
+                pin = sel.get("__pin")
+                for k, p in enumerate("AB"):
                     raw[cn(f"{p}_O")] = ("b", cn(f"{p}_O_top"))
+                    if pin and pin[k] == "o":   # route --opt pindir: the shared pin, the pad's own
+                        # output unless T releases it (T = 1: the tester's value)
+                        raw[cn(f"{p}_O")] = ("s", [cn(f"{p}_I"), cn(f"{p}_O_top"), cn(f"{p}_T")])
                     # A_Q / B_Q: the pad of the edge before (op r) in a config marked "__wq"
                     # (route --opt wioreg), else unknown and never selected (X until clocked)
-                    raw[cn(f"{p}_Q")] = ("r", cn(f"{p}_O_top")) if wq else ("c", 0)
+                    raw[cn(f"{p}_Q")] = ("r", cn(f"{p}_O" if pin else f"{p}_O_top")) if wq else ("c", 0)
                     raw[cn(f"{p}_I_top")] = ("b", cn(f"{p}_I"))
                     raw[cn(f"{p}_T_top")] = ("n", cn(f"{p}_T"))
                 cb = sel.get("__cbits", 0)
@@ -422,7 +456,7 @@ def chunk_map(fn, arr, sels, chunks: list, *rest) -> list:
 
 def grade(arr: Array, sels: dict, only: list | None = None) -> dict:
     """grade_chunk over chunks of at most GRADE_CHUNK muxes (memory)."""
-    ops = arr.ops(sels)
+    ops, _outs = grade_ops(arr, sels)
     vals = {n for n, _, _ in ops}
     muxes = [(t, o) for t in arr.tiles for o, m in arr.MT(t).items() if arr.canon(t, m.net) in vals] \
         if only is None else only
@@ -438,7 +472,8 @@ def grade_chunk(arr: Array, sels: dict, only: list, ops=None) -> dict:
     (or the (tile, mux) pairs in `only`) in one pass: lane block 0 is the
     fault-free array, block i + 1 flips the output net of mux i at every
     sample (Python ints as wide bit vectors: samples x blocks)."""
-    ops = ops or arr.ops(sels)
+    gops, outs = grade_ops(arr, sels)
+    ops = ops or gops
     muxes = only
     NS, FULL = arr.NS, arr.FULL
     nb = len(muxes) + 1
@@ -482,7 +517,7 @@ def grade_chunk(arr: Array, sels: dict, only: list, ops=None) -> dict:
             r ^= flip[n]
         v[n] = r
     diff = 0
-    for n in arr.border_out:
+    for n in outs:
         w = v[n]
         diff |= w ^ ((w & FULL) * REP)
     base = {n: w & FULL for n, w in v.items()}
@@ -643,6 +678,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     if luts is None:
         luts = {t: {x: (sc.cell.XOR_TT, 0, 1, plan[t][x][2]) for x in sc.LUTS} for t in arr.lut_tiles}
     ops = arr.ops(sels, luts)
+    outs = observed(arr, sels)
     q = {(t, x): (1, 1) for t in arr.lut_tiles for x in sc.LUTS}
     flop_of = {arr.canon(t, f"L{x}_O"): (t, x) for t in arr.lut_tiles for x in sc.LUTS}
     regs = [(t, x) for t in arr.lut_tiles for x in sc.LUTS if luts[t][x][2]]
@@ -934,7 +970,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     # the nets read between the steps (below): only their wire copies are made
     need = None
     if gen_mode != "full" and (trace is None or reads is not None):
-        need = set(arr.border_out) | set(reads or ()) | set(oreg) | set(wsrc.values())
+        need = set(outs) | set(reads or ()) | set(oreg) | set(wsrc.values())
         for _tt, _rv, idx, srn, enn in flops:
             need.update(idx, (srn, enn))
         for p in rf.values():
@@ -976,7 +1012,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             pre, v = v, comb(inp)
             if trace is not None:
                 trace(len(flags), pre, v)
-            e = "".join("x" if v[n][0] and v[n][1] else str(v[n][0]) for n in arr.border_out)
+            e = "".join("x" if v[n][0] and v[n][1] else str(v[n][0]) for n in outs)
             flags.append(int(e.count("x") < len(e)))
             if flags[-1]:
                 exp.append(e)
@@ -985,9 +1021,9 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
         flags.append(int(ready))
         if ready:
             v = comb(inp)
-            if any(v[n][0] and v[n][1] for n in arr.border_out):
+            if any(v[n][0] and v[n][1] for n in outs):
                 raise RuntimeError("defined flops but X at a border output")
-            exp.append("".join(str(v[n][0]) for n in arr.border_out))
+            exp.append("".join(str(v[n][0]) for n in outs))
     return flags, exp
 
 
@@ -1014,5 +1050,13 @@ def stim_clocked(arr: Array, name: str, sels: dict, order: list[int], plan: dict
         r1[-1] = 1
         rows += [r0, r1, r0.copy()]
         sample += [0, 0, f]
-    return fastsim.Stim(name, base.in_names, np.array(rows), np.array(sample, dtype=np.uint8),
-                        base.out_names, exp, n_load=n_cfg)
+    in_names, out_names = base.in_names, base.out_names
+    dirs = pin_dirs(arr, sels)
+    if dirs is not None:   # the tester's side of the pads (sim/pins.py): <pad>_EXT in, <pad>_PIN out
+        top = {k: arr.port(n).removesuffix("_O_top") for k, n in
+               zip(((t, p) for t in arr.io_tiles for p in "AB"), arr.border_in)}
+        ext = {f"{q}_O_top": f"{q}_EXT" for q in top.values()}
+        in_names = [ext.get(n, n) for n in in_names]
+        out_names = [f"{top[k]}_PIN" for k, v in dirs.items() if v == "o"]
+    return fastsim.Stim(name, in_names, np.array(rows), np.array(sample, dtype=np.uint8),
+                        out_names, exp, n_load=n_cfg)
