@@ -1058,5 +1058,30 @@ def stim_clocked(arr: Array, name: str, sels: dict, order: list[int], plan: dict
         ext = {f"{q}_O_top": f"{q}_EXT" for q in top.values()}
         in_names = [ext.get(n, n) for n in in_names]
         out_names = [f"{top[k]}_PIN" for k, v in dirs.items() if v == "o"]
-    return fastsim.Stim(name, in_names, np.array(rows), np.array(sample, dtype=np.uint8),
-                        out_names, exp, n_load=n_cfg)
+        rst = next((t, sels[t]["__rst"][0]) for t in arr.io_tiles if "__rst" in sels.get(t, {}))
+        sample, exp, clash = tester_drives(arr, dirs, rst, vecs, sample, exp, n_cfg)
+    st = fastsim.Stim(name, in_names, np.array(rows), np.array(sample, dtype=np.uint8),
+                      out_names, exp, n_load=n_cfg)
+    if dirs is not None:   # for the export: the pad that turns the directions, clash of tester_drives
+        st.pads = {"reset": top[rst], "clash": clash}
+    return st
+
+
+def tester_drives(arr, dirs: dict, rst, vecs: list[int], sample: list[int], exp: list[str], n_cfg: int):
+    """(sample, expected values, clash) of a "__pin" config without the vectors in which the reset pad rst
+    (W_IO tile, "A" / "B") is high: the tester then drives the driving pads' pins itself, and one wire
+    cannot be driven and compared at once (at a second pulse nobody drives them). clash: those of them in which a pad drives, or may
+    drive, against the tester."""
+    j = arr.border_in.index(f"PAD/{arr.out_or_pad(rst[0], f'{rst[1]}_O_top')}")
+    pads = [arr.border_in.index(f"PAD/{arr.out_or_pad(t, f'{p}_O_top')}") for (t, p), v in dirs.items() if v == "o"]
+    sample, left, clash, it = list(sample), [], [], iter(exp)
+    for k, v in enumerate(vecs):
+        i = n_cfg + 3 * k + 2
+        e = next(it) if sample[i] else "x" * len(pads)
+        if (v >> j) & 1:
+            sample[i] = 0
+            if any(c != str((v >> p) & 1) for c, p in zip(e, pads)):
+                clash.append(k)
+        elif sample[i]:
+            left.append(e)
+    return sample, left, clash

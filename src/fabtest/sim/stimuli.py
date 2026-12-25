@@ -134,9 +134,12 @@ def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
         ats = set(at) if isinstance(at, list) else {at}
         dirs = fabric.pin_dirs(ff, sels)
         if dirs is not None:   # "__pin": the reset pad also releases the driving pads, so it is high
-            ats |= set(range(min(ats)))   # from the first vector; then the tester lets their pins go (0)
+            ats |= set(range(min(ats)))   # from the first vector
             drv = sum(1 << i for i, v in enumerate(dirs.values()) if v == "o")
-            vecs = [v if k in ats else v & ~drv for k, v in enumerate(vecs)]
+            fall = next(k for k in range(len(vecs) + 1) if k not in ats)
+            # then the tester lets their pins go (0) for good: at a second pulse the pads may release a clock
+            # late (the reset pad's input flop, --opt wioreg=1) and would drive against it
+            vecs = [v if k < fall else v & ~drv for k, v in enumerate(vecs)]
         vecs = [v | (1 << j) if k in ats else v & ~(1 << j) for k, v in enumerate(vecs)]
     return vecs
 
