@@ -55,8 +55,8 @@ wire per pad, the configs of `route --opt pindir=1` reach (stuck-at, 10,000 faul
 
 | fabric | pads | every output read | shared pins only |
 |---|---|---|---|
-| demo | 28 | 98.30% (96 configs) | 97.88% (96 configs) |
-| F1 | 4 | 97.66% (71 configs) | 96.97% (96 configs) |
+| demo | 28 | 98.30% (96 configs) | 97.83% (96 configs) |
+| F1 | 4 | 97.66% (71 configs) | 96.95% (96 configs) |
 
 | other parts | coverage |
 |---|---|
@@ -161,9 +161,25 @@ Every pad is an input up to the reset pulse, so the memories get their start val
 the pads drive and only those pins are compared. The reset pad switches the directions, and the driving half
 changes with the config. The option goes on each `route` command above (`--opt pindir=1`, `--opt
 wioreg=1,pindir=1`, ..); `tail` takes it over from the configs. The fault simulation then puts the pads
-into the netlist (`sim/pins.py`). The tester has to drive through a resistor and let the driving pads go
-when the reset pad falls. All 96 configs on F1 and 4 on the demo replay on the RTL with two-way pads
-without a difference. `export` does not write these configs yet.
+into the netlist (`sim/pins.py`). While the reset pad is high the tester drives the driving pads itself, so
+nothing is compared then; once it has let them go it never drives them again in that config.
+
+`export` writes these configs with one column per chip pad, `PAD[k]` for `O_top[k]`, `I_top[k]` and
+`T_top[k]` of `eFPGA_top`:
+
+| code | the tester |
+|---|---|
+| `0` `1` | drives the pad |
+| `L` `H` | has let go of the pad and compares |
+| `Z` | has let go of the pad |
+
+What it needs from the tester: drive through a resistor (a faulty pad may drive against it), pull a pad
+that nobody drives low, and drive no pad during a load. The first line sets only the reset pad, which
+turns every pad into an input before the others are driven. `export stil` writes the pads as `InOut`
+signals with a pull-down. The exported files replay on the RTL with a model of the pads, and the replay
+fails when tester and chip drive a pad at the same time: all 96 configs pass on the demo and on F1. One
+F1 config is also loaded through the bitbang port, so with `CLK`, `resetn`, `s_clk`, `s_data` and the pads
+only (`tests/rtl/test_pins_icarus.py`).
 
 Experimental, off by default (no gain that can be told from noise): the route options
 `comb`, `combcfg`, `srmix`, `bidirfix`, `cutfix`, `dspclr`, `dsppass=2`, `dspxdrop=1` and the

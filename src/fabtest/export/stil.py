@@ -14,7 +14,9 @@ results/<fabric>/<run>/export/stil/
 One tester cycle per CLK period: inputs change at the falling CLK edge (t = 0), CLK rises at
 the half period, outputs are strobed before the next falling edge, as the export's
 testbenches do. A repeated cycle is a Loop; a V lists only the signal groups that change
-(STIL keeps the last value of the others).
+(STIL keeps the last value of the others). Configs that test through shared pins (route --opt
+pindir=1) have one InOut signal per chip pad, with a pull-down: 0 1 drive, L H let go and compare,
+Z let go.
 """
 from __future__ import annotations
 
@@ -32,16 +34,19 @@ CFG_IDLE = {"resetn": "1", "SelfWriteStrobe": "0", "Rx": "1", "s_clk": "0", "s_d
 
 
 def read_vec(path: Path):
-    """INPUTS, OUTPUTS and [(inputs, outputs, clocks)] of a .vec (R n: n more clocks)."""
+    """INPUTS, OUTPUTS and [(inputs, outputs, clocks)] of a .vec (R n: n more clocks). With one column
+    per chip pad (PADS): the pads, None, [(pads, "", clocks)]."""
     ins, outs, rows = [], [], []
     for ln in path.read_text().splitlines():
         if ln.startswith("INPUTS "):
             ins = ln.split()[1:]
         elif ln.startswith("OUTPUTS "):
             outs = ln.split()[1:]
+        elif ln.startswith("PADS "):
+            ins, outs = ln.split()[1:], None
         elif ln.startswith("V "):
-            _, i, o = ln.split()
-            rows.append([i, o, 1])
+            _, i, *o = ln.split()
+            rows.append([i, "".join(o), 1])
         elif ln.startswith("R "):
             rows[-1][2] += int(ln.split()[1])
     return ins, outs, rows
@@ -54,12 +59,15 @@ def lhx(o: str) -> str:
 class Program:
     """The cycles of a test program, grouped as STIL signal groups: cfg (the configuration
     port inputs), pin (the fabric pad inputs), pout (the fabric pad outputs), cout (ComActive,
-    ReceiveLED); per pattern [(values per group, clocks)]."""
+    ReceiveLED); per pattern [(values per group, clocks)]. pad_outs None: pad_ins are the chip's pads,
+    in one group (pad) in place of pin and pout."""
     def __init__(self, cfg_ins, pad_ins, pad_outs, cfg_outs):
-        self.groups = {"cfg": cfg_ins, "pin": pad_ins, "pout": pad_outs, "cout": cfg_outs}
+        self.idle = {"pin": "0" * len(pad_ins), "pout": "X" * len(pad_outs)} if pad_outs is not None else \
+            {"pad": "Z" * len(pad_ins)}
+        self.groups = {"cfg": cfg_ins, **({"pin": pad_ins, "pout": pad_outs} if pad_outs is not None else
+                                          {"pad": pad_ins}), "cout": cfg_outs}
         self.patterns: list[tuple[str, list]] = []
-        self.state = {"cfg": "".join(CFG_IDLE.get(n, "0") for n in cfg_ins), "pin": "0" * len(pad_ins),
-                      "pout": "X" * len(pad_outs), "cout": "X" * len(cfg_outs)}
+        self.state = {"cfg": "".join(CFG_IDLE.get(n, "0") for n in cfg_ins), **self.idle, "cout": "X" * len(cfg_outs)}
 
     def cfg(self, **kw) -> str:
         """The cfg group with the given pins changed (SelfWriteData=word sets all 32 bits)."""
@@ -87,8 +95,7 @@ class Program:
         # every config from the testbench's start values: pads 0, config inputs idle (the
         # fault simulation's assumption: the pads do not matter during the load)
         self.state["cfg"] = "".join(CFG_IDLE.get(n, "0") for n in self.groups["cfg"])
-        self.add(c, RESET_CLOCKS, cfg=self.cfg(resetn=0), pin="0" * len(self.groups["pin"]),
-                 pout="X" * len(self.groups["pout"]), cout="X" * len(self.groups["cout"]))
+        self.add(c, RESET_CLOCKS, cfg=self.cfg(resetn=0), cout="X" * len(self.groups["cout"]), **self.idle)
         self.add(c, AFTER_RESET, cfg=self.cfg(resetn=1))
         hdr, frame, idle = load["header_words"], load["words_per_frame"], load["idle_clocks_after_frame"]
         for w, x in enumerate(words):
@@ -101,6 +108,12 @@ class Program:
 
     def vectors(self, c: list, vec: Path):
         ins, outs, rows = read_vec(vec)
+        if "pad" in self.groups:
+            assert ins == self.groups["pad"] and outs is None, vec
+            for i, _, n in rows:
+                self.add(c, n, pad=i)
+            self.add(c, 0, **self.idle)
+            return
         assert ins == self.groups["pin"] and outs == self.groups["pout"], vec
         for i, o, n in rows:
             self.add(c, n, pin=i, pout=lhx(o))
@@ -110,6 +123,8 @@ class Program:
         ins, outs, rows = read_vec(vec)
         assert ins == self.groups["cfg"] and outs == self.groups["cout"], vec
         c: list = []
+        if "pad" in self.groups:
+            self.state.update(self.idle)   # the tester drives no pad during the session
         for i, o, n in rows:
             self.add(c, n, cfg=i, cout=lhx(o))
         self.add(c, AFTER_LOAD, cfg=self.cfg(SelfWriteStrobe=0), cout="X" * len(self.groups["cout"]))
@@ -121,7 +136,8 @@ class Program:
 def build(export: Path) -> Program:
     from fabtest.export import PORT_INS, PORT_OUTS
     m = json.loads((export / "manifest.json").read_text())
-    p = Program(PORT_INS, m["pins"]["inputs"], m["pins"]["outputs"], PORT_OUTS)
+    pins = m["pins"]
+    p = Program(PORT_INS, pins.get("pads") or pins["inputs"], None if "pads" in pins else pins["outputs"], PORT_OUTS)
     order = [r.split(",")[1] for r in (export / "plan.csv").read_text().splitlines()[1:]] \
         if (export / "plan.csv").exists() else []
     names = [n for n in order if n in m["configs"]] + sorted(n for n in m["configs"] if n not in order)
@@ -145,17 +161,19 @@ def write(p: Program, path: Path, title: str) -> None:
     L = ["STIL 1.0;", "", "Header {", f"    Title {q(title)};",
          '    Source "fabtest stil: from the export (bitstreams, vectors, ports)";', "}", "", "Signals {",
          '    "CLK" In;']
-    for g, d in (("cfg", "In"), ("pin", "In"), ("pout", "Out"), ("cout", "Out")):
-        L += [f"    {q(n)} {d};" for n in p.groups[g]]
+    kind = {"cfg": "In;", "pin": "In;", "pad": "InOut { Termination TerminateLow; }", "pout": "Out;", "cout": "Out;"}
+    for g in p.groups:
+        L += [f"    {q(n)} {kind[g]}" for n in p.groups[g]]
     L += ["}", "", "SignalGroups {"]
-    for g in ("cfg", "pin", "pout", "cout"):
+    for g in p.groups:
         L.append(f"    {q(g)} = '" + " + ".join(q(n) for n in p.groups[g]) + "';")
     h, s = PERIOD_NS // 2, PERIOD_NS * 95 // 100
+    wave = {"cfg": "01 { '0ns' D/U; }", "pin": "01 { '0ns' D/U; }",
+            "pad": f"01Z {{ '0ns' D/U/Z; }} LH {{ '0ns' Z; '{s}ns' L/H; }}",
+            "pout": f"LHX {{ '0ns' X; '{s}ns' L/H/X; }}", "cout": f"LHX {{ '0ns' X; '{s}ns' L/H/X; }}"}
     L += ["}", "", "Timing {", '    WaveformTable "wft" {', f"        Period '{PERIOD_NS}ns';", "        Waveforms {",
           f"            \"CLK\" {{ P {{ '0ns' D; '{h}ns' U; }} }}",
-          "            \"cfg\" { 01 { '0ns' D/U; } }", "            \"pin\" { 01 { '0ns' D/U; } }",
-          f"            \"pout\" {{ LHX {{ '0ns' X; '{s}ns' L/H/X; }} }}",
-          f"            \"cout\" {{ LHX {{ '0ns' X; '{s}ns' L/H/X; }} }}",
+          *(f'            "{g}" {{ {wave[g]} }}' for g in p.groups),
           "        }", "    }", "}", "", 'PatternBurst "fabtest" {', "    PatList {"]
     L += [f"        {q(n)};" for n, _ in p.patterns]
     L += ["    }", "}", "", 'PatternExec { PatternBurst "fabtest"; }', ""]
@@ -165,7 +183,7 @@ def write(p: Program, path: Path, title: str) -> None:
             fh.write(f'Pattern {q(name)} {{\n    W "wft";\n')
             last = None
             for st, n in cycles:
-                ch = [g for g in ("cfg", "pin", "pout", "cout") if last is None or st[g] != last[g]]
+                ch = [g for g in p.groups if last is None or st[g] != last[g]]
                 body = "V { " + ('"CLK" = P; ' if last is None else "") + " ".join(f"{q(g)} = {st[g]};" for g in ch) + " }"
                 fh.write(f"    Loop {n} {{ {body} }}\n" if n > 1 else f"    {body}\n")
                 last = st
@@ -261,28 +279,29 @@ endmodule
 def replay(spec, export: Path, prog: dict, names: list[str], out: Path, groups: dict) -> str:
     """Icarus on the fabric RTL (the export's tb/files.f) with the cycles of the patterns
     `names` read back from fabtest.stil."""
-    from fabtest.export import testbench
+    from fabtest.export import pad_bits, testbench
     out.mkdir(parents=True, exist_ok=True)
-    ins, outs = groups["pin"], groups["pout"]
+    by_pad = "pad" in groups
+    ins, outs = (groups["pad"], None) if by_pad else (groups["pin"], groups["pout"])
     runs = []
     for n in names:
         rows, ncyc = [], 0
         for st, c in prog[n]:
-            e = st["pout"].replace("X", "0").replace("L", "0").replace("H", "1")
-            k = "".join("0" if x == "X" else "1" for x in st["pout"])
+            pads = pad_bits(st["pad"]) if by_pad else st["pin"] + st["pout"].replace("X", "0").replace("L", "0").replace(
+                "H", "1") + "".join("0" if x == "X" else "1" for x in st["pout"])
             ce = st["cout"].replace("X", "0").replace("L", "0").replace("H", "1")
             ck = "".join("0" if x == "X" else "1" for x in st["cout"])
             ncyc += c
-            rows.append(format(c, "032b") + (st["cfg"] + st["pin"] + e + k + ce + ck)[::-1])
+            rows.append(format(c, "032b") + (st["cfg"] + pads + ce + ck)[::-1])
         (out / f"{n}.mem").write_text("\n".join(rows) + "\n")
         runs.append((n, len(rows), ncyc))
     tb = testbench(spec, ins, outs, extra=None).split("module fabtest_tb;", 1)[1]
-    decl = re.search(r"localparam HDR[^\n]*\n(.*?)\nalways", tb, flags=re.S).group(1)
+    decl = re.search(r"localparam HDR[^\n]*\n(.*?)\nalways #", tb, flags=re.S).group(1)
     conn = re.search(r"eFPGA_top dut \(\n(.*?)\n\);", tb, flags=re.S).group(1)
-    drive = "\n".join(f"        {p} = v[{k}];" for k, p in enumerate(ins))
-    obs = "{" + ", ".join(outs[::-1]) + "}"
+    ni, no, obs = re.search(r"NI = (\d+), NO = (\d+).*?wire \[NO - 1:0\] obs = ([^;]*);", tb, flags=re.S).groups()
+    drive = "\n".join(re.findall(r"^ +\S+ = v\[\d+\];$", tb, flags=re.M))
     t = TB
-    for k_, v_ in {"@NI@": str(len(ins)), "@NO@": str(len(outs)), "@NE@": str(max(r[1] for r in runs)), "@DECL@": decl,
+    for k_, v_ in {"@NI@": ni, "@NO@": no, "@NE@": str(max(r[1] for r in runs)), "@DECL@": decl,
                    "@CONN@": conn, "@DRIVE@": drive, "@OBS@": obs}.items():
         t = t.replace(k_, v_)
     (out / "fabtest_stil_tb.v").write_text(t)

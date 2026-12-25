@@ -10,6 +10,7 @@ results/<fabric>/<run>/export/
                          a longer bitstream is not padded, see manifest hex_note)
   vectors/<cfg>.vec      per vector the chip inputs and the expected chip outputs (0 / 1 / x:
                          not checked), after the load; one UserCLK (= CLK) cycle per vector
+                         Configs of route --opt pindir=1: one column per chip pad (pad_table)
   vectors/<cfg>.mem      the same for the testbench ($readmemb: inputs, expected, mask)
   tb/fabtest_tb.v        Icarus testbench: load through SelfWriteData, apply, compare
   tb/run_icarus.sh       compile once, run every exported config
@@ -210,11 +211,76 @@ def vector_table(st, spec) -> tuple[list, list, list]:
     return ins, outs, table
 
 
+def chip_pads(spec) -> list[tuple[str, str]]:
+    """[(fabric pad, chip pad)] for configs that test through shared pins: PAD[k] is the one wire of the
+    three eFPGA_top ports O_top[k] (into the fabric), I_top[k] and T_top[k] (1: the pad drives). The I/O
+    cells around eFPGA_top belong to the chip; the testbench has a model of them."""
+    pm, out = pins(spec), []
+    for p in pm:
+        if p.endswith("_O_top"):
+            q = p.removesuffix("_O_top")
+            got = [_pin_key(pm.get(f"{q}_{x}_top", "-")) for x in "OIT"]
+            if [n for n, _ in got] != ["O_top", "I_top", "T_top"] or len({k for _, k in got}) != 1:
+                raise SystemExit(f"fabtest export: {q} is on {got} of eFPGA_top, not on O_top, I_top and T_top "
+                                 "with one index: its chip pad is unknown")
+            out.append((q, f"PAD[{got[0][1]}]"))
+    return sorted(out, key=lambda x: _pin_key(x[1]))
+
+
+def pad_table(st, spec) -> tuple[list, list]:
+    """(chip pads, [a string with one character per pad] per vector) of a config that tests through
+    shared pins:
+
+      0 1  the tester drives the pad
+      L H  the tester has let go of the pad, the chip drives it: compare
+      Z    the tester has let go of the pad, nothing to compare
+
+    The first line is one clock before the config's vectors, with the reset pad high and nothing else
+    driven: it turns every pad into an input before the tester drives them."""
+    pads, rst = chip_pads(spec), st.pads["reset"]
+    if st.pads["clash"]:
+        raise SystemExit(f"fabtest export: {st.name}: a pad may drive against the tester in vectors {st.pads['clash'][:8]}")
+    col = {q: st.in_names.index(f"{q}_EXT") for q, _ in pads}
+    out = {n.removesuffix("_PIN"): k for k, n in enumerate(st.out_names)}
+    exp, table, gone = iter(st.expected), ["".join("1" if q == rst else "Z" for q, _ in pads)], False
+    for r in range(st.n_load, len(st.rows), 3):
+        v = {q: str(int(st.rows[r][c])) for q, c in col.items()}
+        e = next(exp) if st.sample[r + 2] else "x" * len(out)
+        gone |= v[rst] == "0"
+        if gone:   # the driving pads: the tester lets go for good, a 0 is what its pull-down gives
+            assert all(v[q] == "0" for q in out), st.name
+            v.update({q: {"0": "L", "1": "H", "x": "Z"}[e[k]] for q, k in out.items()})
+        table.append("".join(v[q] for q, _ in pads))
+    return [p for _, p in pads], table
+
+
+def pad_bits(row: str) -> str:
+    """A row of pad_table for the testbenches: per pad the driven value, then per pad whether the
+    tester drives, the expected value, whether to compare."""
+    return "".join("1" if c in s else "0" for s in ("1", "01", "H", "LH") for c in row)
+
+
+def load_note(name: str, load: dict) -> list[str]:
+    return [f"# load: {name}.bin on SelfWriteData, one word per CLK cycle with SelfWriteStrobe high; after the",
+            f"# {load['header_words']} header words, {load['idle_clocks_after_frame']} cycles with SelfWriteStrobe "
+            f"low after every {load['words_per_frame']} words (one frame)"]
+
+
+def write_pad_vectors(path: Path, name: str, pads, table, load: dict) -> None:
+    L = [f"# fabtest test vectors through the chip's pads, config {name}: after the bitstream load, per vector",
+         "# V <one character per pad>", *load_note(name, load),
+         "# 0 1: the tester drives the pad, through a resistor (a faulty pad may drive against it);",
+         "# L H: the tester lets go of the pad and compares; Z: it lets go. A pad nobody drives must be",
+         "# pulled low. During the load the tester drives no pad.",
+         "# Pads set or let go at the falling CLK edge, one rising edge, compared at the next falling edge",
+         "PADS " + " ".join(pads)]
+    path.with_suffix(".vec").write_text("\n".join(L + [f"V {r}" for r in table]) + "\n")
+    path.with_suffix(".mem").write_text("\n".join(pad_bits(r)[::-1] for r in table) + "\n")
+
+
 def write_vectors(path: Path, name: str, ins, outs, table, load: dict) -> None:
     L = [f"# fabtest test vectors, config {name}: after the bitstream load, per vector V <inputs> <expected>",
-         f"# load: {name}.bin on SelfWriteData, one word per CLK cycle with SelfWriteStrobe high; after the",
-         f"# {load['header_words']} header words, {load['idle_clocks_after_frame']} cycles with SelfWriteStrobe "
-         f"low after every {load['words_per_frame']} words (one frame)",
+         *load_note(name, load),
          "# inputs applied at the falling CLK edge, one rising edge, outputs compared at the next falling",
          "# edge; x = not compared",
          "INPUTS " + " ".join(ins), "OUTPUTS " + " ".join(outs)]
@@ -231,19 +297,45 @@ def write_vectors(path: Path, name: str, ins, outs, table, load: dict) -> None:
 
 # ------------------------------------------------------------ testbench
 
+PADS_TB = """// the chip's pads: one wire each for O_top, I_top and T_top (1: the pad drives). The tester drives
+// through a resistor (pull strength: a pad that drives wins); a pad nobody drives is pulled low
+wire [@N@:0] PAD;
+reg [@N@:0] pad_v = 0, pad_drive = 0;
+genvar g;
+generate for (g = 0; g <= @N@; g = g + 1) begin : io
+    assign (strong1, strong0) PAD[g] = T_top[g] ? I_top[g] : 1'bz;
+    assign (pull1, pull0) PAD[g] = pad_drive[g] ? pad_v[g] : 1'bz;
+    assign (weak1, weak0) PAD[g] = 1'b0;
+    assign O_top[g] = PAD[g];
+end endgenerate
+// the good chip never drives a pad that the tester drives
+always @(posedge CLK) if ((pad_drive & T_top) !== 0) begin
+    $display("FAIL the chip and the tester drive a pad at %0t ps: T_top %b tester %b", $time, T_top, pad_drive);
+    $fatal(1, "fabtest_tb: pads");
+end"""
+
+
 def testbench(spec, ins, outs, template: str = "fabtest_tb.v.in", extra: dict | None = None) -> str:
+    """The testbench for vectors with inputs `ins` and outputs `outs` of eFPGA_top; outs None: `ins` are
+    the chip's pads (pad_table)."""
     top = spec.d["top"]["ports"]
+    shared, pads = outs is None, ins
+    if shared:
+        k = [_pin_key(p)[1] for p in pads]
+        ins, outs = [f"pad_v[{i}]" for i in k] + [f"pad_drive[{i}]" for i in k], pads
     roles_in = {"CLK", "resetn", "SelfWriteStrobe", "SelfWriteData", "Rx", "s_clk", "s_data"}
     ni, no = len(ins), len(outs)
     decl, conn = [], []
     for n, (d, w) in top.items():
         rng = f"[{w - 1}:0] " if w > 1 else ""
-        if d == "input":
+        if d == "input" and not (shared and n == "O_top"):
             init = {"Rx": " = 1'b1", "resetn": " = 1'b1"}.get(n, " = 0")
             decl.append(f"reg {rng}{n}{init};")
         else:
             decl.append(f"wire {rng}{n};")
         conn.append(f"    .{n}({n})")
+    if shared:
+        decl.append(PADS_TB.replace("@N@", str(top["O_top"][1] - 1)))
     bad_in = [p for p in ins if _pin_key(p)[0] in roles_in]
     assert not bad_in, bad_in
     drive = "\n".join(f"            {p} = v[{k}];" for k, p in enumerate(ins))
@@ -427,9 +519,9 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
     if only is not None and not all(0 <= c < n_cfg for c in only):   # before anything is removed
         raise SystemExit(f"fabtest export: --only {','.join(map(str, only))}: the run has configs 0 to {n_cfg - 1}")
     from fabtest.sim import pins as shared
-    if shared.used_by(data):
-        raise SystemExit("fabtest export: these configs test through shared pins (route --opt pindir=1); the export "
-                         "writes pad inputs and outputs apart and cannot write them yet")
+    by_pad = shared.used_by(data)   # route --opt pindir=1: one column per chip pad
+    if by_pad:
+        chip_pads(spec)             # stops here when the pads are unknown, before anything is removed
     # manifest.json marks a finished export (fabtest run trusts it): it goes first and is
     # written last, so an interrupted export is never taken as up to date
     (out / "manifest.json").unlink(missing_ok=True)
@@ -457,7 +549,7 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
     baud = manifest["uart_baud"] = uart_baud(spec)
     stims = {c: rf.build_stim(ff, data, c) for c in idx}
     if kept is None:   # no fault simulation of these configs: check them here
-        nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+        nl = fastsim.Netlist("fabtest", shared.netlist(work, data))
         res = fastsim.fault_free(nl, list(stims.values()))
         kept = {n for n, err in res.items() if err is None}
         for n, err in res.items():
@@ -480,14 +572,20 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
             manifest["hex_note"] = (f"bitstreams of {len(bs)} bytes > {HEX_BYTES}: the .hex files are not padded; "
                                     "raise MAX_BITBYTES in FABulous's Test/makehex.py and testbench to load them there")
             print(f"  note: {manifest['hex_note']}", flush=True)
-        ins, outs, table = vector_table(st, spec)
-        write_vectors(out / "vectors" / name, name, ins, outs, table, load)
+        if by_pad:
+            (ins, table), outs = pad_table(st, spec), None
+            write_pad_vectors(out / "vectors" / name, name, ins, table, load)
+            checked = sum(r.count("L") + r.count("H") for r in table)
+        else:
+            ins, outs, table = vector_table(st, spec)
+            write_vectors(out / "vectors" / name, name, ins, outs, table, load)
+            checked = sum(o.count("0") + o.count("1") for _, o in table)
         nw = len(bs) // 4
         clocks = load_clocks(nw, load)
         manifest["configs"][name] = {
             "bin": f"bitstreams/{name}.bin", "hex": f"bitstreams/{name}.hex", "vec": f"vectors/{name}.vec",
             "bytes": len(bs), "words": nw, "load_clocks": clocks, "vectors": len(table),
-            "checked_outputs": sum(o.count("0") + o.count("1") for _, o in table),
+            "checked_outputs": checked,
             "load_s": {"parallel_50MHz": clocks / CLK_HZ, f"uart_{baud}": len(bs) * 10 / baud},
             "vectors_s_50MHz": len(table) / CLK_HZ}
         runs.append((name, len(bs), len(table)))
@@ -510,7 +608,9 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
         print(f"  port test: {pt[1]} cycles ({pt[3]} lines), then the vectors of {fin}"
               + (f"; LED session: {lt[0]} cycles ({lt[1]} lines)" if lt else ""), flush=True)
     if ins is not None:
-        manifest["pins"] = {"inputs": ins, "outputs": outs}
+        manifest["pins"] = {"inputs": ins, "outputs": outs} if not by_pad else {
+            "pads": ins, "codes": "0 1: the tester drives; L H: it lets go and compares; Z: it lets go",
+            "tester": "drives through a resistor; pulls a pad nobody drives low; drives no pad during a load"}
         write_testbench(spec, out / "tb", ins, outs, load, runs, pt, led=lt)
     # plan.csv comes from the fault simulation, which loads in the fault-simulated frame order:
     # with --canonical the .bin files load another way (REVIEW E1)
