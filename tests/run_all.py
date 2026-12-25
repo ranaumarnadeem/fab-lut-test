@@ -35,6 +35,7 @@ QUICK = {
     "vectors": [T / "model" / "test_vectors.py"],
     "fgrade": [T / "model" / "test_fgrade.py"],
     "wioreg": [T / "model" / "test_wioreg.py"],
+    "pindir": [T / "model" / "test_pindir.py"],
     "rfproto": [T / "patterns" / "test_rfproto.py"],
     "brproto": [T / "patterns" / "test_brproto.py"],
     "stall": [T / "patterns" / "test_route_stall.py"],
@@ -65,6 +66,7 @@ FULL = {
     "r1": [T / "patterns" / "regress_demo.py", "--level", "R1"],
     "model_full": [T / "model" / "test_model_demo.py"],
     "rtl": [T / "rtl" / "test_icarus_replay.py"],
+    "pins_rtl": [T / "rtl" / "test_pins_icarus.py"],   # two-way pads, F1 work dir, else SKIP
     "r2": [T / "patterns" / "regress_demo.py", "--level", "R2"],
     "fabrics": [T / "fabrics" / "test_fabrics.py"],
     "run": [T / "cli" / "test_run.py"],
@@ -80,7 +82,7 @@ EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), abo
 
 
 # no FABulous project, no yosys, no local data: numpy, pybind11, python-sat and a C compiler
-CI = ["vectors", "fgrade", "wioreg", "rfproto", "brproto", "sat", "oracle", "neighbours", "powerup", "transition", "states", "pack", "guards", "stil", "suiteopts", "loader", "front"]
+CI = ["vectors", "fgrade", "wioreg", "pindir", "rfproto", "brproto", "sat", "oracle", "neighbours", "powerup", "transition", "states", "pack", "guards", "stil", "suiteopts", "loader", "front"]
 
 
 def main() -> None:

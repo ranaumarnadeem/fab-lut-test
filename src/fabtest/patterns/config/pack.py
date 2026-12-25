@@ -35,6 +35,7 @@ import time
 from collections import defaultdict
 
 from fabtest.model import fabric
+from fabtest.patterns.config import pindir
 from fabtest.patterns.config import fab_router as fr
 
 MUXNET = re.compile(r"^Tile_X(\d+)Y(\d+)_\w+?\.(?:Tile_X(\d+)Y(\d+)_\w+?\.)?Inst_\w+_switch_matrix\.(\w+)$")
@@ -259,12 +260,12 @@ def _candidates(bias: int):
     packjit = fr.opt("jitter") and fr.opt("packjit")
     r = None if packjit else fr._native_router(g)
     if r is not None:   # the backbone on the native router (same steps), then a Python copy
-        nb = fr.NativeCfg(g, r)
+        nb = fr.NativeCfg(g, r, pindir.outs(g, bias))
         nb.bias, nb._open_work = bias, open_work
         fr.backbone(nb, bias)
         base = _python_cfg(nb)
     else:
-        base = fr.Cfg(g)
+        base = fr.Cfg(g, pindir.outs(g, bias))
         base.bias, base._open_work = bias, open_work
         if packjit:   # observe.py: build_config's route costs (opt-in:
             # measured a loss, unplaced candidates fall back to the greedy cover, which does better)

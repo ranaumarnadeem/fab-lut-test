@@ -397,7 +397,7 @@ def grade(arr, sels: dict, only: list | None = None) -> dict:
     forward cone of its flipped nets; every other net is the fault-free value in every block
     (FABTEST_GRADE_CONE=0: every net, as before; =check: both, compared)."""
     import os
-    ops0 = arr.ops(sels)
+    ops0, outs = fabric.grade_ops(arr, sels)
     vals = {n for n, _, _ in ops0}
     muxes = [(t, o) for t in arr.tiles for o, m in arr.MT(t).items() if arr.canon(t, m.net) in vals] \
         if only is None else only
@@ -415,7 +415,7 @@ def grade(arr, sels: dict, only: list | None = None) -> dict:
         for p, qs in cons.items():
             for q in qs:
                 pred.setdefault(q, []).append(p)
-        reach, stack = set(arr.border_out), list(arr.border_out)
+        reach, stack = set(outs), list(outs)
         while stack:
             for p in pred.get(stack.pop(), ()):
                 if p not in reach:
@@ -572,7 +572,7 @@ def grade_chunk(arr, sels: dict, only: list, ops: list, loop: set, ctx=None) -> 
     else:
         v, xm = evaluate(arr, ops, loop, L, flip)
     diff = 0
-    for n in arr.border_out:
+    for n in fabric.grade_ops(arr, sels)[1]:
         if cone is not None and n not in cone:
             continue   # the fault-free value in every block: no difference
         w = v[n]

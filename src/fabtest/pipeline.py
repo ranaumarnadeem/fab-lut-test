@@ -255,6 +255,13 @@ def _stims(spec, cfg_path: Path, only: list[int] | None = None, ff=None, jobs: i
     return rf.build_stims(ff, cfg_path, only=only, quiet=True, jobs=jobs, prog=prog or rf.STEP)
 
 
+def netlist_of(work: Path, run: Path) -> Path:
+    """The netlist the run's configs are simulated on: work/synth/netlist.json, or with the pads as shared
+    pins for the configs of route --opt pindir (sim/pins.py)."""
+    from fabtest.sim import pins
+    return pins.netlist(work, json.loads((run / "configs.json").read_text()))
+
+
 def cfg_shas(data: dict) -> list[str]:
     """Per config of a config set, the sha1 of its JSON (sorted keys): a drop-mode fault
     simulation (sample.json "cfg_shas") whose list is a prefix of the run's is appended to
@@ -450,7 +457,7 @@ def _faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, ch
         return fdir
     left = {}
     if prog.faults == "transition":
-        nl = nl or fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+        nl = nl or fastsim.Netlist("fabtest", netlist_of(work, run))
         of, smp, faults, left = transition_faults(work, nl, sample, seed)
     else:
         of, smp, faults = sample_faults(work, sample, seed)
@@ -477,7 +484,7 @@ def _faultsim(spec, work: Path, run: Path, sample: int = 2000, seed: int = 1, ch
     if drop:
         return _faultsim_drop(spec, work, run, meta, faults, smp, jobs, ff=ff, nl=nl, prog=prog)
     stims = _stims(spec, run / "configs.json", jobs=jobs, prog=prog)
-    nl = nl or fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    nl = nl or fastsim.Netlist("fabtest", netlist_of(work, run))
     ff_res = fastsim.fault_free(nl, stims, jobs)
     keep = []
     for st in stims:
@@ -598,7 +605,7 @@ def _faultsim_drop(spec, work: Path, run: Path, meta: dict, faults: dict, smp: l
               f"faults detected), {n_cfg - n_prior} new", flush=True)
     if len(cols) > n_prior:
         print(f"fabtest faultsim: drop mode, {len(cols)} of {n_cfg} configs done before, resumed", flush=True)
-    nl = nl or fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    nl = nl or fastsim.Netlist("fabtest", netlist_of(work, run))
     ff = ff or model(spec)
     t_all = time.time()
     c = len(cols)
@@ -952,7 +959,7 @@ def untestable(spec, work: Path, run: Path, jobs: int = 4) -> str:
             if int(r["id"]) in nets:
                 nets[int(r["id"])] = r["net"]
     t0 = time.time()
-    nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    nl = fastsim.Netlist("fabtest", netlist_of(work, run))
     _CK = ut.Checker(nl)
     items = [(int(r["id"]), nl.net_bit[nets[int(r["id"])]], int(r["polarity"])) for r in und]
     with ProcessPoolExecutor(max_workers=jobs, mp_context=mp.get_context("fork")) as ex:
@@ -1225,7 +1232,7 @@ def pack(spec, work: Path, run: Path, n_configs: int = 8, name: str | None = Non
     if po["mem_init"]:
         fr.MEM_INIT = 1
     fr.OPTS = {**po["opts"], **(opts or {})}
-    nl = fastsim.Netlist("fabtest", work / "synth" / "netlist.json")
+    nl = fastsim.Netlist("fabtest", netlist_of(work, run))
     print(f"fabtest pack: {len(data['configs'])} configs, {len(und)} of {len(rows)} sampled faults undetected"
           + (f" in {', '.join(types)}" if types else ""), flush=True)
     codes = pk.load_codes(ff, weights) if weights else None
@@ -1325,7 +1332,7 @@ def clockcheck(spec, work: Path, run: Path, states: int = 4, n_configs: int = 8,
     import numpy as np
     from fabtest.sim.fastsim import fastsim, powerup as pu_mod
     t0 = time.time()
-    netlist = work / "synth" / "netlist.json"
+    netlist = netlist_of(work, run)
     nl = fastsim.Netlist("fabtest", netlist)
     cn = clock_nets(nl)
     faults = [f for f in csv.DictReader((work / "synth" / "faults.csv").open()) if nl.net_bit.get(f["net"]) in cn]
@@ -1538,7 +1545,7 @@ def powerup(spec, work: Path, run: Path, sample: int = 400, seed: int = 2, max_u
     faults = {f["id"]: f for f in csv.DictReader((work / "synth" / "faults.csv").open()) if f["id"] in want}
     fl = [faults[xo[j]["id"]] for j in pick]
     p_cfgs = {k: [c for c in cfgs if xo[j][c] == "P"] for k, j in enumerate(pick)}
-    netlist = work / "synth" / "netlist.json"
+    netlist = netlist_of(work, run)
     nl = fastsim.Netlist("fabtest", netlist)   # first: the JSON parse is the memory peak
     gc.collect()
     stims = {st.name: st for st in _stims(spec, run / "configs.json", jobs=jobs)}

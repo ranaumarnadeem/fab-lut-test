@@ -49,6 +49,15 @@ drives straight from a pad: on F1 the same configs reach 87.75%, and 96.81% with
 `--clocking free`, where inputs and outputs run at the speed of the clock. Longer bursts and four
 times the vectors together add 0.2 points there.
 
+All figures above drive the pad inputs and read the pad outputs separately, output enables and pad config
+bits included, as a register block next to the fabric in an SoC can. Through the chip's pins alone, one
+wire per pad, the configs of `route --opt pindir=1` reach (stuck-at, 10,000 faults, the same for both columns):
+
+| fabric | pads | every output read | shared pins only |
+|---|---|---|---|
+| demo | 28 | 98.30% (96 configs) | 97.88% (96 configs) |
+| F1 | 4 | 97.66% (71 configs) | 96.97% (96 configs) |
+
 | other parts | coverage |
 |---|---|
 | configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 78.8% of 9,758 faults (68.6% without the power-up check); 89.8% with `--led` |
@@ -146,6 +155,15 @@ each on its own share of the uncovered targets. Routing 24 configs on the demo t
 of 244 s. The 96 configs cover the same within the sampling error (paired z +1.34 and -1.00 on two
 samples of 10,000 faults, -1.00 on 10,000 more in RAM_IO, the tile type that varied most), but they are
 other configs than the sequential router's: the result depends on `batch`, not on timing.
+
+**Shared pins** (`--opt pindir=1`, off by default): the recipe for a tester that has only the chip's pins.
+Every pad is an input up to the reset pulse, so the memories get their start values; then half of
+the pads drive and only those pins are compared. The reset pad switches the directions, and the driving half
+changes with the config. The option goes on each `route` command above (`--opt pindir=1`, `--opt
+wioreg=1,pindir=1`, ..); `tail` takes it over from the configs. The fault simulation then puts the pads
+into the netlist (`sim/pins.py`). The tester has to drive through a resistor and let the driving pads go
+when the reset pad falls. All 96 configs on F1 and 4 on the demo replay on the RTL with two-way pads
+without a difference. `export` does not write these configs yet.
 
 Experimental, off by default (no gain that can be told from noise): the route options
 `comb`, `combcfg`, `srmix`, `bidirfix`, `cutfix`, `dspclr`, `dsppass=2`, `dspxdrop=1` and the

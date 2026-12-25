@@ -223,7 +223,7 @@ def carry_auto(cfg, rep, seed, bias: int):
             or not getattr(cfg, "t2_pinfails", 0) or not isinstance(rep, dict):
         return cfg, rep
     from fabtest.patterns.config import fab_router as fr
-    new = fr.make_cfg(cfg.g)
+    new = fr.make_cfg(cfg.g, bias)
     new.bias, new._open_work = cfg.bias, cfg._open_work
     keep_state(cfg, new)
     _AUTO_LATE[0] = True
@@ -235,7 +235,7 @@ def carry_auto(cfg, rep, seed, bias: int):
         rep2 = {**rep2, "carry_late": 1, "pinfails_early": cfg.t2_pinfails}
         return new, rep2
     # early kept: seeded once more, since a NativeCfg shares its graph's C++ router state
-    old = fr.make_cfg(cfg.g)
+    old = fr.make_cfg(cfg.g, bias)
     old.bias, old._open_work = cfg.bias, cfg._open_work
     keep_state(cfg, old)
     rep = seed(old, bias)
@@ -375,7 +375,7 @@ def en_helper(cfg, bias: int) -> bool:
         return False
     arr = cfg.g.arr
     nk = max(1, min(3, int(_opt("enk", 2))))
-    others = fr._rot([p for p in arr.border_in if p != cfg.sr_pad], bias)
+    others = fr._rot(fr.stim_pads(cfg), bias)
     ntry = max(nk, int(_opt("enpads")))   # enpads=N: the nk others from the first N, skipping
     srcs = [cfg.sr_pad] + others[:ntry]   # the pads no route reaches
     from fabtest.model import wio_model as wm
@@ -613,7 +613,7 @@ def dsp_clr(cfg, bias: int) -> int:
     r0 = (bias // int(_opt("dspmode"))) // 2
     ntry = max(1, int(_opt("dspclrtry", 4)))
     npad = max(1, int(_opt("dspclrpads", 3)))
-    pads = [x for x in arr.border_in if x != getattr(cfg, "sr_pad", None)]
+    pads = fr.stim_pads(cfg)
     before0 = cfg.sel.mark()
     got = 0
     cap = g.max_pop
@@ -762,6 +762,7 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
     vd = dsp_xfix(arr, sels, bias) if dsp else None
     sels[rt]["__rst_at"] = at0
     nv = len(arr.vecs)
+    outs = fabric.observed(arr, sels)
 
     class _Lost(Exception):
         pass
@@ -785,11 +786,11 @@ def reg_xpulse(arr, sels: dict, bias: int, near: tuple = (1, 2, 3)) -> int | Non
             n = [0]
 
             def tr(_k, _pre, post):
-                n[0] += sum(1 for o in arr.border_out if post[o][0] and post[o][1])
+                n[0] += sum(1 for o in outs if post[o][0] and post[o][1])
                 if best_n is not None and (n[0] > best_n or (n[0] == best_n and rank[v] > rank[best])):
                     raise _Lost   # the count only grows: this candidate cannot win any more
             try:
-                fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr, reads=arr.border_out)
+                fabric.seq_expected(arr, s2, None, vecs, luts, partial=True, trace=tr, reads=outs)
             except _Lost:
                 continue
             if best_n is None or (n[0], rank[v]) < (best_n, rank[best]):
