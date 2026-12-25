@@ -66,6 +66,7 @@ FULL = {
     "r1": [T / "patterns" / "regress_demo.py", "--level", "R1"],
     "model_full": [T / "model" / "test_model_demo.py"],
     "rtl": [T / "rtl" / "test_icarus_replay.py"],
+    "pins_rtl": [T / "rtl" / "test_pins_icarus.py"],   # two-way pads, F1 work dir, else SKIP
     "r2": [T / "patterns" / "regress_demo.py", "--level", "R2"],
     "fabrics": [T / "fabrics" / "test_fabrics.py"],
     "run": [T / "cli" / "test_run.py"],
