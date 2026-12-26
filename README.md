@@ -51,12 +51,17 @@ times the vectors together add 0.2 points there.
 
 All figures above drive the pad inputs and read the pad outputs separately, output enables and pad config
 bits included, as a register block next to the fabric in an SoC can. Through the chip's pins alone, one
-wire per pad, the configs of `route --opt pindir=1` reach (stuck-at, 10,000 faults, the same for both columns):
+wire per pad, the configs of `route --opt pindir=1` reach (10,000 faults, the same for both columns):
 
-| fabric | pads | every output read | shared pins only |
-|---|---|---|---|
-| demo | 28 | 98.30% (96 configs) | 97.83% (96 configs) |
-| F1 | 4 | 97.66% (71 configs) | 96.95% (96 configs) |
+| fabric | pads | faults | every output read | shared pins only |
+|---|---|---|---|---|
+| demo | 28 | stuck-at | 98.30% (96 configs) | 97.83% (96 configs) |
+| F1 | 4 | stuck-at | 97.66% (71 configs) | 96.95% (96 configs) |
+| F1 | 4 | transition, `burst` | 87.32% (71 configs) | 89.82% (96 configs) |
+
+F1 has 25 more configs in the last column: its first 71 reach 84.81% of the transition faults. (Its 87.32% and
+the 87.75% above are two samples.) The pins need no speed here either: the inputs are held during a burst
+and the driving pads are read after it. `export` writes the slow patterns only, not the bursts.
 
 | other parts | coverage |
 |---|---|
