@@ -21,7 +21,7 @@ def stops(f) -> bool:
 
 
 def main() -> None:
-    from fabtest import spec
+    from fabtest import pipeline, spec
     from fabtest.bels import base
     from fabtest.model import fabric, fullfabric, tile_parse
     bad = []
@@ -56,9 +56,19 @@ def main() -> None:
     for e in ("bus[0:3]", "{a, b}"):
         if not stops(lambda e=e: spec._bits(e, {})):
             bad.append(f"M10: {e} is dropped without a word")
+    # report rows: logic of a supertile outside its parts is the supertile's, not top-level wiring
+    sp = SimpleNamespace(types={"LUT4AB": {}, "DSP_top": {}, "DSP_bot": {}}, supertiles={"DSP": {}},
+                         d={"top": {"macros": [{"inst": "Inst_BlockRAM_0", "module": "BlockRAM_1KB"}]}})
+    for path, want in (("Tile_X2Y2_LUT4AB.Inst_LA_LUT4c.I0", "LUT4AB"),
+                       ("Tile_X6Y1_DSP.Tile_X0Y1_DSP_bot.Inst_DSP_bot_switch_matrix.WW4BEG2", "DSP_bot"),
+                       ("Tile_X6Y11_DSP.n10067_Y", "DSP"), ("Tile_X6Y1_DSP.Tile_X0Y0_S1BEG[0]", "DSP"),
+                       ("Tile_X0Y7_B_O_top", "top-level wiring"), ("Tile_X6Y1_DSP_N1BEG[0]", "top-level wiring"),
+                       ("Inst_BlockRAM_0.mem_dout[15]", "BlockRAM_1KB"), ("Tile_X6Y1_DSP.UserCLK", "clock network")):
+        if pipeline.part_of(sp, path) != want:
+            bad.append(f"part_of({path}): {pipeline.part_of(sp, path)}, want {want}")
     for x in bad:
         print("  " + x)
-    print(f"test_model_guards: {'pass' if not bad else 'FAIL'} (M2, M4, M5, M7, M10)")
+    print(f"test_model_guards: {'pass' if not bad else 'FAIL'} (M2, M4, M5, M7, M10, report rows)")
     sys.exit(1 if bad else 0)
 
 

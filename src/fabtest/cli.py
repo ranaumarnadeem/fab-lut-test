@@ -632,7 +632,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--configs", type=int, default=8, metavar="N", help="configs to add (default 8)")
     p.add_argument("--as", dest="as_", metavar="NAME", help="name of the new run (default: <run>_p<N>)")
     p.add_argument("--to", dest="as_", action=_Old, new="--as")
-    p.add_argument("--types", help="only faults of these tile types, e.g. LUT4AB,DSP_top,DSP_bot")
+    p.add_argument("--types", help="only faults of these tile types, e.g. LUT4AB,DSP,DSP_top,DSP_bot")
     p.add_argument("--solver", choices=("cpsat", "greedy", "hint"), default="cpsat",
                    help="bin packing: CP-SAT (OR-Tools; greedy when not installed), greedy first fit, or "
                         "hint: greedy, then CP-SAT started from it (the better kept, min(jobs, 2) workers)")

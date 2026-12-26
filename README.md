@@ -89,7 +89,7 @@ passes the replay on the complete fabric RTL like the port test (`R n` lines in 
 vectors: the line above holds for n more clocks).
 
 Per tile type (recommended / defaults): LUT4AB 99.1% / 95.0%, RegFile 97.7% / 81.5%,
-top-level wiring 96.9% / 89.5%, RAM_IO 94.8% / 85.5%, DSP 98.2% / 95.7%, W_IO 100% / 92.2%.
+DSP 97.4% / 91.5%, RAM_IO 94.8% / 85.5%, W_IO 100% / 92.2%.
 The mean X share at the pads is 14.7% (defaults: 43.6%). Another sample (seed 31) gives 98.53%
 for the recipe. Every config passes a fault-free check
 against the gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous
