@@ -56,12 +56,15 @@ wire per pad, the configs of `route --opt pindir=1` reach (10,000 faults, the sa
 | fabric | pads | faults | every output read | shared pins only |
 |---|---|---|---|---|
 | demo | 28 | stuck-at | 98.30% (96 configs) | 97.83% (96 configs) |
+| demo | 28 | transition, `burst` | 89.76% (96 configs) | 88.63% (96 configs) |
 | F1 | 4 | stuck-at | 97.66% (71 configs) | 96.95% (96 configs) |
 | F1 | 4 | transition, `burst` | 87.32% (71 configs) | 89.82% (96 configs) |
 
 F1 has 25 more configs in the last column: its first 71 reach 84.81% of the transition faults. (Its 87.32% and
-the 87.75% above are two samples.) The pins need no speed here either: the inputs are held during a burst
-and the driving pads are read after it. `export` writes the slow patterns only, not the bursts.
+the 87.75% above are two samples.) The tester needs no speed at the pins here either: the inputs are held
+during a burst and the driving pads are read after it. Inside a burst only a driving pad's own output, which
+comes back into the fabric through the pin, can matter: no F1 config depends on it, two demo configs do, and
+without those two the demo reaches 88.23%. `export` writes the slow patterns only, not the bursts.
 
 | other parts | coverage |
 |---|---|
