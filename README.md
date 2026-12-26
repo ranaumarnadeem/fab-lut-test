@@ -64,7 +64,7 @@ F1 has 25 more configs in the last column: its first 71 reach 84.81% of the tran
 the 87.75% above are two samples.) The tester needs no speed at the pins here either: the inputs are held
 during a burst and the driving pads are read after it. Inside a burst only a driving pad's own output, which
 comes back into the fabric through the pin, can matter: no F1 config depends on it, two demo configs do, and
-without those two the demo reaches 88.23%. `export` writes the slow patterns only, not the bursts.
+without those two the demo reaches 88.23%.
 
 | other parts | coverage |
 |---|---|
@@ -188,6 +188,29 @@ signals with a pull-down. The exported files replay on the RTL with a model of t
 fails when tester and chip drive a pad at the same time: all 96 configs pass on the demo and on F1. One
 F1 config is also loaded through the bitbang port, so with `CLK`, `resetn`, `s_clk`, `s_data` and the pads
 only (`tests/rtl/test_pins_icarus.py`).
+
+**Bursts for a tester** (`fabtest export --model transition`): the same bitstreams with the burst program, in
+`export-burst-2-3/` next to `export/`, with or without shared pins. A `V` line of a `.vec` is one clock, as
+before; a `B n` line is a burst:
+
+1. `CLK` stopped low: set the inputs or pads and let them settle;
+2. n `CLK` pulses, T apart;
+3. `CLK` stopped low again: compare once the outputs have settled.
+
+Only the pulses are fast; the load, the `V` lines and the reads use a slow clock. The clock source has to
+give exactly n pulses at a distance of T and nothing before or after them: a tester, a board with a clock
+gate, or an SoC's PLL behind a clock switch. T is the clock period the test is for and has no value in the
+export (`program` in `manifest.json`). It must not be shorter than the slowest path of a config, or good chips
+fail; fabtest does not compute that path yet.
+
+`export stil --model transition --period 20` writes the bursts with timing tables of their own (`launch`,
+`fast`, `capture`) and T, here 20 ns, as a variable of the STIL `Spec` block; without `--period` it is 100 ns, a
+placeholder. The command reads the file back and checks that the pulses of every burst are T apart.
+
+Replayed on the RTL from these files, all 96 F1 and all 96 demo configs pass with shared pins. A net made 1.5 T
+late fails the replay exactly when the fault simulator says the fault is found (229 routing nets in two F1
+configs). The bursts find stuck-at faults as well: 97.03% on F1 through shared pins, against 96.95% with the
+slow vectors.
 
 Experimental, off by default (no gain that can be told from noise): the route options
 `comb`, `combcfg`, `srmix`, `bidirfix`, `cutfix`, `dspclr`, `dsppass=2`, `dspxdrop=1` and the
@@ -478,15 +501,16 @@ results/<fabric>/r1/export/tb/run_icarus.sh   # replay on the generated RTL
 fabtest cfgtest                # configuration logic, every fault (--led, --untestable)
 fabtest export --port-test     # + the config-port test (--led: + LED)
 fabtest export stil --replay FF00,FF01   # the export as STIL (IEEE 1450)
+fabtest export --model transition        # the bursts -> export-burst-2-3/ (also: export stil)
 fabtest check bitgen --only 0-3
 fabtest memtest                # BlockRAM storage and port logic (see Memory test)
 ```
 
 `scripts/run_demo.sh` does init, synth, sim, export and the Icarus replay on the demo
 fabric with a stored config set. Every run writes its own directory `results/<fabric>/<run>/`
-(`configs.json`, `faultsim/`, `report.txt`, `export/`, and `run.json`: every command run on it,
-with its start, duration, result and versions); `sim` and `export` take `--from JSON` to start
-a run from a stored config set. `results/` is local.
+(`configs.json`, `faultsim/`, `transition/`, `report.txt`, `export/`, `export-burst-2-3/`, and
+`run.json`: every command run on it, with its start, duration, result and versions); `sim` and
+`export` take `--from JSON` to start a run from a stored config set. `results/` is local.
 
 Every command takes `-C DIR`, `-r NAME` (the run), `-j N` (jobs), `-q` (no progress) and
 `--json`, before or after the command word. The result (a report, a status) goes to stdout,
