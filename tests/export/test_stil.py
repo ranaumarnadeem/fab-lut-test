@@ -15,6 +15,44 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import ROOT  # noqa: E402,F401
 
 
+def shared_pads() -> list[str]:
+    """The same for one column per chip pad (configs of route --opt pindir=1)."""
+    from fabtest.export import PORT_INS, PORT_OUTS, pad_bits, stil, write_pad_vectors
+    fails = []
+    load = {"header_words": 1, "words_per_frame": 2, "idle_clocks_after_frame": 1}
+    with tempfile.TemporaryDirectory() as d:
+        e = Path(d)
+        for sub in ("bitstreams", "vectors", "ports"):
+            (e / sub).mkdir()
+        (e / "bitstreams" / "C0.bin").write_bytes(bytes(16))
+        table = ["ZZ1", "011", "L10", "H00", "Z00"]
+        write_pad_vectors(e / "vectors" / "C0", "C0", ["PAD[0]", "PAD[1]", "PAD[2]"], table, load)
+        (e / "ports" / "ports.vec").write_text("INPUTS " + " ".join(PORT_INS) + "\nOUTPUTS " + " ".join(PORT_OUTS)
+                                               + "\nV " + "0" * 37 + " 0x\n")
+        (e / "manifest.json").write_text(json.dumps({
+            "pins": {"pads": ["PAD[0]", "PAD[1]", "PAD[2]"]}, "load": load,
+            "configs": {"C0": {"bin": "bitstreams/C0.bin", "vec": "vectors/C0.vec"}},
+            "port_test": {"final_config": "C0", "vec": "ports/ports.vec"}}))
+        p = stil.build(e)
+        f = e / "t.stil"
+        stil.write(p, f, "test")
+        back = stil.read(f)
+        for n, c in p.patterns:
+            if stil.expand(back[n]) != stil.expand(c):
+                fails.append(f"pads, {n}: read back differs")
+            pads = [dict(st)["pad"] for st in stil.expand(c)]
+            if pads[-5:] != table or set(pads[:-5]) != {"ZZZ"}:   # no pad driven in the load or the port session
+                fails.append(f"pads, {n}: {pads[-6:]}")
+        text = f.read_text()
+        if '"PAD[0]" InOut { Termination TerminateLow; }' not in text or "01Z" not in text or '"pin"' in text:
+            fails.append("pads: signals or waveforms")
+        mem = (e / "vectors" / "C0.mem").read_text().split()
+        # per pad: value, driven, expected, compared (first pad last)
+        if mem[2][::-1] != pad_bits("L10") or pad_bits("L10") != "010" + "011" + "000" + "100":
+            fails.append(f"pads: .mem {mem[2]}")
+    return fails
+
+
 def main() -> None:
     from fabtest.export import PORT_INS, PORT_OUTS, stil
     fails = []
@@ -58,6 +96,7 @@ def main() -> None:
         ports = stil.expand(p.patterns[1][1])
         if len(ports) != 5 + 1 + 10 + 5:
             fails.append(f"ports: {len(ports)} cycles")
+    fails += shared_pads()
     for x in fails:
         print("  " + x)
     print(f"test_stil: {'pass' if not fails else 'FAIL'} ({len(fails)} failures)")

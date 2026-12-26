@@ -3,7 +3,9 @@
   - the model (fabric.Array.ops through stand-ins): the pin is the pad's own output while it drives
     and the tester's value while T releases it; only the driving pads are observed; the grade
     keeps the pin apart from what the fabric reads;
-  - the vectors: the reset pad high up to the pulse, the driving pads at 0 once they drive;
+  - the vectors: the reset pad high up to the pulse, the driving pads at 0 once they drive,
+    also at a second pulse;
+  - nothing is compared while the tester drives the driving pads itself;
   - the netlist with pins (sim/pins.py), simulated: the same rule in gates, also with an unknown T,
     and a loop through a pad; a set with both kinds of configs is refused;
   - which pads drive: never the reset pad, about half, every other pad in turn."""
@@ -63,6 +65,27 @@ def check_vectors() -> None:
     assert [v & 0b0110 for v in got[3:]] == [0, 0, 0], got   # the tester lets them go
     assert [v >> 1 for v in got[:3]] == [v >> 1 for v in ff.vecs[:3]], got   # inputs before that
     assert [v >> 3 for v in got] == [v >> 3 for v in ff.vecs], (got, nb)
+    # a second pulse: the tester does not drive them again; pulses in a row are one
+    for at, fall in (([2, 4], 3), ([2, 3], 4)):
+        pin[-1, 1]["__rst_at"] = at
+        got = stimuli.config_vectors(ff, None, None, pin)
+        assert [v & 1 for v in got] == [int(k <= 2 or k in at) for k in range(6)], (at, got)
+        assert [v & 0b0110 for v in got] == [v & 0b0110 if k < fall else 0 for k, v in enumerate(ff.vecs)], (at, got)
+
+
+def check_tester() -> None:
+    """While the reset pad is high the tester drives the driving pads: nothing is compared then, and a pad
+    that does not follow the tester is reported."""
+    T1 = (-1, 2)
+    ff = SimpleNamespace(border_in=["PAD/1A", "PAD/1B", "PAD/2A", "PAD/2B"], out_or_pad=lambda t, p: f"{t[1]}{p[0]}")
+    dirs, i, j = {(T0, "A"): "i", (T0, "B"): "o", (T1, "A"): "o", (T1, "B"): "i"}, 1, 2
+    vecs = [1 | 1 << i, 1 | 1 << j, 0, 0, 1]   # the reset pad (bit 0) is high in 0, 1 and 4
+    sample = [0, 0] + [0, 0, 1] * 3 + [0, 0, 0] + [0, 0, 1]   # two load rows; nothing known in vector 3
+    got = fabric.tester_drives(ff, dirs, (T0, "A"), vecs, sample, ["10", "01", "1x", "00"], 2)
+    assert got == ([0] * 8 + [0, 0, 1] + [0] * 6, ["1x"], []), got
+    # vector 1: the second pad drives a 0 against the tester's 1; vector 4: the first pad is unknown
+    got = fabric.tester_drives(ff, dirs, (T0, "A"), vecs, sample, ["10", "00", "1x", "x0"], 2)
+    assert got[1:] == (["1x"], [1, 4]), got
 
 
 def check_netlist() -> None:
@@ -126,6 +149,7 @@ def check_drivers() -> None:
 def main() -> None:
     check_model()
     check_vectors()
+    check_tester()
     check_netlist()
     check_drivers()
     print("test_pindir: PASS")
