@@ -22,11 +22,16 @@ results/<fabric>/<run>/export/
   plan.csv               configs in set-cover order with cumulative coverage and load time
   manifest.json          pins, files, word counts, load times, configs left out
 
+results/<fabric>/<run>/export-burst-2-3/   (--model transition)
+  the same with the burst program: a line "B n .." of a .vec is one vector with n CLK pulses at speed
+  (per_burst); "V .." has one, as above. The time T between the pulses has no value here
+
 The tester sequence per config: reset (resetn low), the .bin words on SelfWriteData, one
 per CLK cycle with SelfWriteStrobe high (ConfigFSM ignores words until the sync word), and
 LOAD_IDLE cycles without a strobe after every frame (load_protocol; also in manifest.json
 and the .vec header), then per vector: inputs at the falling CLK edge, one rising edge,
-compare at the next falling edge.
+compare at the next falling edge. A burst: CLK stops low, the inputs are set and settle, n pulses T
+apart, CLK stops low again, compare once the outputs have settled.
 """
 from __future__ import annotations
 
@@ -46,6 +51,17 @@ HEADER = "00AAFF01000000010000000000000000FAB0FAB1"
 HEX_BYTES = 16384
 CLK_HZ = 50e6        # parallel port: one word per clock, plus the pauses of load_protocol
 LOAD_IDLE = 3        # clocks without a strobe after each frame, as cfgtest's parallel load
+BURST_T_NS = 100     # the replays' time between the pulses of a burst (a tester's is the user's to set)
+COUNT_BITS = 8       # a vector's pulse count in the .mem of a burst program
+
+
+def export_dir(run: Path, prog=None) -> Path:
+    """Where the export of a vector program (stimuli.Program) is; None: one clock per vector."""
+    if prog is None or prog.clocking == "step":
+        return run / "export"
+    return run / "-".join(["export", prog.clocking, *map(str, prog.burst)])
+
+
 def uart_baud(spec) -> int:
     """config_UART's baud rate at CLK_HZ: one bit per ComRate clocks (cfgtest.uart_params;
     FABulous's 217 gives 230,415 baud at 50 MHz). REVIEW E7."""
@@ -254,6 +270,25 @@ def pad_table(st, spec) -> tuple[list, list]:
     return [p for _, p in pads], table
 
 
+LET_GO = str.maketrans("LH", "ZZ")
+
+
+def per_burst(rows: list, clocks: list[int]) -> list:
+    """The vectors of a burst program from rows, one per clock (vector_table: (inputs, expected); pad_table:
+    a string): vector k is clocks[k] of them, with the inputs held and only the last one compared."""
+    out, i = [], 0
+    for n in clocks:
+        g = rows[i:i + n]
+        i += n
+        held = g[-1].translate(LET_GO) if isinstance(g[-1], str) else (g[-1][0], "x" * len(g[-1][1]))
+        if len(g) != n or any(r != held for r in g[:-1]):
+            raise RuntimeError(f"fabtest export: vector {len(out)}: inputs change or outputs are compared inside a burst")
+        out.append(g[-1])
+    if i != len(rows):
+        raise RuntimeError(f"fabtest export: {len(rows)} clocks, {i} in the bursts")
+    return out
+
+
 def pad_bits(row: str) -> str:
     """A row of pad_table for the testbenches: per pad the driven value, then per pad whether the
     tester drives, the expected value, whether to compare."""
@@ -266,33 +301,51 @@ def load_note(name: str, load: dict) -> list[str]:
             f"low after every {load['words_per_frame']} words (one frame)"]
 
 
-def write_pad_vectors(path: Path, name: str, pads, table, load: dict) -> None:
+BURST_NOTE = ["# B n ..: a burst. CLK stopped low, set the pads or inputs, let them settle, n CLK pulses T apart, CLK",
+              "# stopped low, compare once the outputs have settled. V ..: the same with one pulse.",
+              "# T is the clock period the test is for: whoever makes the pulses sets it"]
+
+
+def _lines(rows: list[str], pulses: list[int] | None) -> list[str]:
+    return [f"V {r}" if n == 1 else f"B {n} {r}" for r, n in zip(rows, pulses or [1] * len(rows), strict=True)]
+
+
+def _mem(rows: list[str], pulses: list[int] | None) -> str:
+    """rows for $readmemb (the first pin last), with the pulse counts of a burst program in front."""
+    count = [format(n, f"0{COUNT_BITS}b") for n in pulses] if pulses else [""] * len(rows)
+    return "\n".join(c + r[::-1] for c, r in zip(count, rows, strict=True)) + "\n"
+
+
+def write_pad_vectors(path: Path, name: str, pads, table, load: dict, pulses: list[int] | None = None) -> None:
+    """pulses: per vector its CLK pulses (a burst program); None: one each."""
     L = [f"# fabtest test vectors through the chip's pads, config {name}: after the bitstream load, per vector",
          "# V <one character per pad>", *load_note(name, load),
          "# 0 1: the tester drives the pad, through a resistor (a faulty pad may drive against it);",
          "# L H: the tester lets go of the pad and compares; Z: it lets go. A pad nobody drives must be",
          "# pulled low. During the load the tester drives no pad.",
-         "# Pads set or let go at the falling CLK edge, one rising edge, compared at the next falling edge",
+         *(BURST_NOTE if pulses else
+           ["# Pads set or let go at the falling CLK edge, one rising edge, compared at the next falling edge"]),
          "PADS " + " ".join(pads)]
-    path.with_suffix(".vec").write_text("\n".join(L + [f"V {r}" for r in table]) + "\n")
-    path.with_suffix(".mem").write_text("\n".join(pad_bits(r)[::-1] for r in table) + "\n")
+    path.with_suffix(".vec").write_text("\n".join(L + _lines(table, pulses)) + "\n")
+    path.with_suffix(".mem").write_text(_mem([pad_bits(r) for r in table], pulses))
 
 
-def write_vectors(path: Path, name: str, ins, outs, table, load: dict) -> None:
+def write_vectors(path: Path, name: str, ins, outs, table, load: dict, pulses: list[int] | None = None) -> None:
     L = [f"# fabtest test vectors, config {name}: after the bitstream load, per vector V <inputs> <expected>",
          *load_note(name, load),
-         "# inputs applied at the falling CLK edge, one rising edge, outputs compared at the next falling",
-         "# edge; x = not compared",
+         *([*BURST_NOTE, "# x = not compared"] if pulses else
+           ["# inputs applied at the falling CLK edge, one rising edge, outputs compared at the next falling",
+            "# edge; x = not compared"]),
          "INPUTS " + " ".join(ins), "OUTPUTS " + " ".join(outs)]
-    L += [f"V {i} {o}" for i, o in table]
+    L += _lines([f"{i} {o}" for i, o in table], pulses)
     path.with_suffix(".vec").write_text("\n".join(L) + "\n")
     # testbench memory: {inputs, expected, mask}, MSB first = the last pin
     m = []
     for i, o in table:
         e = "".join("1" if c == "1" else "0" for c in o)
         k = "".join("0" if c == "x" else "1" for c in o)
-        m.append((i + e + k)[::-1])
-    path.with_suffix(".mem").write_text("\n".join(m) + "\n")
+        m.append(i + e + k)
+    path.with_suffix(".mem").write_text(_mem(m, pulses))
 
 
 # ------------------------------------------------------------ testbench
@@ -343,7 +396,7 @@ def testbench(spec, ins, outs, template: str = "fabtest_tb.v.in", extra: dict | 
     t = (TB / template).read_text()
     for k, v in {"@NI@": str(ni), "@NO@": str(no), "@DECL@": "\n".join(decl), "@CONN@": ",\n".join(conn),
                  "@HEX_LAST@": str(HEX_BYTES - 1), "@HEX_BYTES@": str(HEX_BYTES), "@NV_MAX@": "4096", "@OBS@": obs,
-                 "@DRIVE@": drive, **(extra or {})}.items():
+                 "@NB@": "0", "@DRIVE@": drive, **(extra or {})}.items():
         t = t.replace(k, v)
     return t
 
@@ -373,9 +426,10 @@ def rtl_files(spec, tb: Path) -> list[str]:
 
 
 def run_script(spec, configs: list[tuple[str, int, int]], ports: tuple | None = None,
-               limit: int = 3600, led: tuple | None = None) -> str:
+               limit: int = 3600, led: tuple | None = None, burst: bool = False) -> str:
+    t = f' +t_ps="${{FABTEST_T_PS:-{BURST_T_NS * 1000}}}"' if burst else ""   # between the pulses of a burst
     runs = "\n".join(f'run {n} fabtest_tb.vvp +hex=../bitstreams/{n}.hex +vec=../vectors/{n}.mem '
-                     f'+nbytes={nb} +nv={nv}' for n, nb, nv in configs)
+                     f'+nbytes={nb} +nv={nv}{t}' for n, nb, nv in configs)
     if ports:   # the port test: its own testbench, then the final config's vectors
         runs += ("\niverilog -g2012 -s fabtest_ports_tb -o fabtest_ports_tb.vvp -c files.f sram_sim.v "
                  "fabtest_ports_tb.v || { echo 'fabtest replay: iverilog failed (port test)'; exit 2; }"
@@ -417,13 +471,16 @@ echo "fabtest replay: $npass of $n pass"
 
 
 def write_testbench(spec, tb: Path, ins, outs, load: dict, runs: list[tuple[str, int, int]],
-                    ports: tuple | None = None, limit: int = 3600, led: tuple | None = None) -> None:
+                    ports: tuple | None = None, limit: int = 3600, led: tuple | None = None,
+                    burst: bool = False) -> None:
     """tb/: the testbench, the fabric RTL and SRAM model it needs and run_icarus.sh for `runs`
-    (config, bitstream bytes, vectors), each stopped after `limit` seconds."""
+    (config, bitstream bytes, vectors), each stopped after `limit` seconds. burst: the .mem files hold
+    pulse counts."""
     nb_max = max([HEX_BYTES] + [nb for _, nb, _ in runs])   # the bitstream array (REVIEW E3)
     (tb / "fabtest_tb.v").write_text(testbench(spec, ins, outs, extra={
         "@HDR@": str(load["header_words"]), "@FRAME@": str(load["words_per_frame"]),
         "@IDLE@": str(load["idle_clocks_after_frame"]), "@HEX_LAST@": str(nb_max - 1),
+        "@NB@": str(COUNT_BITS if burst else 0),
         "@NV_MAX@": str(max([4096] + [nv for _, _, nv in runs]))}))
     shutil.copy(TB / "sram_sim.v", tb / "sram_sim.v")
     # timescale.v before every file: FABulous RTL has no `timescale (and BEL files end
@@ -432,16 +489,17 @@ def write_testbench(spec, tb: Path, ins, outs, load: dict, runs: list[tuple[str,
     (tb / "timescale.v").write_text("`timescale 1ps/1ps\n")
     (tb / "files.f").write_text("".join(f"timescale.v\n{f}\n" for f in rtl_files(spec, tb)))
     sh = tb / "run_icarus.sh"
-    sh.write_text(run_script(spec, runs, ports, limit, led))
+    sh.write_text(run_script(spec, runs, ports, limit, led, burst))
     sh.chmod(0o755)
 
 
 # ------------------------------------------------------------ plan (set cover)
 
-def cover_plan(run: Path, load_s: dict) -> list[dict]:
-    """Greedy set cover over the fault simulation chunks: per step the config detecting
-    the most not yet detected sampled faults, over the configs of load_s (those exported)."""
-    fdir = run / "faultsim"
+def cover_plan(run: Path, load_s: dict, fdir: Path | None = None) -> list[dict]:
+    """Greedy set cover over the fault simulation chunks (fdir, default the run's faultsim): per step
+    the config detecting the most not yet detected sampled faults, over the configs of load_s (those
+    exported)."""
+    fdir = fdir or run / "faultsim"
     rows = [r for p in sorted(fdir.glob("chunk_*.csv")) for r in csv.DictReader(p.open())]
     if not rows:
         return []
@@ -475,17 +533,18 @@ def cover_plan(run: Path, load_s: dict) -> list[dict]:
 # ------------------------------------------------------------ driver
 
 def inputs_key(run: Path, only, canonical: bool, ports: bool = False, work: Path | None = None,
-               led: bool = False) -> str:
-    """What an export is made from: the configs, the fault simulation (its chunks: the
-    plan), the work dir's spec, bitStreamSpec.bin and RTL (the .bin header, files.f), this
-    code and the testbench templates, the options."""
+               led: bool = False, prog=None) -> str:
+    """What an export is made from: the configs, the fault simulation of its vector program (its
+    chunks: the plan), the work dir's spec, bitStreamSpec.bin and RTL (the .bin header, files.f),
+    this code and the testbench templates, the options."""
     import hashlib
     from fabtest import project
     h = hashlib.sha1((run / "configs.json").read_bytes())
+    fdir = run / (prog.dir if prog else "faultsim")
     for f in ("sample.json", "configs.json"):
-        p = run / "faultsim" / f
+        p = fdir / f
         h.update(p.read_bytes() if p.exists() else b"-")
-    for p in sorted((run / "faultsim").glob("chunk_*.csv")):
+    for p in sorted(fdir.glob("chunk_*.csv")):
         h.update(p.name.encode())
         h.update(p.read_bytes())
     if work is not None:
@@ -496,7 +555,8 @@ def inputs_key(run: Path, only, canonical: bool, ports: bool = False, work: Path
     for f in sorted([Path(__file__).resolve(), *TB.glob("*")]):
         if f.is_file():
             h.update(f.read_bytes())
-    h.update(json.dumps([only, canonical] + ([True] if ports else []) + (["led"] if led else [])).encode())
+    h.update(json.dumps([only, canonical] + ([True] if ports else []) + (["led"] if led else [])
+                        + ([prog.meta()] if prog and prog.meta() else [])).encode())
     return h.hexdigest()
 
 
@@ -507,12 +567,20 @@ def up_to_date(run: Path, only=None, canonical: bool = False, ports: bool = Fals
 
 
 def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical: bool = False,
-           ports: bool = False, led: bool = False) -> Path:
+           ports: bool = False, led: bool = False, prog=None) -> Path:
+    """prog: the vector program (stimuli.Program; None: one clock per vector), in its own directory."""
     from fabtest.sim.fastsim import fastsim
     from fabtest.sim import stimuli as rf
     from fabtest.model.generic import GenericFabric
     from fabtest import pipeline
-    out = run / "export"
+    prog = prog or rf.STEP
+    burst, out, fdir = prog.clocking == "burst", export_dir(run, prog), run / prog.dir
+    if prog.clocking == "free":
+        raise SystemExit("fabtest export: --clocking free needs every pad at the speed of the clock: only burst is exported")
+    if burst and max(prog.burst) >= 1 << COUNT_BITS:
+        raise SystemExit(f"fabtest export: --burst: at most {(1 << COUNT_BITS) - 1} clocks")
+    if burst and (ports or led):
+        raise SystemExit("fabtest export: the port test goes with the export without bursts (fabtest export --port-test)")
     cfg_path = run / "configs.json"
     data = json.loads(cfg_path.read_text())
     n_cfg = len(data["configs"])
@@ -535,19 +603,25 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
             (out / d).mkdir(parents=True, exist_ok=True)
     ff = GenericFabric(spec)
     idx = only if only is not None else list(range(n_cfg))
-    fsj = run / "faultsim" / "configs.json"
+    fsj = fdir / "configs.json"
     why = pipeline.outdated(spec, work, run, fsj.parent) if fsj.exists() else None
     if why:
         print(f"  the run's fault simulation is of {why}: configs checked again, no plan.csv (run fabtest sim)", flush=True)
     kept = set(json.loads(fsj.read_text())["kept"]) if fsj.exists() and not why and only is None else None
     manifest = {"spec": str(work / "spec.json"), "fabulous_version": spec.d.get("fabulous_version"),
                 "config_set": str(cfg_path), "frame_order": "canonical" if canonical else "fault-simulated",
-                "inputs": inputs_key(run, only, canonical, ports, work, led), "configs": {}, "left_out": []}
+                "inputs": inputs_key(run, only, canonical, ports, work, led, prog), "configs": {}, "left_out": []}
+    if burst:
+        manifest["program"] = {
+            "clocking": "burst", "burst": list(prog.burst), "T_ns": None,
+            "T": "time between the CLK pulses of a burst, the clock period the test is for: set by whoever makes "
+                 "the clock (tester, board, PLL with a clock switch)",
+            "slow": "the load, the inputs, one-pulse vectors and the outputs, which are read after a burst"}
     runs = []
     ins = outs = None
     load = manifest["load"] = load_protocol(ff, spec)
     baud = manifest["uart_baud"] = uart_baud(spec)
-    stims = {c: rf.build_stim(ff, data, c) for c in idx}
+    stims = {c: rf.build_stim(ff, data, c, prog) for c in idx}
     if kept is None:   # no fault simulation of these configs: check them here
         nl = fastsim.Netlist("fabtest", shared.netlist(work, data))
         res = fastsim.fault_free(nl, list(stims.values()))
@@ -572,13 +646,20 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
             manifest["hex_note"] = (f"bitstreams of {len(bs)} bytes > {HEX_BYTES}: the .hex files are not padded; "
                                     "raise MAX_BITBYTES in FABulous's Test/makehex.py and testbench to load them there")
             print(f"  note: {manifest['hex_note']}", flush=True)
+        pulses = None
+        if burst:
+            pulses = prog.clocks(len(rf.config_vectors(ff, data, c, sels)))
         if by_pad:
             (ins, table), outs = pad_table(st, spec), None
-            write_pad_vectors(out / "vectors" / name, name, ins, table, load)
+            if burst:   # the first line, only the reset pad, is one slow clock
+                table, pulses = table[:1] + per_burst(table[1:], pulses), [1] + pulses
+            write_pad_vectors(out / "vectors" / name, name, ins, table, load, pulses)
             checked = sum(r.count("L") + r.count("H") for r in table)
         else:
             ins, outs, table = vector_table(st, spec)
-            write_vectors(out / "vectors" / name, name, ins, outs, table, load)
+            if burst:
+                table = per_burst(table, pulses)
+            write_vectors(out / "vectors" / name, name, ins, outs, table, load, pulses)
             checked = sum(o.count("0") + o.count("1") for _, o in table)
         nw = len(bs) // 4
         clocks = load_clocks(nw, load)
@@ -588,6 +669,8 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
             "checked_outputs": checked,
             "load_s": {"parallel_50MHz": clocks / CLK_HZ, f"uart_{baud}": len(bs) * 10 / baud},
             "vectors_s_50MHz": len(table) / CLK_HZ}
+        if burst:   # (vectors_s: at one slow clock per vector, the pulses inside it)
+            manifest["configs"][name]["pulses"] = sum(pulses)
         runs.append((name, len(bs), len(table)))
         print(f"  {name}: {len(bs)} bytes, {len(table)} vectors", flush=True)
     pt = lt = None
@@ -611,13 +694,13 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
         manifest["pins"] = {"inputs": ins, "outputs": outs} if not by_pad else {
             "pads": ins, "codes": "0 1: the tester drives; L H: it lets go and compares; Z: it lets go",
             "tester": "drives through a resistor; pulls a pad nobody drives low; drives no pad during a load"}
-        write_testbench(spec, out / "tb", ins, outs, load, runs, pt, led=lt)
+        write_testbench(spec, out / "tb", ins, outs, load, runs, pt, led=lt, burst=burst)
     # plan.csv comes from the fault simulation, which loads in the fault-simulated frame order:
     # with --canonical the .bin files load another way (REVIEW E1)
     # a drop-mode column holds first detections only: no plan for a part of the configs
-    part = only is not None and pipeline.is_drop(run / "faultsim")
+    part = only is not None and pipeline.is_drop(fdir)
     plan = None if canonical or why or part else cover_plan(run, {n: v["load_s"]["parallel_50MHz"] + v["vectors_s_50MHz"]
-                                                   for n, v in manifest["configs"].items()})
+                                                   for n, v in manifest["configs"].items()}, fdir)
     if canonical:
         manifest["plan_note"] = "no plan.csv: its coverage is for the fault-simulated frame order"
     elif why:

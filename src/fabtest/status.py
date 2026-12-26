@@ -55,6 +55,9 @@ def status(work: Path, current: str | None = None, origin: str = "") -> str:
             pt = mm.get("port_test")
             parts.append(f"export {len(mm.get('configs', {}))} configs" + (" + port test" if pt else "")
                          + (" + LED" if pt and pt.get("led") else "") + (" + STIL" if (d / "export" / "stil").exists() else ""))
+        for m in sorted(d.glob("export-*/manifest.json")):
+            parts.append(f"{m.parent.name} {len(json.loads(m.read_text()).get('configs', {}))} configs"
+                         + (" + STIL" if (m.parent / "stil").exists() else ""))
         c = _line(d / "cfgtest" / "report.txt", "all ")
         if c:
             v = c.split()

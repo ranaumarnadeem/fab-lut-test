@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared pins (route --opt pindir=1): the exported pad patterns on the fabric's RTL, F1.
+"""Shared pins (route --opt pindir=1) and bursts: the exported patterns on the fabric's RTL, F1.
 
 Routes four configs with the recommended options of the last 48 and pindir=1, gives two of them a second
 reset pulse and exports them. Every pad is one wire:
@@ -10,8 +10,10 @@ exported files:
   - tb/run_icarus.sh passes: loaded through SelfWriteData, tested through the pads;
   - one config loaded through the bitbang port instead: CLK, resetn, s_clk, s_data and the pads only;
   - one config of the STIL file, read back;
-  - what must fail does: the expected values inverted, and a tester that does not let go of its pads.
-About 30 s; SKIP without F1 or Icarus.
+  - what must fail does: the expected values inverted, and a tester that does not let go of its pads;
+  - the same configs with bursts (--model transition), and two with separate inputs and outputs: .vec, replay,
+    STIL; one pulse too few in every burst must fail.
+About a minute; SKIP without F1 or Icarus.
 """
 from __future__ import annotations
 
@@ -35,19 +37,27 @@ def vvp(tb: Path, *args: str) -> str:
     return next((ln for ln in r.stdout.splitlines() if ln.startswith(("PASS", "FAIL"))), f"no result: {r.stdout[-300:]}{r.stderr[-300:]}")
 
 
-def check_vec(ex, st, sp, path: Path) -> list[str]:
-    """The .vec against the stimulus and the expected values of the fault simulation."""
+def check_vec(ex, st, sp, path: Path, burst: tuple = (1,)) -> list[str]:
+    """The .vec against the stimulus and the expected values of the fault simulation. burst: the pulses of
+    the vectors, in turn."""
     lines = path.read_text().splitlines()
     pads = next(ln.split()[1:] for ln in lines if ln.startswith("PADS "))
-    rows = [dict(zip(pads, ln.split()[1])) for ln in lines if ln.startswith("V ")]
+    rows = [dict(zip(pads, ln.split()[-1])) for ln in lines if ln.startswith(("V ", "B "))]
+    pulses = [int(ln.split()[1]) if ln.startswith("B ") else 1 for ln in lines if ln.startswith(("V ", "B "))]
     name = dict(ex.chip_pads(sp))
     rst, exp, bad = name[st.pads["reset"]], iter(st.expected), []
     if [p for p, c in rows[0].items() if c != "Z"] != [rst] or rows[0][rst] != "1":
         bad.append(f"first line {rows[0]}")
-    if len(rows) != 1 + (len(st.rows) - st.n_load) // 3:
-        bad.append(f"{len(rows)} lines")
+    if pulses != [1] + [burst[k % len(burst)] for k in range(len(rows) - 1)]:
+        bad.append(f"pulses {pulses[:8]}")
+    if sum(pulses) != 1 + (len(st.rows) - st.n_load) // 3:
+        bad.append(f"{len(rows)} lines, {sum(pulses)} pulses")
+    r = st.n_load - 3
     for k, row in enumerate(rows[1:]):
-        r = st.n_load + 3 * k
+        for _ in range(pulses[k + 1]):   # the clocks of the vector: inputs held, only the last one read
+            if r >= st.n_load and _ and (st.sample[r + 2] or (st.rows[r] != st.rows[r + 3]).any()):
+                bad.append(f"vector {k}: read or changed inside a burst")
+            r += 3
         tester = {name[n.removesuffix("_EXT")]: int(v) for n, v in zip(st.in_names, st.rows[r]) if n.endswith("_EXT")}
         want = dict(zip((name[n.removesuffix("_PIN")] for n in st.out_names), next(exp))) if st.sample[r + 2] else {}
         for p, c in row.items():
@@ -129,9 +139,37 @@ def main() -> None:
     if not hold.result().startswith("FAIL the chip and the tester drive a pad"):
         bad.append("a tester that never lets go must fail")
     print("  " + stil.stil(sp, works[0], d, [names[1]]).strip().replace("\n", "\n  "))   # exits when it fails
+
+    # bursts: the same configs, then two whose inputs and outputs are apart
+    prog = stimuli.Program("transition", "burst", (2, 3))
+    d2 = d / "apart"
+    d2.mkdir()
+    pipeline.route(sp, d2, 2, 2, False, sr_pulse=True, mem_init=True, opts={**opts, "wioreg": 1})
+    for run, n in ((d, N), (d2, 2)):
+        out = ex.export(sp, works[0], run, prog=prog)
+        m, tb = json.loads((out / "manifest.json").read_text()), out / "tb"
+        if out.name != "export-burst-2-3" or m["program"]["burst"] != [2, 3] or not (run / "export").exists() == (run is d):
+            bad.append(f"{out}: {m.get('program')}")
+        if run is d:
+            for c, q in enumerate(names):
+                st = stimuli.build_stim(ff, data, c, prog)
+                bad += [f"bursts {q}.vec: {b}" for b in check_vec(ex, st, sp, out / "vectors" / f"{q}.vec", (2, 3))[:3]]
+        r = subprocess.run(["bash", "run_icarus.sh"], cwd=tb, capture_output=True, text=True, timeout=900)
+        print(f"  bursts, {'shared pins' if run is d else 'inputs and outputs apart'}: {r.stdout.strip().splitlines()[-1:]}")
+        if r.returncode or f"{n} of {n} pass" not in r.stdout:
+            bad.append(f"bursts: {r.stdout[-300:]}")
+        k = ex.COUNT_BITS
+        (tb / "fewer.mem").write_text("".join(format(max(1, int(ln[:k], 2) - 1), f"0{k}b") + ln[k:] + "\n"
+                                              for ln in (out / "vectors" / "FF00.mem").read_text().split()))
+        few = vvp(tb, "fabtest_tb.vvp", "+hex=../bitstreams/FF00.hex", f"+nbytes={m['configs']['FF00']['bytes']}",
+                  f"+nv={m['configs']['FF00']['vectors']}", "+vec=fewer.mem")
+        print(f"  FF00, one pulse too few per burst: {few}")
+        if not few.startswith("FAIL"):
+            bad.append("bursts: a pulse too few must fail")
+        print("  " + stil.stil(sp, works[0], run, ["FF01"], prog, 20).strip().replace("\n", "\n  "))
     for b in bad:
         print("  " + b)
-    print(f"test_pins_icarus: {'FAIL' if bad else 'pass'} ({N} configs: .vec, RTL replay, bitbang load, STIL)")
+    print(f"test_pins_icarus: {'FAIL' if bad else 'pass'} ({N} configs: .vec, RTL replay, bitbang load, STIL; bursts)")
     sys.exit(1 if bad else 0)
 
 
