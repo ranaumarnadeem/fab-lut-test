@@ -416,13 +416,16 @@ def cmd_gaps(a, st):
 def cmd_export(a, st):
     from fabtest import export, pipeline, spec
     w = st.work()
+    prog = _program(a, s := spec.load(w))
     if a.topic == "stil":
         from fabtest.export import stil
-        return stil.stil(spec.load(w), w, _run(a, st, w, writer=True), a.replay.split(",") if a.replay else None)
+        return stil.stil(s, w, _run(a, st, w, writer=True), a.replay.split(",") if a.replay else None, prog, a.period)
+    if a.period is not None:
+        raise Fail("fabtest export: --period goes with `export stil`: the other files leave T open", 2)
     run = _run(a, st, w, create=bool(a.configs_from), writer=True)
     pipeline.use_configs(run, None)
-    export.export(spec.load(w), w, run, _only(a.only), a.canonical, a.port_test, a.led)
-    return "", {"export": str(run / "export")}
+    out = export.export(s, w, run, _only(a.only), a.canonical, a.port_test, a.led, prog)
+    return "", {"export": str(out)}
 
 
 def cmd_cfgtest(a, st):
@@ -672,6 +675,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--port-test", action="store_true", help="also the configuration-port test (bitbang, UART)")
     p.add_argument("--led", action="store_true", help="with --port-test: also the checksum and status LED test")
     p.add_argument("--replay", help="stil: patterns to replay from the STIL file on the fabric RTL, e.g. FF00,FF01")
+    p.add_argument("--period", type=float, metavar="NS",
+                   help="stil, with bursts: T, the time between the pulses of a burst (default 100, a placeholder)")
+    program(p)
     p = add("cfgtest", "configuration logic (ConfigFSM, frame registers, UART, bitbang)")
     from_(p)
     p.add_argument("--only", help="the configs loaded (default: the first two kept)")

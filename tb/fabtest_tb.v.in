@@ -1,21 +1,30 @@
 // fabtest testbench template (filled in by fabtest export): replay of one exported test
-// config on eFPGA_top: load the bitstream through SelfWriteData, apply the vectors, compare
+// config on eFPGA_top: load the bitstream through SelfWriteData, apply the vectors, compare.
+// A vector with a pulse count above 1 is a burst: that many CLK pulses +t_ps= apart
 `timescale 1ps/1ps
 module fabtest_tb;
 localparam NI = @NI@, NO = @NO@, NV_MAX = @NV_MAX@;
+localparam NB = @NB@;   // bits of a vector's pulse count in the .mem (0: one pulse each)
 localparam HDR = @HDR@, FRAME = @FRAME@, IDLE = @IDLE@;   // the load protocol of manifest.json
 @DECL@
-always #500000 CLK = ~CLK;
+// 1 us per clock, rising in the middle; a burst stops it (free = 0) and gives its own pulses
+reg free = 1'b1;
+event slot;
+always begin
+    #500000 if (free) CLK = 1'b1;
+    #500000 if (free) CLK = 1'b0;
+    -> slot;
+end
 eFPGA_top dut (
 @CONN@
 );
 reg [7:0] bitstream [0:@HEX_LAST@];
-reg [NI + 2 * NO - 1:0] vec [0:NV_MAX - 1];
-reg [NI + 2 * NO - 1:0] v_all;
+reg [NB + NI + 2 * NO - 1:0] vec [0:NV_MAX - 1];
+reg [NB + NI + 2 * NO - 1:0] v_all;
 reg [NI - 1:0] v;
 reg [NO - 1:0] e, m;
 wire [NO - 1:0] obs = @OBS@;
-integer i, w, nv, bad, xbad, nb;
+integer i, w, nv, bad, xbad, nb, np, tp;
 reg [1023:0] hexf, vecf;
 // watchdog: a replay whose simulated time runs past the load and the vectors fails (exit
 // status 1); a zero-delay loop never advances time: run_icarus.sh's wall-clock limit
@@ -32,7 +41,9 @@ initial begin
     if (!$value$plusargs("vec=%s", vecf)) $fatal(1, "+vec= missing");
     if (!$value$plusargs("nbytes=%d", nb)) nb = @HEX_BYTES@;
     if (!$value$plusargs("nv=%d", nv)) $fatal(1, "+nv= missing");
-    tmax = (2.0 * nb + 2.0 * nv + 2000.0) * 1000000.0;   // clocks (1 us each): load, vectors, margin
+    if (!$value$plusargs("t_ps=%d", tp)) tp = 100000;
+    // clocks (1 us each): load, vectors, margin; the pulses of the bursts
+    tmax = (2.0 * nb + 4.0 * nv + 2000.0) * 1000000.0 + (NB ? 256.0 : 0.0) * nv * tp;
     go = 1'b1;
     $readmemh(hexf, bitstream);
     $readmemb(vecf, vec);
@@ -62,9 +73,21 @@ initial begin
         v = v_all[NI - 1:0];
         e = v_all[NI + NO - 1:NI];
         m = v_all[NI + 2 * NO - 1:NI + NO];
+        np = v_all >> (NI + 2 * NO);
 @DRIVE@
-        @(posedge CLK);
-        @(negedge CLK);
+        if (np < 2) begin
+            @(posedge CLK);
+            @(negedge CLK);
+        end else begin   // the inputs settle, the pulses, the outputs settle
+            free = 1'b0;
+            #500000;
+            repeat (np) begin
+                CLK = 1'b1;
+                #(tp / 2) CLK = 1'b0;
+                #(tp - tp / 2);
+            end
+            #500000;
+        end
         if (((obs ^ e) & m) !== {NO{1'b0}}) begin
             if (^((obs ^ e) & m) === 1'bx)
                 xbad = xbad + 1;   // X on a checked output (RTL X pessimism or a real X)
@@ -72,6 +95,10 @@ initial begin
                 bad = bad + 1;
             if (bad + xbad <= 10)
                 $display("MISMATCH vector %0d: got %b want %b mask %b", i, obs, e, m);
+        end
+        if (!free) begin
+            @(slot);
+            free = 1'b1;
         end
     end
     if (bad == 0 && xbad == 0) $display("PASS %0d vectors", nv);
