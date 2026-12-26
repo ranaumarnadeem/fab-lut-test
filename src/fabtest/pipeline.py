@@ -867,12 +867,13 @@ CLOCK_NET = re.compile(r"(?:^|\.)(?:Tile_X\d+Y\d+_)?UserCLKo?$|^(?:CLK|UserCLK)$
 
 def part_of(spec, path: str) -> str:
     """Tile type (or macro module, top-level wiring, or the clock network: a tile's UserCLK
-    or UserCLKo segment) a fault path belongs to."""
+    or UserCLKo segment) a fault path belongs to. Logic of a supertile outside its parts
+    counts as the supertile."""
     if CLOCK_NET.search(path):
         return "clock network"
     sup = "|".join(map(re.escape, spec.supertiles)) or "(?!)"
     m = re.match(rf"Tile_X\d+Y\d+_(?:(?:{sup})\.Tile_X\d+Y\d+_)?(\w+?)\.", path)
-    if m and m.group(1) in spec.types:
+    if m and (m.group(1) in spec.types or m.group(1) in spec.supertiles):
         return m.group(1)
     for mi in spec.d["top"]["macros"]:
         if path.startswith(mi["inst"] + "."):
