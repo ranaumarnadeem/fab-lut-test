@@ -101,6 +101,10 @@ MEM_INIT_N = 8
 #   packjit=1 (with jitter): pack candidates get the jitter
 #   vseed=1   per-config random vectors: "__vec" {"seed": bias} (stimuli.base_vectors)
 #   vtail=K   structured tail in the last vectors, K zero / flush ("__vec" "tail"); vtail_len=N its length
+#   launch=1  an item counts as shown only where the mux output depends on a flop (launched): in an
+#             at-speed burst the inputs are held, so a net fed by pads alone never switches at speed
+#   memq=1    (with wioreg) the RegFile and BlockRAM pins that a pad drives start at its input flop
+#             (mem_src), so that addresses, data and write enables switch in an at-speed burst
 #   keep=1    every config is kept, also one that shows no open item (route_all): for a pass
 #             that is there for a mode the items do not count, such as the EN tree in every
 #             config; without it a small fabric with every item shown ends the pass at once
@@ -191,9 +195,10 @@ class Graph:
         def edge(a, b, c):
             self.fixed[a].append((b, c))
             self.fixed_pred[b].append(a)
+        direct = max(0.0, float(opt("wioreg")) - 1) if getattr(arr, "wq", False) else 0.0
         for t in arr.io_tiles:   # W_IO BELs: pad in -> A_O, A_I / A_T -> pad out
             for p in "AB":
-                edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_O"), 0.0)
+                edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_O"), direct)
                 if getattr(arr, "wq", False):   # the registered pad input, one edge later
                     edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_Q"), 0.0)
                 edge(cn(t, f"{p}_I"), cn(t, f"{p}_I_top"), 0.0)
@@ -853,7 +858,8 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         rt = g.arr.io_tiles[j // len(wm.PADS_IN)]
         sels[rt]["__rst"] = wm.PADS_IN[j % len(wm.PADS_IN)]
         if getattr(cfg, "mem_init", None):   # MEM_INIT: the pulse after the BlockRAM init vectors
-            sels[rt]["__rst_at"] = getattr(cfg, "mem_rst_at", MEM_INIT_N - 1)
+            late = int(bool(opt("memq")) and getattr(g.arr, "wq", False))   # memq=1: the writes one vector later
+            sels[rt]["__rst_at"] = getattr(cfg, "mem_rst_at", MEM_INIT_N - 1 + late)
         if opt("rst2") > sels[rt].get("__rst_at", 0):   # rst2=V: a second pulse at vector V
             sels[rt]["__rst_at"] = [sels[rt].get("__rst_at", 0), opt("rst2")]
     for net, bits in getattr(cfg, "mem_init", {}).items():   # MEM_INIT: the pads' init values
@@ -1134,6 +1140,19 @@ def stim_pads(cfg) -> list:
     """The border inputs that carry test signals: not the reset pad, not the driving pads (pindir)."""
     no = {getattr(cfg, "sr_pad", None)} | cfg.__dict__.get("pin_drv", set())
     return [p for p in cfg.g.arr.border_in if p not in no]
+
+
+def mem_src(cfg, q: str) -> str:
+    """Where the route of a memory pin driven by pad q (its A_O / B_O net) starts: with --opt
+    memq=1 (and wioreg) at the pad's input flop A_Q / B_Q. Every memory pin then gets its
+    values one clock later, all together, and the reset pulse waits one vector more."""
+    if not (opt("memq") and getattr(cfg.g.arr, "wq", False)):
+        return q
+    m = cfg.g.__dict__.get("_memq")
+    if m is None:
+        arr = cfg.g.arr
+        m = cfg.g.__dict__["_memq"] = {arr.canon(t, f"{p}_O"): arr.canon(t, f"{p}_Q") for t in arr.io_tiles for p in "AB"}
+    return m[q]
 
 
 def sr_avoid(cfg) -> set:
@@ -1437,7 +1456,7 @@ def rf_proto_pins(cfg: Cfg, r, p: dict, bias: int, ri: int, wsrc: list, rffix, s
         got = None
         for src in fits(f"a{j}")[:6]:
             before = cfg.sel.mark()
-            if all(route_to(cfg, src, {n}, True) for n in nets):
+            if all(route_to(cfg, mem_src(cfg, src), {n}, True) for n in nets):
                 got = src
                 break
             _undo(cfg, before)
@@ -1459,7 +1478,7 @@ def rf_proto_pins(cfg: Cfg, r, p: dict, bias: int, ri: int, wsrc: list, rffix, s
             links += 3
         else:
             fails += 1
-    src = next((q for q in fits("we")[:6] if route_to(cfg, q, {p["en"]}, True)), None)
+    src = next((q for q in fits("we")[:6] if route_to(cfg, mem_src(cfg, q), {p["en"]}, True)), None)
     if src is not None:
         role[src] = "we"
         links += 1
@@ -1472,11 +1491,11 @@ def rf_proto_pins(cfg: Cfg, r, p: dict, bias: int, ri: int, wsrc: list, rffix, s
         want = "h" if k == bias % 4 else "fn"[k % 2]
         cands = _rot(pads, k)
         ok = [q for q in cands if role.get(q, want) == want]
-        src = next((q for q in ok if route_to(cfg, q, {p["D"][k]}, True)), None)
+        src = next((q for q in ok if route_to(cfg, mem_src(cfg, q), {p["D"][k]}, True)), None)
         if src is not None:
             role[src] = want
             links += 1
-        elif any(route_to(cfg, q, {p["D"][k]}, True) for q in cands if q not in ok):
+        elif any(route_to(cfg, mem_src(cfg, q), {p["D"][k]}, True) for q in cands if q not in ok):
             links += 1
         elif rffix and any(route_const(cfg, v, [p["D"][k]], r, b) for v in (k & 1, 1 - (k & 1))):
             links += 1
@@ -1636,9 +1655,9 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 for t, x in _free_luts(cfg, helpers_t, bias + ri):
                     before = cfg.sel.mark()
                     n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
-                    if route_to(cfg, src, {p["W"][i]}, True):
+                    if route_to(cfg, mem_src(cfg, src), {p["W"][i]}, True):
                         kin = next((kk for kk in range(4)
-                                    if route_to(cfg, src, {arr.canon(t, f"L{x}_I{kk}")}, True)), None)
+                                    if route_to(cfg, mem_src(cfg, src), {arr.canon(t, f"L{x}_I{kk}")}, True)), None)
                         if kin is not None and \
                                 all(route_const(cfg, 1, [arr.canon(t, f"L{x}_I{j}")], t, bias + ri)
                                     for j in range(4) if j != kin) and \
@@ -1665,7 +1684,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             else:
                 fails += 1
         for k in range(4):   # write data from pad inputs (defined every vector)
-            if any(route_to(cfg, src, {p["D"][k]}, True) for src in _rot(pads, k)):
+            if any(route_to(cfg, mem_src(cfg, src), {p["D"][k]}, True) for src in _rot(pads, k)):
                 links += 1
             elif rffix and any(route_const(cfg, v, [p["D"][k]], r, bias + ri) for v in (k & 1, 1 - (k & 1))):
                 links += 1   # a constant: never an X source left to fill (X kept in the entries)
@@ -1720,8 +1739,8 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 for t, x in _free_luts(cfg, helpers_t, bias + k):
                     before = cfg.sel.mark()
                     n_before = {v: len(cfg.consts[v]) for v in (0, 1)}
-                    if route_to(cfg, src, {bp["wr_addr"][0]}, True) and \
-                            route_to(cfg, src, {arr.canon(t, f"L{x}_I0")}, True) and \
+                    if route_to(cfg, mem_src(cfg, src), {bp["wr_addr"][0]}, True) and \
+                            route_to(cfg, mem_src(cfg, src), {arr.canon(t, f"L{x}_I0")}, True) and \
                             route_const(cfg, 0, [arr.canon(t, f"L{x}_I{j_}") for j_ in (1, 2, 3)], t, bias + k) and \
                             route_to(cfg, arr.canon(t, f"L{x}_O"), {bp["rd_addr"][0]}, True):
                         cfg.lut_const.setdefault(t, {})[x] = {"tt": 0x5555}
@@ -1753,7 +1772,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                 got = None
                 for src in br_fits(cfg, bcand, rl)[:6]:
                     before = cfg.sel.mark()
-                    if all(route_to(cfg, src, {bp[port][i]}, True) for port in ("wr_addr", "rd_addr")):
+                    if all(route_to(cfg, mem_src(cfg, src), {bp[port][i]}, True) for port in ("wr_addr", "rd_addr")):
                         got = src
                         break
                     _undo(cfg, before)
@@ -1798,7 +1817,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             for src in [x for x in (br_fits(cfg, bcand, ("bf", "bn")[par]) if bpo else [tri[1 + par]] if tri else pads)
                         if x not in used]:
                 before = cfg.sel.mark()
-                got = [route_to(cfg, src, {bp["wr_data"][i]}, True) for i in bits]
+                got = [route_to(cfg, mem_src(cfg, src), {bp["wr_data"][i]}, True) for i in bits]
                 if sum(got) >= len(bits) - 4:
                     links += sum(got)
                     fails += len(got) - sum(got)
@@ -1818,7 +1837,8 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             if opt("rfinit") >= 2:   # a RegFile write address pad last: its role all 1 writes 2 words only
                 rfw = {q for w in rf_wsrc for q in w}
                 we_c = [s_ for s_ in pads if s_ not in rfw] + [s_ for s_ in pads if s_ in rfw]
-            src = next((s_ for s_ in we_c if s_ not in used and route_to(cfg, s_, {bp["wr_data"][20]}, True)), None)
+            src = next((s_ for s_ in we_c if s_ not in used
+                        and route_to(cfg, mem_src(cfg, s_), {bp["wr_data"][20]}, True)), None)
             if src is not None:
                 links += 1
                 init[src] = [1] * n_init   # write enable on through the init vectors
@@ -1830,7 +1850,8 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             if n_init == MEM_INIT_N and not bpo and tri is None:   # brproto=1: the role pads keep their init values
                 bram_init.append(ipads)
             if mi2:   # the pulse after the last init write; with C5 one vector later
-                cfg.mem_rst_at = max(getattr(cfg, "mem_rst_at", 0), n_init - 1 + cval[5])
+                late = int(bool(opt("memq")) and getattr(arr, "wq", False))   # memq=1: the writes one vector later
+                cfg.mem_rst_at = max(getattr(cfg, "mem_rst_at", 0), n_init - 1 + cval[5] + late)
         cfg.g.max_pop = cap
     rf_miss = rf_init_roles(cfg, rf_wsrc, bram_init) if opt("rfinit") and MEM_INIT and cfg.sr_pad is not None \
         else None
@@ -1977,6 +1998,22 @@ def _grade_as_driven(arr, sels: dict, **kw) -> dict:
         arr.invec.update(keep)
 
 
+def launched(arr, sels: dict, shown: dict) -> dict:
+    """The part of a grade that also holds in an at-speed burst (--opt launch=1): the muxes whose
+    output depends on a flop (LUT flop, W_IO input flop, memory read) without crossing another
+    one. A net fed by pads and constants only switches when the inputs are set, before the first
+    clock at speed."""
+    from fabtest.sim import stimuli
+    sels_, _order, luts = stimuli.config_setup(arr, {"configs": [{arr.tn(t): s for t, s in sels.items()}]}, 0)
+    fast: set = set()
+    for n, op, a in arr.ops(sels_, luts):   # in topological order
+        if op == "l" and a[1] in (0, 0xFFFF):   # a constant LUT
+            continue
+        if op in ("q", "r", "Q") or any(p in fast for p in fabric._deps(op, a)):
+            fast.add(n)
+    return {key: items for key, items in shown.items() if arr.canon(key[0], arr.MT(key[0])[key[1]].net) in fast}
+
+
 def _take(open_work: dict, key, items, seen: dict) -> int:
     """Items of open_work[key] a config shows: closed (removed), the count returned. With
     --opt reopen=N (N > 1) an item is closed by the N-th config that shows it, and every
@@ -2034,7 +2071,8 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
     seen: dict = defaultdict(int)   # --opt reopen: configs that showed each open item so far
     for cfg in prior or ():
         sels = {t: dict(cfg[arr.tn(t)]) for t in arr.tiles}
-        for key, items in grade_as_driven(arr, sels).items():
+        shown = grade_as_driven(arr, sels)
+        for key, items in (launched(arr, sels, shown) if int(opt("launch")) else shown).items():
             if key in open_work:
                 _take(open_work, key, items, seen)
     if prior and verbose:
@@ -2057,7 +2095,7 @@ def route_all(arr: fabric.Array, max_configs: int = 40, verbose: bool = True,
             if open_work.get(key) and not (open_work[key] & shown.get(key, set())):
                 hist[(t, o)] += 1
         gained = 0
-        for key, items in shown.items():
+        for key, items in (launched(arr, sels, shown) if int(opt("launch")) else shown).items():
             if key in open_work:
                 gained += _take(open_work, key, items, seen)
         left = sum(len(v) for v in open_work.values())
