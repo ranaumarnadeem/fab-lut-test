@@ -1027,9 +1027,12 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     return flags, exp
 
 
+SETTLE = 4   # slow clocks between the load and the first vector: constants come from LUT flops (config_setup)
+
+
 def stim_clocked(arr: Array, name: str, sels: dict, order: list[int], plan: dict, vecs: list[int],
                  luts: dict | None = None, partial: bool = False):
-    """fastsim.Stim: config write (LUTs registered, reset values from plan), then per
+    """fastsim.Stim: config write (LUTs registered, reset values from plan), SETTLE clocks with the inputs at 0, then per
     vector: inputs, UserCLK 1, UserCLK 0 + sample (sampled once every flop is defined)."""
     from fabtest.sim.fastsim import fastsim
     if luts is None:
@@ -1042,6 +1045,13 @@ def stim_clocked(arr: Array, name: str, sels: dict, order: list[int], plan: dict
     sample = [0] * n_cfg
     nb, col0 = len(arr.border_in), base.in_names.index(arr.port(arr.border_in[0]))
     flags, exp = seq_expected(arr, sels, plan, vecs, luts, partial)
+    low = base.rows[n_cfg - 1].copy()
+    low[col0:col0 + nb] = 0
+    high = low.copy()
+    high[-1] = 1
+    rows += [low, high, low] * SETTLE
+    sample += [0, 0, 0] * SETTLE
+    n_write, n_cfg = n_cfg, len(rows)
     for v, f in zip(vecs, flags):
         r = base.rows[n_cfg - 1].copy()
         for j in range(nb):
@@ -1061,7 +1071,7 @@ def stim_clocked(arr: Array, name: str, sels: dict, order: list[int], plan: dict
         rst = next((t, sels[t]["__rst"][0]) for t in arr.io_tiles if "__rst" in sels.get(t, {}))
         sample, exp, clash = tester_drives(arr, dirs, rst, vecs, sample, exp, n_cfg)
     st = fastsim.Stim(name, in_names, np.array(rows), np.array(sample, dtype=np.uint8),
-                      out_names, exp, n_load=n_cfg)
+                      out_names, exp, n_load=n_cfg, n_write=n_write)
     if dirs is not None:   # for the export: the pad that turns the directions, clash of tester_drives
         st.pads = {"reset": top[rst], "clash": clash}
     return st

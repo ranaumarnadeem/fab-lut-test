@@ -438,6 +438,13 @@ def replay(spec, export: Path, prog: dict, names: list[str], out: Path, groups: 
     return "\n".join(res)
 
 
+def too_short(manifest: dict, t_ns: float) -> list[str]:
+    """A warning when a good chip may fail with this T (T_min_ns: fabtest timing)."""
+    low = sorted((v["T_min_ns"], n) for n, v in manifest["configs"].items() if v.get("T_min_ns", 0) > t_ns)
+    return [f"  T = {t_ns:g} ns is too short for {len(low)} of {len(manifest['configs'])} configs: a good chip may fail them "
+            f"({low[-1][1]} needs {low[-1][0]:g} ns; T_min_ns in manifest.json, from fabtest timing)"] if low else []
+
+
 def stil(spec, work: Path, run: Path, replay_names: list[str] | None = None, prog=None,
          t_ns: float | None = None) -> str:
     """prog: the vector program of the export (stimuli.Program); t_ns: T of its bursts."""
@@ -468,6 +475,7 @@ def stil(spec, work: Path, run: Path, replay_names: list[str] | None = None, pro
                  + (" (a placeholder: --period, or T in the Spec block)" if t_ns == BURST_T_NS else "")
                  if not off and nb else f"  bursts: WRONG {off[:5]}")
         bad += off
+    L += too_short(json.loads((export / "manifest.json").read_text()), t_ns)
     failed = False
     if replay_names:
         r = replay(spec, export, back, replay_names, out / "tb", dict(p.groups), ck)

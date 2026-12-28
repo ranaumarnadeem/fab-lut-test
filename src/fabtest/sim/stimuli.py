@@ -24,8 +24,10 @@ def config_setup(ff, data: dict, c: int) -> tuple[dict, list, dict]:
     """Config c of a config set as fault-simulated: (sels per tile, frame order, LUTs: tile ->
     LUT -> (table, i0_from_ci, ff, reset value)). All LUTs registered XOR (even c) / XNOR (odd
     c), I0 from Ci for the carry-mode LUTs ("__ci", fabtest pack), combinational for "__comb"
-    (route --opt comb / combcfg); the constant LUTs (RegFile /
-    BRAM pinning) combinational. c: the config's number, or its "__n" marker (numbered)."""
+    (route --opt comb / combcfg) and for the "__lut" tables. A constant
+    LUT (RegFile / BRAM pinning) puts out its flop, enabled, with the constant as table and as reset value:
+    straight from the table it glitches whenever its inputs change, and a loop through it may never settle.
+    fabric.SETTLE clocks bring every constant in place before the first vector. c: the config's number, or its "__n" marker (numbered)."""
     inv = {ff.tn(t): t for t in ff.tiles}
     sels = {inv[n]: s for n, s in data["configs"][c].items()}
     for t in ff.tiles:
@@ -38,13 +40,17 @@ def config_setup(ff, data: dict, c: int) -> tuple[dict, list, dict]:
             luts[t][x] = (tt, 1, 1, 0)
         for x in sels[t].get("__comb", ()):   # combinational chain LUTs (route --opt comb / combcfg)
             luts[t][x] = (luts[t][x][0], luts[t][x][1], 0, 0)
-        for x, val in sels[t].get("__lut", {}).items():
-            luts[t][x] = (val["tt"] if isinstance(val, dict) else 0xFFFF if val else 0, 0, 0, 0)
         if sels[t].get("__srp"):   # SR pulse (route --sr-pulse): reset values 0 / 1 by config and LUT
             for k, x in enumerate(sc.LUTS):
                 a, i0, f, _rv = luts[t][x]
                 if f:
                     luts[t][x] = (a, i0, f, (c + k) % 2)
+        for x, val in sels[t].get("__lut", {}).items():
+            if isinstance(val, dict):
+                luts[t][x] = (val["tt"], 0, 0, 0)
+            else:
+                luts[t][x] = (0xFFFF if val else 0, 0, 1, int(bool(val)))
+                sels[t] = {**sels[t], f"L{x}_EN": 0}   # 0: VCC
     return sels, sc.frame_order(c % sc.F), luts
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Per-config vectors (stimuli.base_vectors, the "__vec" marker) and the
-FABTEST_VECTORS_RANDOM override (config.load), on a stand-in fabric: no local data needed."""
+FABTEST_VECTORS_RANDOM override (config.load), constant LUTs (config_setup), on a stand-in fabric: no local data needed."""
 from __future__ import annotations
 
 import os
@@ -24,8 +24,23 @@ def fake(nb: int = 4, n_rand: int = 54):
                            W=w, vecs=vecs, NS=len(vecs))
 
 
+def constants() -> None:
+    """config_setup: a constant LUT puts out its flop, always enabled, with the constant as table and as
+    reset value (also next to LUTs with a reset pulse); a "__lut" table stays combinational."""
+    ff = SimpleNamespace(tiles=["l", "io"], lut_tiles=["l"], tn=str)
+    cfg = {"l": {"__lut": {"A": 1, "B": 0, "C": {"tt": 0x1234}}, "__srp": 1, "LA_EN": 3, "LD_EN": 2}}
+    for c in (0, 1):
+        sels, _, luts = stimuli.config_setup(ff, {"configs": [cfg, cfg]}, c)
+        got = luts["l"]
+        assert got["A"] == (0xFFFF, 0, 1, 1) and got["B"] == (0, 0, 1, 0), got
+        assert got["C"] == (0x1234, 0, 0, 0) and got["D"][2:] == (1, (c + 3) % 2), got
+        assert [sels["l"].get(f"L{x}_EN") for x in "ABCD"] == [0, 0, None, 2], sels
+    assert cfg["l"]["LA_EN"] == 3 and "LB_EN" not in cfg["l"]   # the config set itself is unchanged
+
+
 def main() -> int:
     ff = fake()
+    constants()
     nc = 2 * ff.W
     assert stimuli.base_vectors(ff, {}) == ff.vecs
     assert stimuli.config_vectors(ff, None, None, {}) == ff.vecs

@@ -29,7 +29,7 @@ results/<fabric>/<run>/export-burst-2-3/   (--model transition)
 The tester sequence per config: reset (resetn low), the .bin words on SelfWriteData, one
 per CLK cycle with SelfWriteStrobe high (ConfigFSM ignores words until the sync word), and
 LOAD_IDLE cycles without a strobe after every frame (load_protocol; also in manifest.json
-and the .vec header), then per vector: inputs at the falling CLK edge, one rising edge,
+and the .vec header), at least fabric.SETTLE clocks with the inputs low, then per vector: inputs at the falling CLK edge, one rising edge,
 compare at the next falling edge. A burst: CLK stops low, the inputs are set and settle, n pulses T
 apart, CLK stops low again, compare once the outputs have settled.
 """
@@ -44,6 +44,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from fabtest.model.fabric import SETTLE  # noqa: E402
 from fabtest.paths import TB, ext_tool  # noqa: E402
 from fabtest.util import atomic_write_text, pm95  # noqa: E402
 
@@ -129,7 +130,8 @@ def load_protocol(ff, spec) -> dict:
     goes to the next frame's address."""
     return {"header_words": len(bytes.fromhex(arch(spec)["header"])) // 4,
             "words_per_frame": ff.R - 1,      # the address word and the rows R-2 .. 1
-            "idle_clocks_after_frame": LOAD_IDLE}
+            "idle_clocks_after_frame": LOAD_IDLE,
+            "clocks_after_load": SETTLE}      # at least; the testbench and the STIL file give 10
 
 
 def load_clocks(words: int, p: dict) -> int:
@@ -206,17 +208,13 @@ def vector_table(st, spec) -> tuple[list, list, list]:
     pad_cols = [(j, pm[n]) for j, n in enumerate(st.in_names) if n in pm and n != "UserCLK"]   # UserCLK = CLK
     if "UserCLK" not in st.in_names:
         raise SystemExit("fabtest export: the fabric has no UserCLK input (DisableUserCLK): not supported")
-    clk = st.in_names.index("UserCLK")
     ins = sorted({p for _, p in pad_cols}, key=_pin_key)
     outs_idx = [(k, pm[n]) for k, n in enumerate(st.out_names) if n in pm]
     outs = sorted({p for _, p in outs_idx}, key=_pin_key)
     rows = st.rows
-    first = next(i for i in range(len(rows)) if rows[i][clk])   # first UserCLK edge: vector 0
     exp = iter(st.expected)
     table = []
-    for r in range(first - 1, len(rows), 3):
-        if r + 2 >= len(rows):
-            break
+    for r in range(st.n_load, len(rows), 3):
         iv = {p: int(rows[r][j]) for j, p in pad_cols}
         if st.sample[r + 2]:
             e = next(exp)
@@ -298,7 +296,9 @@ def pad_bits(row: str) -> str:
 def load_note(name: str, load: dict) -> list[str]:
     return [f"# load: {name}.bin on SelfWriteData, one word per CLK cycle with SelfWriteStrobe high; after the",
             f"# {load['header_words']} header words, {load['idle_clocks_after_frame']} cycles with SelfWriteStrobe "
-            f"low after every {load['words_per_frame']} words (one frame)"]
+            f"low after every {load['words_per_frame']} words (one frame)",
+            f"# after the load: at least {load['clocks_after_load']} slow CLK cycles with every pad low (LUT flops "
+            "that hold a constant)"]
 
 
 BURST_NOTE = ["# B n ..: a burst. CLK stopped low, set the pads or inputs, let them settle, n CLK pulses T apart, CLK",
@@ -572,7 +572,7 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
     from fabtest.sim.fastsim import fastsim
     from fabtest.sim import stimuli as rf
     from fabtest.model.generic import GenericFabric
-    from fabtest import pipeline
+    from fabtest import pipeline, timing
     prog = prog or rf.STEP
     burst, out, fdir = prog.clocking == "burst", export_dir(run, prog), run / prog.dir
     if prog.clocking == "free":
@@ -617,6 +617,7 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
             "T": "time between the CLK pulses of a burst, the clock period the test is for: set by whoever makes "
                  "the clock (tester, board, PLL with a clock switch)",
             "slow": "the load, the inputs, one-pulse vectors and the outputs, which are read after a burst"}
+        limits = timing.load(work, run)   # fabtest timing
     runs = []
     ins = outs = None
     load = manifest["load"] = load_protocol(ff, spec)
@@ -671,6 +672,8 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
             "vectors_s_50MHz": len(table) / CLK_HZ}
         if burst:   # (vectors_s: at one slow clock per vector, the pulses inside it)
             manifest["configs"][name]["pulses"] = sum(pulses)
+            if limits and name in limits["T_ns"]:
+                manifest["configs"][name]["T_min_ns"] = limits["T_ns"][name]
         runs.append((name, len(bs), len(table)))
         print(f"  {name}: {len(bs)} bytes, {len(table)} vectors", flush=True)
     pt = lt = None
@@ -714,6 +717,10 @@ def export(spec, work: Path, run: Path, only: list[int] | None = None, canonical
             for k, r in enumerate(plan):
                 w.writerow([k + 1, r["config"], r["new"], r["coverage"], r["pm95"], r["load_s"],
                             " ".join(r.get("marks", []))])
+    if burst and limits:
+        manifest["program"]["T_min_ns"] = max([v.get("T_min_ns", 0) for v in manifest["configs"].values()], default=None)
+        manifest["program"]["T_min"] = (f"per config, with {limits['margin_pct']:g}% margin: a good chip passes from here on (fabtest "
+                                        f"timing, corners {', '.join(c['name'] for c in limits['corners'])}; pulses T / 2 long)")
     atomic_write_text(out / "manifest.json", json.dumps(manifest, indent=1))
     print(f"fabtest export: {len(manifest['configs'])} configs ({len(manifest['left_out'])} left out) -> {out}")
     return out
