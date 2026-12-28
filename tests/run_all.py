@@ -57,6 +57,7 @@ QUICK = {
     "transition": [T / "sim" / "test_transition.py"],
     "hardened": [T / "sim" / "test_hardened.py"],
     "states": [T / "sim" / "test_states.py"],
+    "timing": [T / "sim" / "test_timing.py"],   # OpenSTA part when sta is there
     "guards": [T / "model" / "test_model_guards.py"],
     "suiteopts": [T / "cli" / "test_suite_opts.py"],
     "loader": [T / "cli" / "test_loader.py"],
@@ -82,7 +83,7 @@ EXTRA = {   # by name only: R2 on the pure-Python router (FABTEST_NATIVE=0), abo
 
 
 # no FABulous project, no yosys, no local data: numpy, pybind11, python-sat and a C compiler
-CI = ["vectors", "fgrade", "wioreg", "pindir", "rfproto", "brproto", "sat", "oracle", "neighbours", "powerup", "transition", "states", "pack", "guards", "stil", "suiteopts", "loader", "front"]
+CI = ["vectors", "fgrade", "wioreg", "pindir", "rfproto", "brproto", "sat", "oracle", "neighbours", "powerup", "transition", "timing", "states", "pack", "guards", "stil", "suiteopts", "loader", "front"]
 
 
 def main() -> None:

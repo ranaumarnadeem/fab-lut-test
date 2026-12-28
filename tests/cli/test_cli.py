@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import DEMO_PROJECT, ROOT, TEST_RUNS, demo_work  # noqa: E402
 
 CMDS = ["run", "init", "info", "synth", "route", "sim", "faultsim", "report", "check", "prove", "compact", "pack",
-        "tail", "gaps", "export", "cfgtest", "memtest", "doctor", "status", "config", "use", "shell"]
+        "tail", "gaps", "timing", "export", "cfgtest", "memtest", "doctor", "status", "config", "use", "shell"]
 
 
 def fabtest(*args) -> subprocess.CompletedProcess:

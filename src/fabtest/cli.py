@@ -413,6 +413,21 @@ def cmd_gaps(a, st):
     return gaps.gaps(s, w, _run(a, st, w), _jobs(a, st, s), a.limit)
 
 
+def cmd_timing(a, st):
+    from fabtest import spec, timing
+    if not a.corner or not a.layout:
+        raise Fail("fabtest timing: --layout DIR (the hardened project) and one --corner NAME=RC:CELLS.lib[,MACRO.lib] "
+                   "at least are needed", 2)
+    if not 0 <= a.margin <= 100:
+        raise Fail(f"fabtest timing: --margin {a.margin:g}: 0 to 100 percent", 2)
+    w = st.work()
+    s = spec.load(w)
+    run = _run(a, st, w, writer=True)
+    text = timing.timing(s, w, run, [timing.corner(c) for c in a.corner], Path(a.layout).expanduser(), _only(a.only),
+                         _jobs(a, st, s), a.margin)
+    return text, {"T_ns": json.loads((run / "timing" / "timing.json").read_text())["T_ns"]}
+
+
 def cmd_export(a, st):
     from fabtest import export, pipeline, spec
     w = st.work()
@@ -500,7 +515,7 @@ OLD = {   # command of fabtest 0.1: (command, topic) now
     "bitgen-check": ("check", "bitgen"), "xreport": ("report", "x"), "stil": ("export", "stil")}
 CMDS = {"run": cmd_run, "init": cmd_init, "info": cmd_info, "synth": cmd_synth, "route": cmd_route, "sim": cmd_sim,
         "faultsim": cmd_sim, "report": cmd_report, "check": cmd_check, "prove": cmd_prove, "compact": cmd_compact,
-        "pack": cmd_pack, "tail": cmd_tail, "gaps": cmd_gaps, "export": cmd_export, "cfgtest": cmd_cfgtest,
+        "pack": cmd_pack, "tail": cmd_tail, "gaps": cmd_gaps, "timing": cmd_timing, "export": cmd_export, "cfgtest": cmd_cfgtest,
         "memtest": cmd_memtest, "doctor": cmd_doctor, "status": cmd_status, "config": cmd_config, "use": cmd_use}
 
 
@@ -667,6 +682,13 @@ def parser() -> argparse.ArgumentParser:
     opt(p, "as fabtest route --opt (e.g. reopen=2)")
     p = add("gaps", "why the undetected faults are missed: fault dictionary and classes")
     p.add_argument("--limit", type=int, help="only the first N undetected faults (a smoke)")
+    p = add("timing", "the shortest time between the pulses of a burst, per config: OpenSTA on the hardened tiles")
+    p.add_argument("--layout", metavar="DIR", help="the hardened project of synth --netlist, with the tiles' wire delays "
+                                                   "(Tile/<T>/macro/final_views/spef)")
+    p.add_argument("--corner", action="append", metavar="NAME=RC:LIB[,LIB...]",
+                   help="a corner, once each: the wire corner (min, nom, max), the cells' liberty file, those of the macros")
+    p.add_argument("--only", metavar="0,3-5", help="these configs only")
+    p.add_argument("--margin", type=float, default=10.0, metavar="PCT", help="added to the slowest corner's time (default 10)")
     p = add("export", "bitstreams, vectors, Icarus testbench, plan, manifest; export stil: the export as an "
                       "IEEE 1450 STIL test program", usage="fabtest export [stil] [options]")
     from_(p)
