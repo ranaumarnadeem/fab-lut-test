@@ -680,7 +680,8 @@ def _states(work: Path, states: int | None) -> int:
 
 def _from_states(nl, ff, stims: list, fl: list, stat: list, jobs: int, states: int) -> None:
     """Status D also for the faults of fl that a config detects from every one of `states`
-    random power-up states (fastsim.by_states), set after the config load. The three-valued
+    random power-up states (fastsim.by_states), set after the config load, before the clocks that settle
+    the constant LUTs. The three-valued
     simulation comes first and what it detects stays detected. Each config takes only the faults
     that no earlier one of stims detects."""
     from fabtest.sim.fastsim import fastsim
@@ -690,7 +691,7 @@ def _from_states(nl, ff, stims: list, fl: list, stat: list, jobs: int, states: i
         done |= {t for t, s in enumerate(stat) if s[st.name] == "D"}
         todo = [t for t in range(len(fl)) if t not in done]
         try:
-            hit = fastsim.by_states(nl, st, [items[t] for t in todo], st.n_load, states, jobs, LIMIT_FACTOR)
+            hit = fastsim.by_states(nl, st, [items[t] for t in todo], st.n_write, states, jobs, LIMIT_FACTOR)
         except RuntimeError as e:
             raise SystemExit(f"fabtest faultsim: from a random power-up state, {e}") from None
         for t, h in zip(todo, hit):

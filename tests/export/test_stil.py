@@ -19,7 +19,7 @@ def shared_pads() -> list[str]:
     """The same for one column per chip pad (configs of route --opt pindir=1)."""
     from fabtest.export import PORT_INS, PORT_OUTS, pad_bits, stil, write_pad_vectors
     fails = []
-    load = {"header_words": 1, "words_per_frame": 2, "idle_clocks_after_frame": 1}
+    load = {"header_words": 1, "words_per_frame": 2, "idle_clocks_after_frame": 1, "clocks_after_load": 4}
     with tempfile.TemporaryDirectory() as d:
         e = Path(d)
         for sub in ("bitstreams", "vectors", "ports"):
@@ -59,7 +59,7 @@ def bursts() -> list[str]:
     from fabtest.export import export_dir, per_burst, stil, write_pad_vectors, write_vectors
     from fabtest.sim.stimuli import Program
     fails = []
-    load = {"header_words": 1, "words_per_frame": 2, "idle_clocks_after_frame": 1}
+    load = {"header_words": 1, "words_per_frame": 2, "idle_clocks_after_frame": 1, "clocks_after_load": 4}
     if [export_dir(Path("r"), p).name for p in (None, Program(), Program("transition", "burst", (2, 3)))] != \
             ["export", "export", "export-burst-2-3"]:
         fails.append("bursts: export directory")
@@ -116,6 +116,9 @@ def bursts() -> list[str]:
                 wrong = [*back["C0"][:k], ({**back["C0"][k][0], **st}, 1), *back["C0"][k + 1:]]
                 if not stil.burst_check(wrong, ck)[0]:
                     fails.append(f"bursts: {st} inside a burst is not seen")
+    man = {"configs": {"C0": {"T_min_ns": 19.5}, "C1": {"T_min_ns": 31.0}, "C2": {}}}   # fabtest timing
+    if stil.too_short(man, 31.0) or "for 1 of 3 configs" not in "".join(stil.too_short(man, 20)) or "C1 needs 31 ns" not in stil.too_short(man, 20)[0]:
+        fails.append(f"bursts: T shorter than a good chip passes: {stil.too_short(man, 20)}")
     return fails
 
 
@@ -134,7 +137,7 @@ def main() -> None:
                                                + "\nV " + "0" * 37 + " 0x\nR 4\nV 1" + "0" * 36 + " 01\n")
         (e / "manifest.json").write_text(json.dumps({
             "pins": {"inputs": ["a", "b"], "outputs": ["y"]},
-            "load": {"header_words": 2, "words_per_frame": 3, "idle_clocks_after_frame": 2},
+            "load": {"header_words": 2, "words_per_frame": 3, "idle_clocks_after_frame": 2, "clocks_after_load": 4},
             "configs": {"C0": {"bin": "bitstreams/C0.bin", "vec": "vectors/C0.vec"}},
             "port_test": {"final_config": "C0", "vec": "ports/ports.vec"}}))
         p = stil.build(e)

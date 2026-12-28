@@ -32,20 +32,20 @@ built on it, and the options were tuned on other samples:
 
 | | without memories | all faults |
 |---|---|---|
-| defaults (`route --mem-init`, no options) | 92.48% | 92.28% |
-| recommended options (below) | **98.61%** | 98.30% |
-| plus X-only faults detected for every power-up state (`fabtest check power`, estimated) | | 98.40% |
-| over testable faults only (`fabtest prove`) | | 98.34% |
+| defaults (`route --mem-init`, no options) | 92.47% | 92.27% |
+| recommended options (below) | **98.49%** | 98.18% |
+| plus X-only faults detected for every power-up state (`fabtest check power`, estimated) | | 98.28% |
+| over testable faults only (`fabtest prove`) | | 98.22% |
 
 Transition faults (a net that rises or falls one clock late, `fabtest sim --model transition`), same
 96 configs and vectors, graded on two samples of 10,000 faults:
 
 | clocking | what the pads must do | coverage |
 |---|---|---|
-| `burst` (default): 2 or 3 clocks at speed per vector, inputs held, outputs read after them | nothing at speed | 89.39%, 89.76% |
+| `burst` (default): 2 or 3 clocks at speed per vector, inputs held, outputs read after them | nothing at speed | 89.41%, 89.78% |
 
 In a burst only a flop starts a transition, so what is missing is mostly logic that a config
-drives straight from a pad: on F1 the same configs reach 87.75%, and 96.81% with
+drives straight from a pad: on F1 the same configs reach 87.76%, and 96.81% with
 `--clocking free`, where inputs and outputs run at the speed of the clock. Longer bursts and four
 times the vectors together add 0.2 points there.
 
@@ -55,16 +55,16 @@ wire per pad, the configs of `route --opt pindir=1` reach (10,000 faults, the sa
 
 | fabric | pads | faults | every output read | shared pins only |
 |---|---|---|---|---|
-| demo | 28 | stuck-at | 98.30% (96 configs) | 97.83% (96 configs) |
-| demo | 28 | transition, `burst` | 89.76% (96 configs) | 88.63% (96 configs) |
-| F1 | 4 | stuck-at | 97.66% (71 configs) | 96.95% (96 configs) |
-| F1 | 4 | transition, `burst` | 87.32% (71 configs) | 89.82% (96 configs) |
+| demo | 28 | stuck-at | 98.18% (96 configs) | 97.72% (96 configs) |
+| demo | 28 | transition, `burst` | 89.78% (96 configs) | 88.64% (96 configs) |
+| F1 | 4 | stuck-at | 97.52% (71 configs) | 96.76% (96 configs) |
+| F1 | 4 | transition, `burst` | 87.33% (71 configs) | 89.82% (96 configs) |
 
-F1 has 25 more configs in the last column: its first 71 reach 84.81% of the transition faults. (Its 87.32% and
-the 87.75% above are two samples.) The tester needs no speed at the pins here either: the inputs are held
+F1 has 25 more configs in the last column: its first 71 reach 84.81% of the transition faults. (Its 87.33% and
+the 87.76% above are two samples.) The tester needs no speed at the pins here either: the inputs are held
 during a burst and the driving pads are read after it. Inside a burst only a driving pad's own output, which
 comes back into the fabric through the pin, can matter: no F1 config depends on it, two demo configs do, and
-without those two the demo reaches 88.23%.
+without those two the demo reaches 88.24%.
 
 | other parts | coverage |
 |---|---|
@@ -88,14 +88,14 @@ writes the LED session as `ports/led.vec`, which
 passes the replay on the complete fabric RTL like the port test (`R n` lines in the port
 vectors: the line above holds for n more clocks).
 
-Per tile type (recommended / defaults): LUT4AB 99.1% / 95.0%, RegFile 97.7% / 81.5%,
+Per tile type (recommended / defaults): LUT4AB 98.9% / 95.0%, RegFile 97.7% / 81.5%,
 DSP 97.4% / 91.5%, RAM_IO 94.8% / 85.5%, W_IO 100% / 92.2%.
-The mean X share at the pads is 14.7% (defaults: 43.6%). Another sample (seed 31) gives 98.53%
+The mean X share at the pads is 14.7% (defaults: 43.6%). Another sample (seed 31) gives 98.40%
 for the recipe. Every config passes a fault-free check
 against the gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous
 `bit_gen` (96 of 96 each).
 Validated on four more fabrics built with FABulous (F1 to F4: other layouts, generic
-multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.97%
+multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.86%
 without memories with the recommended recipe (exact, on all 61,428 faults outside the tail's
 10,000-fault sample; 71 configs, the router runs out of items before 96).
 
@@ -201,16 +201,50 @@ Only the pulses are fast; the load, the `V` lines and the reads use a slow clock
 give exactly n pulses at a distance of T and nothing before or after them: a tester, a board with a clock
 gate, or an SoC's PLL behind a clock switch. T is the clock period the test is for and has no value in the
 export (`program` in `manifest.json`). It must not be shorter than the slowest path of a config, or good chips
-fail; fabtest does not compute that path yet.
+fail: see `fabtest timing` below.
 
-`export stil --model transition --period 20` writes the bursts with timing tables of their own (`launch`,
-`fast`, `capture`) and T, here 20 ns, as a variable of the STIL `Spec` block; without `--period` it is 100 ns, a
+`export stil --model transition --period 50` writes the bursts with timing tables of their own (`launch`,
+`fast`, `capture`) and T, here 50 ns, as a variable of the STIL `Spec` block; without `--period` it is 100 ns, a
 placeholder. The command reads the file back and checks that the pulses of every burst are T apart.
 
 Replayed on the RTL from these files, all 96 F1 and all 96 demo configs pass with shared pins. A net made 1.5 T
 late fails the replay exactly when the fault simulator says the fault is found (229 routing nets in two F1
-configs). The bursts find stuck-at faults as well: 97.03% on F1 through shared pins, against 96.95% with the
+configs). The bursts find stuck-at faults as well: 96.83% on F1 through shared pins, against 96.76% with the
 slow vectors.
+
+**How short T may be** (`fabtest timing`, hardened tiles only): OpenSTA times every config on the post-layout
+netlists with the wire delays of the layout (SPEF), with the config's bits as constants, so only the routes and
+LUTs it uses count. The result goes to `<run>/timing/` and, per config and with a margin (`--margin`, 10%), as
+`T_min_ns` into the manifest of the next burst export; `export stil` warns when `--period` is below it. F1 in
+sky130, ns, no margin:
+
+| corner | 71 configs: median | slowest | 96 configs, shared pins: median | slowest |
+|---|---|---|---|---|
+| cells `ss_100C_1v60`, wires max | 44.0 | 131.0 | 49.2 | 128.2 |
+| cells `tt_025C_1v80`, wires nom | 20.5 | 60.9 | 23.0 | 60.1 |
+| cells `ff_n40C_1v95`, wires min | 11.9 | 35.3 | 13.5 | 35.4 |
+
+At the typical corner all 71 and all 96 configs pass a gate-level replay with the delays of the layout at these
+times (pulses of 2 ns), with every flop starting at 0 and at 1. The other two corners are not replayed.
+
+- **One T per config:** a single T for all of them would be about three times what most need, and would miss
+  the smaller delays there.
+- **Margin:** for many configs the limit found by simulation is within 1% of these times, so keep a margin.
+- **Pulse width:** the SRAM macro puts its read data out at the falling clock edge, and the exported pulses are
+  T / 2 long. That sets T in 23 of the 71 configs. With short pulses the data has more time: pulses of 2 ns
+  bring the slowest config at the typical corner from 60.9 to 40.5 ns.
+- **BlockRAM clock:** it has to arrive after the fabric's clock, by 1.01 to 1.34 ns at the typical corner (1.72 to
+  2.48 at `ss`, 0.70 to 0.89 at `ff`); the report gives the window. Outside it data is lost at any T.
+- **Constant LUTs** put out their flop, not their table: a table glitches when its inputs change, and in 6 of the
+  71 configs the glitches would run around a loop for ever. That is why a config needs 4 slow clocks between
+  the load and its first vector (`clocks_after_load` in the manifest). The price is about two stuck-at faults per
+  LUT, on the bit that selects the table's output instead of the flop, which only a few configs still use.
+- **Loops:** a config leaves no loop in its logic. The 56 that remain on F1 are long wires that run back into
+  themselves at the fabric's edge, rings of buffers that nothing drives; any other loop stops the command.
+- **Not covered:** the wiring and clock tree of the BlockRAM (it has no layout here), the delay of the chip's pad
+  cells and variation across the chip. Fabrics with supertiles (DSP) are refused.
+- **Without a layout**, T has to be found on a chip known to be good: shorten it until the chip fails, then add
+  a margin.
 
 Experimental, off by default (no gain that can be told from noise): the route options
 `comb`, `combcfg`, `srmix`, `bidirfix`, `cutfix`, `dspclr`, `dsppass=2`, `dspxdrop=1` and the
@@ -301,9 +335,9 @@ detected by three-valued simulation or from each of 8 random power-up states:
 | F1 | hardened tiles | RTL synthesis |
 |---|---|---|
 | fault list | 28,470 | 71,428 |
-| all faults | 92.12% | 98.75% |
-| faults with a path to an output pad | **97.45%** | **98.89%** |
-| of these: LUT4AB | 99.39% | 99.63% |
+| all faults | 92.07% | 98.66% |
+| faults with a path to an output pad | **97.40%** | **98.80%** |
+| of these: LUT4AB | 99.32% | 99.52% |
 | RAM_IO | 96.95% | 97.10% |
 | W_IO | 99.26% | 100% |
 | BlockRAM | 83.08% | 83.20% |
@@ -317,7 +351,7 @@ detected by three-valued simulation or from each of 8 random power-up states:
   config is therefore also run from random power-up states, and the fault-free run must match
   the model in every one (71 of 71 configs). Detection from 8 states is strong evidence, not a
   proof for every state. `sim --states N` sets the number (default 0 on RTL synthesis,
-  where three-valued simulation alone gives F1 97.54%).
+  where three-valued simulation alone gives F1 97.39%).
 
 ## How it was measured
 
@@ -501,6 +535,7 @@ results/<fabric>/r1/export/tb/run_icarus.sh   # replay on the generated RTL
 fabtest cfgtest                # configuration logic, every fault (--led, --untestable)
 fabtest export --port-test     # + the config-port test (--led: + LED)
 fabtest export stil --replay FF00,FF01   # the export as STIL (IEEE 1450)
+fabtest timing --layout HARDENED_PROJECT --corner tt=nom:CELLS.lib,SRAM.lib   # shortest T of the bursts (OpenSTA)
 fabtest export --model transition        # the bursts -> export-burst-2-3/ (also: export stil)
 fabtest check bitgen --only 0-3
 fabtest memtest                # BlockRAM storage and port logic (see Memory test)
@@ -508,9 +543,10 @@ fabtest memtest                # BlockRAM storage and port logic (see Memory tes
 
 `scripts/run_demo.sh` does init, synth, sim, export and the Icarus replay on the demo
 fabric with a stored config set. Every run writes its own directory `results/<fabric>/<run>/`
-(`configs.json`, `faultsim/`, `transition/`, `report.txt`, `export/`, `export-burst-2-3/`, and
-`run.json`: every command run on it, with its start, duration, result and versions); `sim` and
-`export` take `--from JSON` to start a run from a stored config set. `results/` is local.
+(`configs.json`, `faultsim/`, `transition/`, `timing/`, `report.txt`, `export/`,
+`export-burst-2-3/`, and `run.json`: every command run on it, with its start, duration, result
+and versions); `sim` and `export` take `--from JSON` to start a run from a stored config set.
+`results/` is local.
 
 Every command takes `-C DIR`, `-r NAME` (the run), `-j N` (jobs), `-q` (no progress) and
 `--json`, before or after the command word. The result (a report, a status) goes to stdout,
@@ -613,7 +649,7 @@ and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and com
 
 | path | contents |
 |---|---|
-| `src/fabtest/` | the tool: `cli.py`, `project.py` (work dir), `spec.py` + `fabulous_loader.py` (the FABulous project), `config.py` (`fabtest.toml`, suites), `suites/`, `bels/` (BEL plugins), `pipeline.py` (run, route, faultsim, report, untestable, compact, pack, clockcheck), `cfgtest/` (configuration-logic test) |
+| `src/fabtest/` | the tool: `cli.py`, `project.py` (work dir), `spec.py` + `fabulous_loader.py` (the FABulous project), `config.py` (`fabtest.toml`, suites), `suites/`, `bels/` (BEL plugins), `pipeline.py` (run, route, faultsim, report, untestable, compact, pack, clockcheck), `timing.py` (OpenSTA on the hardened tiles), `cfgtest/` (configuration-logic test) |
 | `src/fabtest/model/` | fabric models: `generic.py` (GenericFabric), `fullfabric.py`, `fabric.py`, tile models (`sm_model.py`, `wio_model.py`, `tile_model.py`, `tile_parse.py`), LUT bits (`configs.py`, `sm_configs.py`) |
 | `src/fabtest/patterns/` | `config/`: test config router (`fab_router.py`), fault-targeted packing (`pack.py`); `faults/`: fault list generator |
 | `src/fabtest/sim/` | fault simulator: `fastsim/` (C kernel and driver, power-up check), `stimuli.py`, `conesplit.py`, `graph.py`; `untestable.py` (SAT proof per fault) |
@@ -633,8 +669,7 @@ the RegFile storage on its own (the BlockRAM storage has `fabtest memtest`), mos
 that only reach a pad as X (power-up values, words not yet written: `fabtest check power`
 decides the few it can prove for every power-up state), fanout-branch faults (only stem
 faults are counted), several clock domains, the configuration logic together with the fabric
-in one simulation (it is tested against a model of the config memory), bridging faults and
-timing.
+in one simulation (it is tested against a model of the config memory), and bridging faults.
 
 ## License
 
