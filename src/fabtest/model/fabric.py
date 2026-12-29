@@ -226,7 +226,9 @@ class Array:
                 for out, ins in sc.mux8_deps(m8 & 1, m8 >> 1).items():
                     raw[cn(out)] = ("s", [cn(p) for p in ins])
             for x, val in sel.get("__lut", {}).items():   # constant / fixed-table LUTs (RegFile, BRAM)
-                if isinstance(val, dict):
+                if isinstance(val, dict) and val.get("ff"):   # a registered helper (--opt brtog): 0 in the
+                    raw[cn(f"L{x}_O")] = ("c", 0)             # two-valued model, the flop with luts (below)
+                elif isinstance(val, dict):
                     raw[cn(f"L{x}_O")] = ("l", ([cn(f"L{x}_I{j}") for j in range(4)], val["tt"]))
                 else:
                     raw[cn(f"L{x}_O")] = ("c", self.FULL if val else 0)
@@ -235,7 +237,8 @@ class Array:
                     raw[cn(f"L{x}_O")] = ("x", [cn(f"L{x}_Ci")] + [cn(f"L{x}_I{j}") for j in (1, 2, 3)])
             for x in sc.LUTS:
                 lc = (luts or {}).get(t, {}).get(x)
-                if lc is None or x in sel.get("__lut", {}):
+                val = sel.get("__lut", {}).get(x)
+                if lc is None or val is not None and not (isinstance(val, dict) and val.get("ff")):
                     continue
                 elif lc[2]:
                     raw[cn(f"L{x}_O")] = ("q", None)

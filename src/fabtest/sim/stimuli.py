@@ -46,7 +46,10 @@ def config_setup(ff, data: dict, c: int) -> tuple[dict, list, dict]:
                 if f:
                     luts[t][x] = (a, i0, f, (c + k) % 2)
         for x, val in sels[t].get("__lut", {}).items():
-            if isinstance(val, dict):
+            if isinstance(val, dict) and val.get("ff"):   # a registered helper (route --opt brtog), reset to 0
+                luts[t][x] = (val["tt"], 0, 1, 0)
+                sels[t] = {**sels[t], f"L{x}_EN": 0}
+            elif isinstance(val, dict):
                 luts[t][x] = (val["tt"], 0, 0, 0)
             else:
                 luts[t][x] = (0xFFFF if val else 0, 0, 1, int(bool(val)))
@@ -125,11 +128,12 @@ def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
     their W_IO tiles: route --mem-init) in the first vectors; with a reset pad, that pad 1 in
     vector "__rst_at" (default the first; a list: 1 in each of those vectors, route --opt rst2)
     and 0 in every other (the SR pulse); with "__pin" markers (route --opt pindir) 1 up to the
-    first of them."""
+    first of them, and so with a "__rst_hold" marker (route --opt brtog)."""
     vecs = base_vectors(ff, sels)
-    at = 0
+    at, hold = 0, False
     for t in getattr(ff, "io_tiles", ()):
         s = sels.get(t, {})
+        hold = hold or bool(s.get("__rst_hold"))
         at = s.get("__rst_at", at) if "__rst" in s else at
         for p, bits in s.get("__ini", {}).items():
             j = ff.border_in.index(f"PAD/{ff.out_or_pad(t, p)}")
@@ -138,6 +142,8 @@ def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
     j = reset_pad(ff, sels)
     if j is not None:
         ats = set(at) if isinstance(at, list) else {at}
+        if hold:
+            ats |= set(range(min(ats)))
         dirs = fabric.pin_dirs(ff, sels)
         if dirs is not None:   # "__pin": the reset pad also releases the driving pads, so it is high
             ats |= set(range(min(ats)))   # from the first vector
