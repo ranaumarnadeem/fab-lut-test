@@ -139,7 +139,8 @@ def check_released_loop() -> None:
     ports = {k: {"direction": "input" if k in ("A_O_top", "T") else "output", "bits": [b]} for k, b in names.items()}
     cells = {f"c{k}": cell("$_NOT_" if k == 0 else "$_BUF_", A=2 if k == 0 else 3 + k, Y=4 + k) for k in range(n)}
     m = {"attributes": {"top": "1"}, "ports": ports, "cells": {**cells, "t": cell("$_BUF_", A=4 + n, Y=3)},
-         "netnames": {k: {"hide_name": 0, "bits": [b], "attributes": {}} for k, b in names.items()}}
+         "netnames": {k: {"hide_name": 0, "bits": [b], "attributes": {}} for k, b in
+                      (*names.items(), *((f"w{k}", 4 + k) for k in range(n - 1)))}}
     d = pins.with_pins({"modules": {"fab": m}}, "k")["modules"]["fab"]
     nets = {y: c["connections"] for c in d["cells"].values() for y in c["connections"]["Y"]}
     # T_top = 0: the gates that can still switch, back from the pin, never reach I_top
