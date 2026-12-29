@@ -105,6 +105,9 @@ MEM_INIT_N = 8
 #             at-speed burst the inputs are held, so a net fed by pads alone never switches at speed
 #   memq=1    (with wioreg) the RegFile and BlockRAM pins that a pad drives start at its input flop
 #             (mem_src), so that addresses, data and write enables switch in an at-speed burst
+#   brsel=1   half-word and byte writes of a BlockRAM: the data bits they use come from other
+#             pads than the write select bits (wr_data 16 / 17); from the same pads every half /
+#             byte gets the same data in every write
 #   brtog=P   (with --mem-init and the SR pulse) every P-th config: a LUT flop that toggles every
 #             clock flips write address bit 0 of each BlockRAM (toggle_bit0). The macro writes on
 #             every clock: with the address held through a burst, the clock after a late data bit
@@ -1775,6 +1778,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         return bool(ks) and cfg.assign(i, ks[0])
 
     brp = opt("brproto") and MEM_INIT and cfg.sr_pad is not None
+    bsel = [0, 0, 0]   # brsel=1: BlockRAMs with half / byte writes, data bits on other pads, of all
     togs = [0, 0]    # brtog: BlockRAMs with the toggle flop, tries without a place for it
     bstat = [0, 0]   # brproto=1: BlockRAMs on the protocol, address bits on a role pad (2 each)
     rfw_all = {q for w in rf_wsrc for q in w if q is not None}   # brproto=1: RegFile address pads left out
@@ -1804,8 +1808,13 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         bpo = brp and wrc == 0 and not cval[0] and not cval[1] and cval[4] and opt("meminit") != 2
         helpers_t = _rot(lut_rank(arr, near, -1, 3), bias + k)
 
+        # brsel=1 with three inputs only: the data come from the pad of address bit 0, which says
+        # nothing about the word written once a toggle flop flips the address
+        few = opt("brsel") and 2 * cval[0] + cval[1] in (1, 2) and \
+            len(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg))) <= 3
+
         def bit0(cands):   # write address bit 0 from a pad, read bit 0 its NOT (a 0x5555 helper LUT)
-            if opt("brtog") and bias % opt("brtog") == 0 and MEM_INIT and cfg.sr_pad is not None:
+            if opt("brtog") and (bias % opt("brtog") == 0 or few) and MEM_INIT and cfg.sr_pad is not None:
                 src = toggle_bit0(cfg, cands, bp, helpers_t, bias + k)
                 togs[src is None] += 1
                 if src is not None:
@@ -1823,6 +1832,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
                     _undo(cfg, before)
                     _drop_consts(cfg, n_before)
             return None
+        n_tog = togs[0]
         drv, bcand, pa = (), [], None
         if bpo:   # bit 0 first: without its own pad (init j & 1) no protocol here
             bcand = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | (rfw_all - set(cfg.rf_proto))), bias + k)
@@ -1887,8 +1897,11 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         # data: even bits from one pad, odd bits from another (the half / byte selects
         # wr_data[17:16] and [25:24] then take all four values)
         used = {pa}
+        low = set()   # brsel=1: the data bits a half / byte write takes, routed after the select pads
+        if opt("brsel") and not bpo and 2 * cval[0] + cval[1] in (1, 2):
+            low = set(range(16 if cval[1] else 8))
         for par in (0, 1):
-            bits = [i for i in range(par, 32, 2) if not (we_pad and i == 20)]
+            bits = [i for i in range(par, 32, 2) if not (we_pad and i == 20) and i not in low]
             for src in [x for x in (br_fits(cfg, bcand, ("bf", "bn")[par]) if bpo else [tri[1 + par]] if tri else pads)
                         if x not in used]:
                 before = cfg.sel.mark()
@@ -1907,6 +1920,20 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             else:
                 fails += len(bits)
                 dmiss += len(bits)
+        if low:   # from any other inputs: only the select pads need init roles
+            oth = _rot([x for x in pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg)) if x not in used], bias + k)
+            if not oth and n_tog < togs[0]:
+                oth = [pa]
+            bsel[0] += 1
+            for i in sorted(low):
+                srcs = [oth[(i + j_) % len(oth)] for j_ in range(len(oth))] if oth else []
+                src = next((x for x in srcs[:4] + [ipads[1 + i % 2]] if x is not None
+                            and route_to(cfg, mem_src(cfg, x), {bp["wr_data"][i]}, True)), None)
+                links += src is not None
+                fails += src is None
+                dmiss += src is None
+                bsel[1] += src in srcs
+            bsel[2] += len(low)
         if we_pad:
             we_c = pads
             if opt("rfinit") >= 2:   # a RegFile write address pad last: its role all 1 writes 2 words only
@@ -1975,6 +2002,8 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         rep["br_proto"] = [bstat[0], bstat[1], len(br)]   # BlockRAMs on the protocol, address bits on pads
     if any(togs):
         rep["br_tog"] = togs
+    if opt("brsel"):
+        rep["br_sel"] = bsel
     if cfg.sr_pad is not None:   # after the chains: the reset tree takes what they leave
         rep["sr_tiles"], rep["sr_fails"] = sr_tree(cfg)
     if cfg.__dict__.get("pin_drv") is not None:
