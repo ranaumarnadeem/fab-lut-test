@@ -96,7 +96,7 @@ def t_suite(fails: list) -> None:
     tail = {"mode": "pack", "round": 8, "kinds": ["mux", "carry"], "solver": "greedy", "sample": 10000, "seed": 3}
     if [p["configs"] for p in ps] != [24, 24, 40, 8] or ps[1] != {"configs": 24, "tail": tail} or \
             any(ps[i].get("sr_pulse") != 1 or ps[i].get("mem_init") != 1 or ps[i]["opts"].get("chainvar") != 31 or
-                [ps[i]["opts"].get(k, 0) for k in ("wioreg", "launch", "memq")] != ([3, 1, 1] if i > 1 else [0, 0, 0])
+                [ps[i]["opts"].get(k, 0) for k in ("wioreg", "launch", "memq", "brtog", "brsel")] != [3, 1, 1, 2, 1]
                 for i in (0, 2, 3)) or \
             any(ps[3]["opts"].get(k) != v for k, v in {"en": 1, "enoff": 0, "enrot": 1, "keep": 1}.items()):
         fails.append(f"suite recommended: route, tail, route with the options ({ps})")
