@@ -528,11 +528,16 @@ def m8_modes(g, sels: dict, bias: int) -> int:
     return n
 
 
+def pass_config(bias: int) -> bool:
+    """Whether config bias has the RAM_IO pass registers on (--opt passreg / passoff, as enoff)."""
+    p = int(_opt("passreg"))
+    return p > 0 and bias % p == (p - 1 - int(_opt("passoff"))) % p
+
+
 def pass_regs(g, sels: dict, bias: int) -> int:
     """fill hook: the RAM_IO pass register bits of a passreg config into sels ("__bel", ORed
     with a marker already there). Returns the tiles set."""
-    p = int(_opt("passreg"))
-    if p <= 0 or bias % p != (p - 1 - int(_opt("passoff"))) % p:   # passoff: as enoff
+    if not pass_config(bias):
         return 0
     kind = int(_opt("passkind", 3))
     arr = g.arr
