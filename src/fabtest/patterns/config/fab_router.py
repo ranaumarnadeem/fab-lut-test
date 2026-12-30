@@ -113,6 +113,12 @@ MEM_INIT_N = 8
 #             every clock: with the address held through a burst, the clock after a late data bit
 #             writes the right word over the wrong one before it is read. The reset pad is 1 from
 #             the first vector to the pulse ("__rst_hold"), so the init writes are those of the pad
+#   brroll=1  the BlockRAM address bits trade places with the config: the bit that a pad (or brtog)
+#             switches is another one every second config, the protocol bits follow it
+#   brtogp=1  (with brtog) the toggle in the passreg configs too: their OutPass flops switch at speed
+#   brc=P     every P-th config and the passreg ones: one BlockRAM C bit (rotating) from a LUT flop
+#             instead of a constant; the reset pad holds it at its planned value through the init
+#             writes (held_bit). It takes no input of its own: the memories need them all for their init
 #   keep=1    every config is kept, also one that shows no open item (route_all): for a pass
 #             that is there for a mode the items do not count, such as the EN tree in every
 #             config; without it a small fabric with every item shown ends the pass at once
@@ -1165,6 +1171,59 @@ def mem_src(cfg, q: str) -> str:
     return m[q]
 
 
+def _helper_lut(cfg, t, x, val: dict, routes, bias: int):
+    """LUT x of tile t as a helper: its table val and the routes [(source, target)], its other
+    inputs 0. Returns None when it fits, else a function (nothing is routed then)."""
+    arr = cfg.g.arr
+    before, n_before = cfg.sel.mark(), {v: len(cfg.consts[v]) for v in (0, 1)}
+    cfg.lut_const.setdefault(t, {})[x] = val
+    if val.get("ff"):
+        cfg.add_cut(arr.canon(t, f"L{x}_O"))
+    used = {dst for _, dst in routes}
+    rest = [n for n in (arr.canon(t, f"L{x}_I{j}") for j in range(4)) if n not in used]
+    if all(route_to(cfg, a, {b}, True) for a, b in routes) and route_const(cfg, 0, rest, t, bias):
+        return None
+
+    def undo():
+        _undo(cfg, before)
+        _drop_consts(cfg, n_before)
+        cfg.lut_const[t].pop(x, None)
+        if val.get("ff"):
+            cfg.del_cut(arr.canon(t, f"L{x}_O"))
+    undo()
+    return undo
+
+
+def held_bit(cfg, cands, target: str, one: int, tiles, bias: int) -> bool:
+    """--opt brc: target from a LUT flop that takes an input of cands every
+    clock, held by the reset pad (as in toggle_bit0) at 0 until the pulse, with a NOT behind it
+    where the init writes need a 1. One helper LUT, or two."""
+    arr, g = cfg.g.arr, cfg.g
+    t0, p0 = pad_port(arr, cfg.sr_pad)
+    rst = arr.canon(t0, p0.removesuffix("_top"))
+    for t, x in list(_free_luts(cfg, tiles, bias))[:8]:
+        sr = g.src((t, f"L{x}_SR"), 1) if (t, f"L{x}_SR") in g.pos else None
+        if sr is None:
+            continue
+        q = arr.canon(t, f"L{x}_O")
+        for src in list(cands)[:3]:
+            b1, n1 = cfg.sel.mark(), {v: len(cfg.consts[v]) for v in (0, 1)}
+            if _helper_lut(cfg, t, x, {"tt": 0xAAAA, "ff": 1},
+                           [(rst, sr), (mem_src(cfg, src), arr.canon(t, f"L{x}_I0"))] + ([] if one else [(q, target)]), bias):
+                continue
+            if not one or any(not _helper_lut(cfg, t2, x2, {"tt": 0x5555}, [(q, arr.canon(t2, f"L{x2}_I0")),
+                                                                         (arr.canon(t2, f"L{x2}_O"), target)], bias)
+                              for t2, x2 in list(_free_luts(cfg, tiles, bias))[:8]):
+                cfg.rst_hold = True
+                cfg.sr_early.add(t)
+                return True
+            _undo(cfg, b1)
+            _drop_consts(cfg, n1)
+            cfg.lut_const[t].pop(x, None)
+            cfg.del_cut(q)
+    return False
+
+
 def toggle_bit0(cfg, cands, bp: dict, tiles, bias: int):
     """--opt brtog: write address bit 0 of a BlockRAM = pad XOR a LUT flop that toggles every clock,
     read bit 0 its NOT, so two writes in a row never hit the same word. The flop's tile gets the
@@ -1175,24 +1234,8 @@ def toggle_bit0(cfg, cands, bp: dict, tiles, bias: int):
     t0, p0 = pad_port(arr, cfg.sr_pad)
     rst = arr.canon(t0, p0.removesuffix("_top"))
 
-    def attempt(t, x, val, routes):   # a helper LUT: (source, target) routes, its other inputs 0
-        before, n_before = cfg.sel.mark(), {v: len(cfg.consts[v]) for v in (0, 1)}
-        cfg.lut_const.setdefault(t, {})[x] = val
-        if val.get("ff"):
-            cfg.add_cut(arr.canon(t, f"L{x}_O"))
-        used = {dst for _, dst in routes}
-        rest = [n for n in (arr.canon(t, f"L{x}_I{j}") for j in range(4)) if n not in used]
-        if all(route_to(cfg, a, {b}, True) for a, b in routes) and route_const(cfg, 0, rest, t, bias):
-            return None
-
-        def undo():
-            _undo(cfg, before)
-            _drop_consts(cfg, n_before)
-            cfg.lut_const[t].pop(x, None)
-            if val.get("ff"):
-                cfg.del_cut(arr.canon(t, f"L{x}_O"))
-        undo()
-        return undo
+    def attempt(t, x, val, routes):
+        return _helper_lut(cfg, t, x, val, routes, bias)
 
     for t, x in list(_free_luts(cfg, tiles, bias))[:8]:
         sr = g.src((t, f"L{x}_SR"), 1) if (t, f"L{x}_SR") in g.pos else None
@@ -1779,6 +1822,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
 
     brp = opt("brproto") and MEM_INIT and cfg.sr_pad is not None
     bsel = [0, 0, 0]   # brsel=1: BlockRAMs with half / byte writes, data bits on other pads, of all
+    cdyn = [0, 0]    # brc: C bits that switch, of all tried
     togs = [0, 0]    # brtog: BlockRAMs with the toggle flop, tries without a place for it
     bstat = [0, 0]   # brproto=1: BlockRAMs on the protocol, address bits on a role pad (2 each)
     rfw_all = {q for w in rf_wsrc for q in w if q is not None}   # brproto=1: RegFile address pads left out
@@ -1791,12 +1835,19 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         if OPTS and lutmodes.free_pad(bias):   # combpad: output register on (no comb rd_data path)
             c5 = 1
         want = [wrc >> 1, wrc & 1, rdc >> 1, rdc & 1, 1, c5]
+        if opt("brroll"):   # another address bit in the place of bit 0
+            rl_ = (bias // 2 + bias // 16 + k) % 8
+            bp = {**bp, **{a: [bp[a][(i + rl_) % 8] for i in range(8)] for a in ("wr_addr", "rd_addr")}}
+        dyn = None   # brc: the C bit that switches, routed after the other pins
+        if opt("brc") and MEM_INIT and cfg.sr_pad is not None and (bias % opt("brc") == 0 or lutmodes.pass_config(bias)):
+            dyn = (bias // 2 + bias // 12 + k) % 6
         cap_c = cfg.g.max_pop
         if opt("rfinit") >= 2:   # C bits and address constants with the far cap (F4: C4 failed, a WE pad)
             cfg.g.max_pop = BRAM_MAX_POP
         before_c, nb_c = cfg.sel.mark(), {v: len(cfg.consts[v]) for v in (0, 1)}
-        cval = [int(bool(want[j_]) and route_const(cfg, 1, [bp["C"][j_]], near, bias + k)) for j_ in range(6)]
-        if not all(gnd(n) for j_, n in enumerate(bp["C"]) if not cval[j_]):
+        cval = [int(bool(want[j_]) and (j_ == dyn or route_const(cfg, 1, [bp["C"][j_]], near, bias + k)))
+                for j_ in range(6)]
+        if not all(gnd(n) for j_, n in enumerate(bp["C"]) if not cval[j_] and j_ != dyn):
             fails += 1
             cfg.g.max_pop = cap_c
             _undo(cfg, before_c)   # the C routes made so far would be pinned for nothing (R7)
@@ -1814,7 +1865,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             len(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg))) <= 3
 
         def bit0(cands):   # write address bit 0 from a pad, read bit 0 its NOT (a 0x5555 helper LUT)
-            if opt("brtog") and (bias % opt("brtog") == 0 or few) and MEM_INIT and cfg.sr_pad is not None:
+            if opt("brtog") and (bias % opt("brtog") == 0 or few or opt("brtogp") and lutmodes.pass_config(bias)) and MEM_INIT and cfg.sr_pad is not None:
                 src = toggle_bit0(cfg, cands, bp, helpers_t, bias + k)
                 togs[src is None] += 1
                 if src is not None:
@@ -1947,6 +1998,14 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             else:
                 fails += 1
                 dmiss += 1
+        if dyn is not None:
+            c_n = bp["C"][dyn]
+            if held_bit(cfg, _rot(sorted(init), bias), c_n, cval[dyn], helpers_t, bias + k):
+                cdyn[0] += 1
+            elif not (route_const(cfg, 1, [c_n], near, bias + k) if cval[dyn] else gnd(c_n)):
+                fails += 1
+                cfail += 1
+            cdyn[1] += 1
         if MEM_INIT and (cfg.sr_pad is not None or (OPTS and lutmodes.free_pad(bias))):
             cfg.mem_init.update(init)   # combpad: the init values without a reset pad
             if n_init == MEM_INIT_N and not bpo and tri is None:   # brproto=1: the role pads keep their init values
@@ -2004,6 +2063,8 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         rep["br_tog"] = togs
     if opt("brsel"):
         rep["br_sel"] = bsel
+    if cdyn[1]:
+        rep["br_c"] = cdyn
     if cfg.sr_pad is not None:   # after the chains: the reset tree takes what they leave
         rep["sr_tiles"], rep["sr_fails"] = sr_tree(cfg)
     if cfg.__dict__.get("pin_drv") is not None:

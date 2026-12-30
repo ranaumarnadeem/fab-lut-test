@@ -125,6 +125,7 @@ option is off by default except two that are on when the route has an SR pulse
 | `dspmode=4 dspoff=3 dspbits=63` | DSP MULADD modes (registers, accumulator, sign extension) in every 4th config |
 | `wioreg=3 launch=1 memq=1` | routes for the bursts: they and the memory pins start at the W_IO input flops (A_Q / B_Q), and an item counts as shown only when a flop drives it |
 | `brtog=2 brsel=1` | BlockRAM: in every 2nd config a write address bit that toggles every clock; byte and half-word writes take their data and their select bits from different pads |
+| `brroll=1 brtogp=1 brc=2` | BlockRAM: the address bits trade places from config to config, the toggling bit is there in the `passreg` configs too, and in every 2nd config one mode pin per BlockRAM comes from a LUT flop instead of a constant |
 | `xpulse=1` | a second SR pulse where it leaves the fewest X outputs (includes `dspxfix`) |
 | `en=1 enoff=0 enpads=8 enrot=1` (last 8 configs) | an EN tree in every config, its pads tried as sources, entering each tile through a J_EN_BEG0 leg that turns per config and tile |
 | `keep=1` (last 8 configs) | configs that show no new item are kept: on a small fabric the EN configs would be dropped |
