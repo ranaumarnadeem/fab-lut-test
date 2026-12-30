@@ -5,8 +5,10 @@
 # launches a new value: routes prefer the W_IO input flops to the pads (wioreg), the memory pins
 # start there too (memq), and an item counts once a flop drives it (launch). The BlockRAMs get a
 # write address that toggles in every second config (brtog), and byte and half-word writes take
-# their data and their select bits from different pads (brsel). The EN configs are kept (keep) on
-# a fabric whose items are all shown before them. On the demo about an hour.
+# their data and their select bits from different pads (brsel). The address bits trade places from
+# config to config (brroll), the toggle is there in the pass register configs too (brtogp), and
+# one mode pin per BlockRAM comes from a flop in every second config (brc). The EN configs are
+# kept (keep) on a fabric whose items are all shown before them. On the demo about an hour.
 name = "recommended"
 sr_pulse = true
 mem_init = true
@@ -42,6 +44,9 @@ launch = 1
 memq = 1
 brtog = 2
 brsel = 1
+brroll = 1
+brtogp = 1
+brc = 2
 
 [[pass]]
 configs = 24

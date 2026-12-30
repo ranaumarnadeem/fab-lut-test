@@ -68,6 +68,8 @@
               and its grade read it as the pad, fabric.seq_expected one edge later. wioreg=N:
               the direct input A_O / B_O costs N - 1 more in a route, so paths start at the flop
               where that is not much longer (at-speed bursts: only the flop launches a new value).
+              From N = 2 on, routes of wires only from a pad (reset, EN and pindir trees) start at
+              its flop.
 
   dspmode=P   every P-th config: the DSP MULADD modes ("__bel" on each DSP tile with a MULADD,
               its ConfigBits[5:0] = dspbits, default 48: signExtension + ACCout; 1, 2, 4 the
@@ -528,11 +530,16 @@ def m8_modes(g, sels: dict, bias: int) -> int:
     return n
 
 
+def pass_config(bias: int) -> bool:
+    """Whether config bias has the RAM_IO pass registers on (--opt passreg / passoff, as enoff)."""
+    p = int(_opt("passreg"))
+    return p > 0 and bias % p == (p - 1 - int(_opt("passoff"))) % p
+
+
 def pass_regs(g, sels: dict, bias: int) -> int:
     """fill hook: the RAM_IO pass register bits of a passreg config into sels ("__bel", ORed
     with a marker already there). Returns the tiles set."""
-    p = int(_opt("passreg"))
-    if p <= 0 or bias % p != (p - 1 - int(_opt("passoff"))) % p:   # passoff: as enoff
+    if not pass_config(bias):
         return 0
     kind = int(_opt("passkind", 3))
     arr = g.arr

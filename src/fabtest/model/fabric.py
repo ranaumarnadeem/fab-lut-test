@@ -237,8 +237,7 @@ class Array:
                     raw[cn(f"L{x}_O")] = ("x", [cn(f"L{x}_Ci")] + [cn(f"L{x}_I{j}") for j in (1, 2, 3)])
             for x in sc.LUTS:
                 lc = (luts or {}).get(t, {}).get(x)
-                val = sel.get("__lut", {}).get(x)
-                if lc is None or val is not None and not (isinstance(val, dict) and val.get("ff")):
+                if lc is None or not isinstance(sel.get("__lut", {}).get(x, {}), dict):   # a constant stays one
                     continue
                 elif lc[2]:
                     raw[cn(f"L{x}_O")] = ("q", None)
@@ -827,7 +826,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
         k, i = a[1]
         return ireg[(k, i)] if (k, i) in ireg else bst[k]["q"][i]
 
-    def comb(inp: int):
+    def comb_once(inp: int):
         if gen is None:
             return comb_ref(inp)
         v = {}
@@ -868,7 +867,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     br = getattr(arr, "bram_pins", {})
     XW = [(1, 1)] * 32
     bst = {k: {"mem": {}, "a1": [(1, 1)] * 8, "col": (1, 1), "sel": [(1, 1)] * 2,
-               "oreg": list(XW), "q": list(XW)} for k in br}
+               "oreg": list(XW), "q": list(XW), "rc": "x"} for k in br}   # rc: C2 C3 C5 that q was formed with
     for k in br:   # what-if (bels/std.py "bypass"): the SRAM bypassed, read data = last write data
         if br[k].get("bypass"):
             bst[k].update(bypass=1, byp=list(XW))
@@ -907,12 +906,32 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
                 out[i] = r
         return out
 
+    def comb(inp: int):
+        """The nets for the inputs inp. The read width (C2 C3) and output register (C5) selects of a
+        BlockRAM act without a clock: read data formed with other values of them is formed again."""
+        v = comb_once(inp)
+        for _ in br:
+            again = False
+            for k, p in br.items():
+                st = bst[k]
+                c = [oreg.get(p["C"][j], v[p["C"][j]]) for j in (2, 3, 5)]
+                now = tuple(x[0] for x in c) if all(defd(x) for x in c) else "x"
+                if st["rc"] == now:
+                    continue
+                q_new = list(XW) if now == "x" else st["oreg"] if now[2] else rd_muxed(st, 2 * now[0] + now[1])
+                again |= q_new != st["q"]
+                st["q"], st["rc"] = q_new, now
+            if not again:
+                return v
+            v = comb_once(inp)
+        return v
+
     def bram_clock(v):
         for k, p in br.items():
             st = bst[k]
             c = [v[n] for n in p["C"]]
             if not all(defd(x) for x in c):
-                st.update(mem={}, a1=[(1, 1)] * 8, col=(1, 1), oreg=list(XW), q=list(XW))
+                st.update(mem={}, a1=[(1, 1)] * 8, col=(1, 1), oreg=list(XW), q=list(XW), rc="x")
                 if st.get("bypass"):
                     st["byp"] = list(XW)
                 continue
@@ -963,6 +982,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
             st["sel"] = [v[p["wr_data"][24]], v[p["wr_data"][25]]]
             st["oreg"] = oreg_next
             st["q"] = st["oreg"] if c5 else rd_muxed(st, rdc)
+            st["rc"] = (c[2], c[3], c5)
 
     # per flop (in q's order): table, reset value, index nets, SR net, EN net
     flops = []
