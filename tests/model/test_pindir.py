@@ -125,6 +125,50 @@ def check_netlist() -> None:
         raise AssertionError("a mixed set was not refused")
 
 
+def check_released_loop() -> None:
+    """The fabric feeds a released pad's input back, inverted, to the pad's output: no loop, the pin is the
+    tester's. A gate that let I_top through while the pad is released kept the simulator on that ring."""
+    import json
+    import tempfile
+
+    def cell(typ, **c):
+        return {"type": typ, "connections": {k: [v] for k, v in c.items()}, "parameters": {}, "attributes": {},
+                "port_directions": {k: "output" if k == "Y" else "input" for k in c}}
+    n = 40   # nets: 2 O_top, 3 T_top, 4.. the way back, its last one I_top
+    names = {"A_O_top": 2, "A_T_top": 3, "T": 4 + n, "A_I_top": 3 + n}
+    ports = {k: {"direction": "input" if k in ("A_O_top", "T") else "output", "bits": [b]} for k, b in names.items()}
+    cells = {f"c{k}": cell("$_NOT_" if k == 0 else "$_BUF_", A=2 if k == 0 else 3 + k, Y=4 + k) for k in range(n)}
+    m = {"attributes": {"top": "1"}, "ports": ports, "cells": {**cells, "t": cell("$_BUF_", A=4 + n, Y=3)},
+         "netnames": {k: {"hide_name": 0, "bits": [b], "attributes": {}} for k, b in
+                      (*names.items(), *((f"w{k}", 4 + k) for k in range(n - 1)))}}
+    d = pins.with_pins({"modules": {"fab": m}}, "k")["modules"]["fab"]
+    nets = {y: c["connections"] for c in d["cells"].values() for y in c["connections"]["Y"]}
+    # T_top = 0: the gates that can still switch, back from the pin, never reach I_top
+    val = {names["A_T_top"]: 0}
+    typ = {c["connections"]["Y"][0]: c["type"] for c in d["cells"].values()}
+    for _ in d["cells"]:
+        for y, c in nets.items():
+            a, b = val.get(c["A"][0]), val.get(c["B"][0]) if "B" in c else None
+            v = {"$_NOT_": None if a is None else 1 - a, "$_BUF_": a, "$_AND_": 0 if 0 in (a, b) else None,
+                 "$_OR_": 1 if 1 in (a, b) else None}[typ[y]]
+            if v is not None:
+                val.setdefault(y, v)
+    seen, todo = set(), [d["ports"]["A_PIN"]["bits"][0]]
+    while todo:
+        y = todo.pop()
+        if y in seen or y in val:
+            continue
+        seen.add(y)
+        todo += [x for k in ("A", "B") for x in nets.get(y, {}).get(k, ())]
+    assert names["A_I_top"] not in seen, "a released pad's own output reaches its pin"
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "n.json"
+        p.write_text(json.dumps({"modules": {"fab": d}}))
+        st = fastsim.Stim("L", ["A_EXT", "T"], np.array([(e, 0) for e in (0, 1, 1, 0, 1)], dtype=np.uint8),
+                          np.ones(5, dtype=np.uint8), ["A_PIN"], list("01101"))
+        assert fastsim.fault_free(fastsim.Netlist("fab", p), [st], 1) == {"L": None}
+
+
 def check_drivers() -> None:
     old = fr.SR_PULSE, fr.OPTS
     fr.SR_PULSE, fr.OPTS = 1, {"pindir": 1}
@@ -151,6 +195,7 @@ def main() -> None:
     check_vectors()
     check_tester()
     check_netlist()
+    check_released_loop()
     check_drivers()
     print("test_pindir: PASS")
 

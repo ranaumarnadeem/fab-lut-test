@@ -38,9 +38,26 @@ def constants() -> None:
     assert cfg["l"]["LA_EN"] == 3 and "LB_EN" not in cfg["l"]   # the config set itself is unchanged
 
 
+def toggle() -> None:
+    """--opt brtog: a "__lut" table with "ff" is a flop reset to 0, always enabled; "__rst_hold" keeps the
+    reset pad 1 from the first vector to the pulse and changes no other pad."""
+    ff = SimpleNamespace(tiles=["l"], lut_tiles=["l"], tn=str)
+    cfg = {"l": {"__lut": {"A": {"tt": 0x5555, "ff": 1}}, "__srp": 1, "LA_EN": 3}}
+    sels, _, luts = stimuli.config_setup(ff, {"configs": [cfg]}, 0)
+    assert luts["l"]["A"] == (0x5555, 0, 1, 0) and sels["l"]["LA_EN"] == 0, (luts, sels)
+    ff = fake()
+    ff.border_in[0], ff.out_or_pad = "PAD/A_O_top", lambda t, p: p
+    rst = {"__rst": "A_O_top", "__rst_at": 5}
+    a = stimuli.config_vectors(ff, None, None, {("io", 0): rst})
+    b = stimuli.config_vectors(ff, None, None, {("io", 0): {**rst, "__rst_hold": 1}})
+    assert [v & 1 for v in a[:8]] == [0, 0, 0, 0, 0, 1, 0, 0] and not any(v & 1 for v in a[6:])
+    assert [v & 1 for v in b[:8]] == [1, 1, 1, 1, 1, 1, 0, 0] and [v >> 1 for v in a] == [v >> 1 for v in b]
+
+
 def main() -> int:
     ff = fake()
     constants()
+    toggle()
     nc = 2 * ff.W
     assert stimuli.base_vectors(ff, {}) == ff.vecs
     assert stimuli.config_vectors(ff, None, None, {}) == ff.vecs

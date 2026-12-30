@@ -3,7 +3,8 @@
 (model/fabric.py). On a stand-in array: seq_expected keeps the pad of the edge before (X until
 the first edge), the generated step equals the interpreted one, the two-valued model reads the
 pad, and _deps keeps the pad as the only input. The router's grade cache keeps the grades of a
-config with and without the option apart. No local data needed."""
+config with and without the option apart, --opt launch=1 counts only what a flop drives, and with
+memq=1 a memory pin's route starts at the pad's input flop. No local data needed."""
 from __future__ import annotations
 
 import os
@@ -64,6 +65,19 @@ def main() -> None:
     key = [fr._grade_cache(SimpleNamespace(name="stand_in", n_rand=1, wq=wq, tn=str), {"t": {"m": 1}})[0]
            for wq in (False, True, False)]
     assert key[0] == key[2] != key[1], key
+    # --opt launch=1: a mux fed by a flop counts (also with a pad beside it), one fed by pads does not
+    lops = [("Q0", "r", "P0"), ("L", "q", None), ("a", "b", "Q0"), ("b", "b", "P1"), ("c", "x", ["b", "L"]),
+            ("d", "x", ["b", "P0"]), ("k", "l", (["L"], 0xFFFF)), ("e", "b", "k")]
+    arr = SimpleNamespace(tiles=["t"], lut_tiles=[], tn=str, canon=lambda t, n: n, ops=lambda sels, luts=None: lops,
+                          MT=lambda t: {o: SimpleNamespace(net=o) for o in "abcde"})
+    got = fr.launched(arr, {"t": {}}, {("t", o, 0): {1} for o in "abcde"})
+    assert [o for _t, o, _k in got] == ["a", "c"], got
+    # --opt memq=1: the memory pins from the pad's input flop, only in a pass with wioreg
+    for wq, memq, want in ((True, 1, "io/A_Q"), (True, 0, "io/A_O"), (False, 1, "io/A_O")):
+        fr.OPTS = {"memq": memq}
+        g = SimpleNamespace(arr=SimpleNamespace(wq=wq, io_tiles=["io"], canon=lambda t, n: f"{t}/{n}"))
+        assert fr.mem_src(SimpleNamespace(g=g), "io/A_O") == want, (wq, memq)
+    fr.OPTS = {}
     print("test_wioreg: PASS")
 
 

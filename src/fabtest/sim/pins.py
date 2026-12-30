@@ -30,7 +30,7 @@ def netlist(work: Path, data: dict) -> Path:
         return src
     from fabtest import synth
     from fabtest.util import atomic_write_text
-    dst, key = src.with_name("pins.json"), f"pins1:{synth.netlist_key(work)}"
+    dst, key = src.with_name("pins.json"), f"pins2:{synth.netlist_key(work)}"
     if dst.exists():
         with dst.open() as fh:
             if key in fh.read(200):
@@ -55,18 +55,21 @@ def with_pins(d: dict, key: str = "") -> dict:
     for q in pads:
         o, i, t = (m["ports"][f"{q}_{x}_top"]["bits"][0] for x in "OIT")
         inner[o] = f"{q}_O_top"
-        ext, pin, nt, a1, a2, a3, o1 = range(top + 1, top + 8)
-        top += 7
-        m["cells"].update({   # pin = T_top ? I_top : ext, known where both agree and T_top is not
+        ext, pin, nt, a1, a2, rel = range(top + 1, top + 7)
+        top += 6
+        # pin = T_top ? I_top : ext, known where both agree and T_top is not. I_top reaches a released pin
+        # through no gate that can switch (rel = 1): with a term I_top & ext a loop through a released
+        # pad could keep the simulator from ever evaluating the gate that ends it
+        m["cells"].update({
             f"{q}_pin_nt": gate("$_NOT_", nt, A=t), f"{q}_pin_a1": gate("$_AND_", a1, A=t, B=i),
-            f"{q}_pin_a2": gate("$_AND_", a2, A=nt, B=ext), f"{q}_pin_a3": gate("$_AND_", a3, A=i, B=ext),
-            f"{q}_pin_o1": gate("$_OR_", o1, A=a1, B=a2), f"{q}_pin_o2": gate("$_OR_", pin, A=o1, B=a3),
+            f"{q}_pin_rel": gate("$_OR_", rel, A=nt, B=i), f"{q}_pin_a2": gate("$_AND_", a2, A=rel, B=ext),
+            f"{q}_pin_o1": gate("$_OR_", pin, A=a1, B=a2),
             f"{q}_pin_in": gate("$_BUF_", o, A=pin)})
         del m["ports"][f"{q}_O_top"]
         m["ports"][f"{q}_EXT"] = {"direction": "input", "bits": [ext]}
         m["ports"][f"{q}_PIN"] = {"direction": "output", "bits": [pin]}
         for n, b in (("EXT", ext), ("PIN", pin), ("pin_nt", nt), ("pin_a1", a1), ("pin_a2", a2),
-                     ("pin_a3", a3), ("pin_o1", o1)):
+                     ("pin_rel", rel)):
             m["netnames"][f"{q}_{n}"] = {"hide_name": 0, "bits": [b], "attributes": {}}
     # one name per net: the former port's
     m["netnames"] = {n: v for n, v in m["netnames"].items()
