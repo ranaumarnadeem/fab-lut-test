@@ -10,11 +10,12 @@ import random
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from fabtest.model import fabric  # noqa: E402
-from fabtest.patterns.config import lutmodes  # noqa: E402
+from fabtest.patterns.config import fab_router as fr, lutmodes  # noqa: E402
 
 PINS = {"C": [f"C{i}" for i in range(6)], "wr_data": [f"D{i}" for i in range(32)],
         "wr_addr": [f"W{i}" for i in range(8)], "rd_addr": [f"R{i}" for i in range(8)]}
@@ -76,16 +77,9 @@ def modes(mode: str, seed: int) -> None:
         plain.append(v)
         vecs.append(sum(b << i for i, b in enumerate([b for p in PINS for b in v[p]])))
     seen = []
-    old = os.environ.get("FABTEST_SEQ_GEN")
-    os.environ["FABTEST_SEQ_GEN"] = mode
-    try:
+    with mock.patch.dict(os.environ, {"FABTEST_SEQ_GEN": mode}):
         fabric.seq_expected(stand_in(), {}, None, vecs, {}, partial=True, reads=OUT,
                             trace=lambda k, a, b: seen.append([[x[n] for n in OUT] for x in (a, b)]))
-    finally:
-        if old is None:
-            os.environ.pop("FABTEST_SEQ_GEN", None)
-        else:
-            os.environ["FABTEST_SEQ_GEN"] = old
     ram, known, same = Ram(), 0, 0
     for k, v in enumerate(plain):
         before = list(ram.out(v["C"]))
@@ -100,13 +94,13 @@ def modes(mode: str, seed: int) -> None:
 
 
 def configs() -> None:
-    old = lutmodes._opt
+    old = fr.OPTS
     try:
         for opts, want in (({}, []), ({"passreg": 4, "passoff": 2}, [1, 5, 9]), ({"passreg": 4}, [3, 7, 11])):
-            lutmodes._opt = lambda k, d=0, o=opts: o.get(k, d)
+            fr.OPTS = opts
             assert [b for b in range(12) if lutmodes.pass_config(b)] == want, opts
     finally:
-        lutmodes._opt = old
+        fr.OPTS = old
 
 
 def main() -> None:

@@ -46,14 +46,12 @@ def config_setup(ff, data: dict, c: int) -> tuple[dict, list, dict]:
                 if f:
                     luts[t][x] = (a, i0, f, (c + k) % 2)
         for x, val in sels[t].get("__lut", {}).items():
-            if isinstance(val, dict) and val.get("ff"):   # a registered helper (route --opt brtog), reset to 0
-                luts[t][x] = (val["tt"], 0, 1, 0)
-                sels[t] = {**sels[t], f"L{x}_EN": 0}
-            elif isinstance(val, dict):
-                luts[t][x] = (val["tt"], 0, 0, 0)
+            if isinstance(val, dict):   # a helper: its table, with "ff" (route --opt brtog) a flop reset to 0
+                luts[t][x] = (val["tt"], 0, val.get("ff", 0), 0)
             else:
                 luts[t][x] = (0xFFFF if val else 0, 0, 1, int(bool(val)))
-                sels[t] = {**sels[t], f"L{x}_EN": 0}   # 0: VCC
+            if luts[t][x][2]:   # a flop: always enabled (0: VCC)
+                sels[t] = {**sels[t], f"L{x}_EN": 0}
     return sels, sc.frame_order(c % sc.F), luts
 
 
@@ -142,11 +140,10 @@ def config_vectors(ff, data: dict, c: int, sels: dict) -> list[int]:
     j = reset_pad(ff, sels)
     if j is not None:
         ats = set(at) if isinstance(at, list) else {at}
-        if hold:
-            ats |= set(range(min(ats)))
         dirs = fabric.pin_dirs(ff, sels)
-        if dirs is not None:   # "__pin": the reset pad also releases the driving pads, so it is high
-            ats |= set(range(min(ats)))   # from the first vector
+        if hold or dirs is not None:   # high from the first vector ("__pin": it also releases the driving pads)
+            ats |= set(range(min(ats)))
+        if dirs is not None:
             drv = sum(1 << i for i, v in enumerate(dirs.values()) if v == "o")
             fall = next(k for k in range(len(vecs) + 1) if k not in ats)
             # then the tester lets their pins go (0) for good: at a second pulse the pads may release a clock

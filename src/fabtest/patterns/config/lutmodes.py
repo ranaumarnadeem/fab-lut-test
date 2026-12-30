@@ -68,6 +68,8 @@
               and its grade read it as the pad, fabric.seq_expected one edge later. wioreg=N:
               the direct input A_O / B_O costs N - 1 more in a route, so paths start at the flop
               where that is not much longer (at-speed bursts: only the flop launches a new value).
+              From N = 2 on, routes of wires only from a pad (reset, EN and pindir trees) start at
+              its flop.
 
   dspmode=P   every P-th config: the DSP MULADD modes ("__bel" on each DSP tile with a MULADD,
               its ConfigBits[5:0] = dspbits, default 48: signExtension + ACCout; 1, 2, 4 the

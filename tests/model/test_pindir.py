@@ -11,7 +11,9 @@
   - which pads drive: never the reset pad, about half, every other pad in turn."""
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +24,7 @@ import numpy as np  # noqa: E402
 from fabtest.model import fabric  # noqa: E402
 from fabtest.patterns.config import fab_router as fr  # noqa: E402
 from fabtest.patterns.config import pindir  # noqa: E402
-from fabtest.sim import pins, stimuli  # noqa: E402
+from fabtest.sim import conesplit, pins, stimuli  # noqa: E402
 from fabtest.sim.fastsim import fastsim  # noqa: E402
 
 T0 = (-1, 1)
@@ -88,12 +90,13 @@ def check_tester() -> None:
     assert got[1:] == (["1x"], [1, 4]), got
 
 
+def cell(typ, **c):
+    return {"type": typ, "connections": {k: [v] for k, v in c.items()}, "parameters": {}, "attributes": {},
+            "port_directions": {k: "output" if k == "Y" else "input" for k in c}}
+
+
 def check_netlist() -> None:
     """Two pads: A drives NOT (its own input) or a constant path, T from an input."""
-    def cell(typ, **c):
-        return {"type": typ, "connections": {k: [v] for k, v in c.items()}, "parameters": {}, "attributes": {},
-                "port_directions": {k: "output" if k == "Y" else "input" for k in c}}
-
     def port(d, b):
         return {"direction": d, "bits": [b]}
     # nets: 2 O_top of A, 3 I_top of A, 4 T_top of A, 5 d, 6 t, 7 seen by the fabric
@@ -103,8 +106,6 @@ def check_netlist() -> None:
          "cells": {"i": cell("$_BUF_", A=5, Y=3), "t": cell("$_BUF_", A=6, Y=4), "s": cell("$_NOT_", A=2, Y=7)},
          "netnames": {n: {"hide_name": 0, "bits": [b], "attributes": {}} for n, b in
                       (("A_O_top", 2), ("core.A_O", 2), ("A_I_top", 3), ("A_T_top", 4), ("D", 5), ("T", 6), ("SEE", 7))}}
-    import json
-    import tempfile
     d = pins.with_pins({"modules": {"fab": m}}, "k")
     assert "A_O_top" not in d["modules"]["fab"]["ports"] and d["creator"] == "k"
     with tempfile.TemporaryDirectory() as td:
@@ -128,12 +129,6 @@ def check_netlist() -> None:
 def check_released_loop() -> None:
     """The fabric feeds a released pad's input back, inverted, to the pad's output: no loop, the pin is the
     tester's. A gate that let I_top through while the pad is released kept the simulator on that ring."""
-    import json
-    import tempfile
-
-    def cell(typ, **c):
-        return {"type": typ, "connections": {k: [v] for k, v in c.items()}, "parameters": {}, "attributes": {},
-                "port_directions": {k: "output" if k == "Y" else "input" for k in c}}
     n = 40   # nets: 2 O_top, 3 T_top, 4.. the way back, its last one I_top
     names = {"A_O_top": 2, "A_T_top": 3, "T": 4 + n, "A_I_top": 3 + n}
     ports = {k: {"direction": "input" if k in ("A_O_top", "T") else "output", "bits": [b]} for k, b in names.items()}
@@ -142,28 +137,13 @@ def check_released_loop() -> None:
          "netnames": {k: {"hide_name": 0, "bits": [b], "attributes": {}} for k, b in
                       (*names.items(), *((f"w{k}", 4 + k) for k in range(n - 1)))}}
     d = pins.with_pins({"modules": {"fab": m}}, "k")["modules"]["fab"]
-    nets = {y: c["connections"] for c in d["cells"].values() for y in c["connections"]["Y"]}
-    # T_top = 0: the gates that can still switch, back from the pin, never reach I_top
-    val = {names["A_T_top"]: 0}
-    typ = {c["connections"]["Y"][0]: c["type"] for c in d["cells"].values()}
-    for _ in d["cells"]:
-        for y, c in nets.items():
-            a, b = val.get(c["A"][0]), val.get(c["B"][0]) if "B" in c else None
-            v = {"$_NOT_": None if a is None else 1 - a, "$_BUF_": a, "$_AND_": 0 if 0 in (a, b) else None,
-                 "$_OR_": 1 if 1 in (a, b) else None}[typ[y]]
-            if v is not None:
-                val.setdefault(y, v)
-    seen, todo = set(), [d["ports"]["A_PIN"]["bits"][0]]
-    while todo:
-        y = todo.pop()
-        if y in seen or y in val:
-            continue
-        seen.add(y)
-        todo += [x for k in ("A", "B") for x in nets.get(y, {}).get(k, ())]
-    assert names["A_I_top"] not in seen, "a released pad's own output reaches its pin"
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "n.json"
         p.write_text(json.dumps({"modules": {"fab": d}}))
+        # T_top = 0: the gates that can still switch, back from the pin, never reach I_top
+        g = conesplit.load_graph(p)
+        live = conesplit.backward_live(g, conesplit.propagate(g, {names["A_T_top"]: 0}), set(d["ports"]["A_PIN"]["bits"]))
+        assert g.driver[names["A_I_top"]] not in live, "a released pad's own output reaches its pin"
         st = fastsim.Stim("L", ["A_EXT", "T"], np.array([(e, 0) for e in (0, 1, 1, 0, 1)], dtype=np.uint8),
                           np.ones(5, dtype=np.uint8), ["A_PIN"], list("01101"))
         assert fastsim.fault_free(fastsim.Netlist("fab", p), [st], 1) == {"L": None}
