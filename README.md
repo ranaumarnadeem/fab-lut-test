@@ -33,37 +33,36 @@ built on it, and the options were tuned on other samples:
 | | without memories | all faults |
 |---|---|---|
 | defaults (`route --mem-init`, no options) | 92.47% | 92.27% |
-| recommended options (below) | **98.27%** | 98.12% |
-| plus X-only faults detected for every power-up state (`fabtest check power`, estimated) | | 98.22% |
-| over testable faults only (`fabtest prove`) | | 98.16% |
+| recommended options (below) | **98.54%** | 98.38% |
+| plus X-only faults detected for every power-up state (`fabtest check power`, estimated) | | 98.48% |
+| over testable faults only (`fabtest prove`) | | 98.42% |
 
 Transition faults (a net that rises or falls one clock late, `fabtest sim --model transition`), same
 96 configs and vectors, graded on two samples of 10,000 faults:
 
 | clocking | what the pads must do | coverage |
 |---|---|---|
-| `burst` (default): 2 or 3 clocks at speed per vector, inputs held, outputs read after them | nothing at speed | 97.03%, 97.18% |
+| `burst` (default): 2 or 3 clocks at speed per vector, inputs held, outputs read after them | nothing at speed | 97.80%, 97.62% |
 
 In a burst only a flop starts a transition, so the recipe starts its routes and the memory pins at
 flops. Part of what is missing needs the pads at speed, mostly the logic of the pad tiles (W_IO 72.0%): on F1
-the recipe reaches 95.93%, and 97.92% with `--clocking free`, where inputs and outputs run at the speed of
+the recipe reaches 96.96%, and 98.81% with `--clocking free`, where inputs and outputs run at the speed of
 the clock (W_IO 100%).
 
 All figures above drive the pad inputs and read the pad outputs separately, output enables and pad config
 bits included, as a register block next to the fabric in an SoC can. Through the chip's pins alone, one
-wire per pad, the configs of `route --opt pindir=1` reach (10,000 faults, the same for both columns):
+wire per pad, the configs of `route --opt pindir=1` reach (96 configs, 10,000 faults, the same for both columns):
 
 | fabric | pads | faults | every output read | shared pins only |
 |---|---|---|---|---|
-| demo | 28 | stuck-at | 98.12% (96 configs) | 97.72% (96 configs) |
-| demo | 28 | transition, `burst` | 97.18% (96 configs) | 97.19% (96 configs) |
-| F1 | 4 | stuck-at | 97.57% (87 configs) | 96.37% (96 configs) |
-| F1 | 4 | transition, `burst` | 95.93% (87 configs) | 95.92% (96 configs) |
+| demo | 28 | stuck-at | 98.38% | 97.69% |
+| demo | 28 | transition, `burst` | 97.62% | 97.63% |
+| F1 | 4 | stuck-at | 98.20% | 96.77% |
+| F1 | 4 | transition, `burst` | 96.96% | 96.13% |
 
 The tester needs no speed at the pins here either: the inputs are held
 during a burst and the driving pads are read after it. Inside a burst only a driving pad's own output, which
-comes back into the fabric through the pin, can matter: no F1 config depends on it, one demo config does, and
-without that one the demo reaches 96.97%.
+comes back into the fabric through the pin, can matter: no config of the demo or of F1 depends on it.
 
 | other parts | coverage |
 |---|---|
@@ -87,16 +86,16 @@ writes the LED session as `ports/led.vec`, which
 passes the replay on the complete fabric RTL like the port test (`R n` lines in the port
 vectors: the line above holds for n more clocks).
 
-Per tile type (recommended / defaults): LUT4AB 98.7% / 95.0%, RegFile 97.6% / 81.5%,
-DSP 97.1% / 91.5%, RAM_IO 94.3% / 85.5%, W_IO 100% / 92.2%, BlockRAM ports 98.1% / 83.0%.
-The mean X share at the pads is 8.8% (defaults: 43.6%). Another sample (seed 31) gives 98.34%
+Per tile type (recommended / defaults): LUT4AB 98.8% / 95.0%, RegFile 97.5% / 81.5%,
+DSP 98.0% / 91.5%, RAM_IO 96.2% / 85.5%, W_IO 100% / 92.2%, BlockRAM ports 98.1% / 83.0%.
+The mean X share at the pads is 6.7% (defaults: 43.6%). Another sample (seed 31) gives 98.50%
 for the recipe. Every config passes a fault-free check
 against the gates, replays in Icarus on FABulous's RTL and is byte-equal to FABulous
 `bit_gen` (96 of 96 each).
 Validated on four more fabrics built with FABulous (F1 to F4: other layouts, generic
-multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 97.82%
-without memories with the recommended recipe (exact, on all 61,428 faults outside the tail's
-10,000-fault sample; 87 configs, the router runs out of items before 96).
+multiplexers, an unknown BEL, an uneven RegFile / DSP / BlockRAM mix); F1 reaches 98.19%
+without memories with the recommended recipe (exact, on all 59,806 faults outside the tail's
+10,000-fault sample).
 
 "Without memories" leaves the BlockRAM macros (`fabtest memtest`, below) and the RegFile
 storage to memory BIST; their port logic, switch matrices and pass-throughs stay in
@@ -116,7 +115,7 @@ option is off by default except two that are on when the route has an SR pulse
 | `chainvar=31 jitter=5` | observation chains that change shape per config |
 | `novel=40 novelf=1` | route costs that prefer mux codes earlier configs have not shown |
 | `meminit=3 rffix=1 rfinit=2` | no X after the pulse: RegFile pins and memory init |
-| `en=4 enoff=2 enfix=1` | every 4th config an EN tree: the LUT flops hold in some vectors |
+| `en=4 enoff=2 enfix=1` | every 4th config an EN tree: the LUT flops hold in some vectors (on the demo the search finds no LUT to drive it in the first 88 configs and in some of the last 8) |
 | `carry=4 carrylate=2 carrytop=1` | every 4th config on the carry graph, including the top carry rows |
 | `fgrade=1` | the router's grade reads RegFile / BlockRAM data from earlier writes |
 | `rfproto=1 brproto=1` | ordered address protocols for the RegFile and BlockRAM ports (address stuck-at faults) |
@@ -210,7 +209,7 @@ placeholder. The command reads the file back and checks that the pulses of every
 
 Replayed on the RTL from these files, all 96 F1 and all 96 demo configs pass with shared pins. A net made 1.5 T
 late fails the replay exactly when the fault simulator says the fault is found (229 routing nets in two F1
-configs). The bursts find stuck-at faults as well: 96.93% on F1 through shared pins, against 96.37% with the
+configs). The bursts find stuck-at faults as well: 97.25% on F1 through shared pins, against 96.77% with the
 slow vectors.
 
 **How short T may be** (`fabtest timing`, hardened tiles only): OpenSTA times every config on the post-layout
@@ -219,21 +218,22 @@ LUTs it uses count. The result goes to `<run>/timing/` and, per config and with 
 `T_min_ns` into the manifest of the next burst export; `export stil` warns when `--period` is below it. F1 in
 sky130, ns, no margin:
 
-| corner | 87 configs: median | slowest | 96 configs, shared pins: median | slowest |
+| corner | separate pins: median | slowest | shared pins: median | slowest |
 |---|---|---|---|---|
-| cells `ss_100C_1v60`, wires max | 52.8 | 93.9 | 58.6 | 91.2 |
-| cells `tt_025C_1v80`, wires nom | 24.3 | 43.7 | 27.5 | 42.5 |
-| cells `ff_n40C_1v95`, wires min | 14.0 | 25.5 | 15.9 | 24.6 |
+| cells `ss_100C_1v60`, wires max | 52.7 | 92.9 | 56.8 | 98.2 |
+| cells `tt_025C_1v80`, wires nom | 24.4 | 43.1 | 26.8 | 45.4 |
+| cells `ff_n40C_1v95`, wires min | 14.3 | 24.9 | 15.7 | 26.6 |
 
-At the typical corner all 87 and all 96 configs pass a gate-level replay with the delays of the layout at these
-times (pulses of 2 ns), with every flop starting at 0 and at 1. The other two corners are not replayed.
+At the typical corner all 96 configs of both sets pass a gate-level replay with the delays of the layout, with
+every flop starting at 0 and at 1. It uses pulses of 2 ns and the times that go with them (slowest 33.7 and
+42.5 ns, see pulse width). The other two corners are not replayed.
 
 - **One T per config:** a single T for all of them would be almost twice what most need, and would miss
   the smaller delays there.
 - **Margin:** for many configs the limit found by simulation is within 1% of these times, so keep a margin.
 - **Pulse width:** the SRAM macro puts its read data out at the falling clock edge, and the exported pulses are
-  T / 2 long. That sets T in 20 of the 87 configs. With short pulses the data has more time: pulses of 2 ns
-  bring the slowest config at the typical corner from 43.7 to 41.3 ns.
+  T / 2 long. That sets T in 27 of the 96 configs. With short pulses the data has more time: pulses of 2 ns
+  bring the slowest config at the typical corner from 43.1 to 33.7 ns.
 - **BlockRAM clock:** it has to arrive after the fabric's clock, by 1.01 to 1.34 ns at the typical corner (1.72 to
   2.48 at `ss`, 0.70 to 0.89 at `ff`); the report gives the window. Outside it data is lost at any T.
 - **Constant LUTs** put out their flop, not their table: a table glitches when its inputs change, and in some
@@ -328,31 +328,31 @@ small as F1 (48 LUTs) and F4 (120 LUTs, 3 BlockRAMs) have no room for it; the co
 faults are those of the placed and routed gates, with buffers and clock trees. The top level
 that joins the tiles is still the generated RTL. Every other command works as before.
 
-F1 (4 x 5 tiles) hardened with sky130, 87 configs of the recommended recipe routed on the
+F1 (4 x 5 tiles) hardened with sky130, 96 configs of the recommended recipe routed on the
 RTL, 64 vectors each, 10,000 sampled faults (seed 5). Both columns count a fault that is
 detected by three-valued simulation or from each of 8 random power-up states:
 
 | F1 | hardened tiles | RTL synthesis |
 |---|---|---|
 | fault list | 28,470 | 71,428 |
-| all faults | 92.99% | 98.96% |
-| faults with a path to an output pad | **98.37%** | **99.10%** |
-| of these: LUT4AB | 99.24% | 99.38% |
-| RAM_IO | 96.95% | 97.61% |
+| all faults | 93.37% | 99.27% |
+| faults with a path to an output pad | **98.77%** | **99.41%** |
+| of these: LUT4AB | 99.32% | 99.46% |
+| RAM_IO | 99.31% | 99.57% |
 | W_IO | 99.26% | 100% |
-| BlockRAM | 97.73% | 97.54% |
+| BlockRAM | 99.09% | 98.36% |
 | top-level wiring | 71.72% | 82.35% |
 
-- **Transition faults** (`burst`, same configs, 10,000 faults): 96.15% on the hardened tiles.
+- **Transition faults** (`burst`, same configs, 10,000 faults): 98.05% on the hardened tiles.
 - **Wires that end nowhere:** a hardened tile keeps every wire of its layout, and some of
   those at the fabric's border drive nothing. No test can detect the 1,592 faults on them (120 on
   the RTL). `scripts/open_ends.py WORK RUN_DIR` prints the coverage without them.
 - **Power-up states:** the hardened logic contains loops that are closed only as a structure.
   In three-valued simulation they start X and stay X, although on a chip they settle. Each
   config is therefore also run from random power-up states, and the fault-free run must match
-  the model in every one (87 of 87 configs). Detection from 8 states is strong evidence, not a
+  the model in every one (96 of 96 configs). Detection from 8 states is strong evidence, not a
   proof for every state. `sim --states N` sets the number (default 0 on RTL synthesis,
-  where three-valued simulation alone gives F1 97.74%).
+  where three-valued simulation alone gives F1 98.17%).
 
 ## How it was measured
 
