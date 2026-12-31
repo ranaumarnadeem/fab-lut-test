@@ -4,10 +4,11 @@
   python3 tests/sim/test_timing.py
 
   - without any tool: the latches of a tile by frame and bit, through buffers; a missing latch, a bad
-    --corner and wrong loop counts stop; a ring of buffers is told from a loop with logic in it;
-    T of pulses T / 2 long; the report;
+    --corner and wrong loop counts stop; a ring of buffers is told from a loop with logic in it; the ways
+    through a gate that constants close, and the Liberty cell without them; T of pulses T / 2 long; the report;
   - with OpenSTA (sta on the PATH or FABTEST_STA), else left out: the time of the short and of the long
-    route of a tile, chosen by a configuration latch, a LUT output made constant, the ring reported.
+    route of a tile, chosen by a configuration latch, a LUT output made constant, the ring reported. The long
+    route is part of a loop of the netlist that the config opens (OpenSTA 3 would cut it); closed, it is reported.
 """
 from __future__ import annotations
 
@@ -28,15 +29,17 @@ BUF = {"ports": {"A": ("input", 2), "X": ("output", 3)}, "cells": [("$_BUF_", {"
 INV = {"ports": {"A": ("input", 2), "Y": ("output", 3)}, "cells": [("$_NOT_", {"A": 2, "Y": 3})]}
 LAT = {"ports": {"D": ("input", 2), "G": ("input", 3), "Q": ("output", 4)},   # yosys: a second latch for the inverted output
        "cells": [("$_NOT_", {"A": 5, "Y": 6}), ("$_DLATCH_P_", {"D": 2, "E": 3, "Q": 4}), ("$_DLATCH_P_", {"D": 2, "E": 3, "Q": 5})]}
-MUX = {"ports": {"A": ("input", 2), "B": ("input", 3), "S": ("input", 4), "X": ("output", 5)}, "cells": [("$_AND_", {"A": 2, "B": 3, "Y": 5})]}
+MUX = {"ports": {"A": ("input", 2), "B": ("input", 3), "S": ("input", 4), "X": ("output", 5)},
+       "cells": [("$_OR_", {"A": 7, "B": 8, "Y": 5}), ("$_NOT_", {"A": 4, "Y": 6}), ("$_AND_", {"A": 2, "B": 6, "Y": 7}), ("$_AND_", {"A": 3, "B": 4, "Y": 8})]}
 DFF = {"ports": {"D": ("input", 2), "CK": ("input", 3), "Q": ("output", 4)}, "cells": [("$_DFFE_PP_", {"D": 2, "C": 3, "E": "1", "Q": 4})]}
 
-# f0 -> mux input A directly, input B through i1 i2; cfg 0 (frame 1, bit 2, its data through a buffer) chooses -> f1;
-# LUT output A = m1, a mux of f0 -> f2; r0 r1 r2: a ring of buffers
+# f0 -> mux m0 input A directly, input B through m1 i1 i2; cfg 0 (frame 1, bit 2, its data through a buffer) chooses -> f1;
+# cfg 1: m1 takes m0's output instead of f0, a loop when cfg 0 is 1 too; r0 r1 r2: a ring of buffers
 CELLS = {"l0": ("LAT", {"D": "d2", "G": "FrameStrobe[1]", "Q": "c0"}), "b0": ("BUF", {"A": "FrameData[2]", "X": "d2"}),
          "l1": ("LAT", {"D": "FrameData[0]", "G": "FrameStrobe[0]", "Q": "c1"}),
          "f0": ("DFF", {"D": "FrameData[3]", "CK": "UserCLK", "Q": "q0"}),
-         "i1": ("INV", {"A": "q0", "Y": "n1"}), "i2": ("INV", {"A": "n1", "Y": "n2"}),
+         "m1": ("MUX", {"A": "q0", "B": "n3", "S": "c1", "X": "n0"}),
+         "i1": ("INV", {"A": "n0", "Y": "n1"}), "i2": ("INV", {"A": "n1", "Y": "n2"}),
          "m0": ("MUX", {"A": "q0", "B": "n2", "S": "c0", "X": "n3"}), "f1": ("DFF", {"D": "n3", "CK": "UserCLK", "Q": "Z"}),
          "r0": ("BUF", {"A": "k2", "X": "k0"}), "r1": ("BUF", {"A": "k0", "X": "k1"}), "r2": ("BUF", {"A": "k1", "X": "k2"}),
          "spare": ("BUF", {"A": "k1"})}
@@ -128,6 +131,16 @@ def main() -> int:
     d = tile_json()
     d["modules"]["T"]["cells"]["l1"]["connections"] = dict(d["modules"]["T"]["cells"]["l0"]["connections"], Q=[999])
     check(stops("1 different bits", timing.Tile, "T", d, 2), "two latches of one bit did not stop")
+    # inputs A B S: X = S ? B : A
+    check(timing._gate(tile_json()["modules"]["MUX"]) == (["A", "B", "S"], {"X": 0b11001010}), "the truth table of a mux")
+    check(timing._gate(tile_json()["modules"]["DFF"]) is None, "a flop taken for a gate")
+    check(timing._left(0b11001010, 3, ((2, 1),)) == (None, {0, 2}) and timing._left(0b11001010, 3, ((0, 1), (1, 1))) == (1, {0, 1, 2}),
+          "what is left of a mux with constants")
+    way = lambda *ins: frozenset(("X", p) for p in ins)   # noqa: E731
+    check(t.unused(set(), {}) == {"m0": way("B", "S"), "m1": way("B", "S")}, f"unused, both muxes on A: {t.unused(set(), {})}")
+    check(t.unused({"l0/Q"}, {}) == {"m0": way("A", "S"), "m1": way("B", "S")}, "unused, m0 on B")
+    check(t.unused(set(), {"m1/X": 1}) == {"m0": way("B", "S"), "m1": way("A", "B", "S"), "i1": frozenset({("Y", "A")}), "i2": frozenset({("Y", "A")})},
+          "unused behind a constant output")
     lp = timing.loops(LOG)
     check([len(x) for x in lp["FF00"]] == [4, 3] and lp["FF01"] == [], f"loops read {lp}")
     check(timing.rings(lp["FF00"], {"T1/r0", "T1/r1"}) == ["T1/m0/A"], "a loop with logic in it taken for a ring of buffers")
@@ -156,23 +169,31 @@ def main() -> int:
             cn = {"name": "tt", "rc": "nom", "libs": [str(w / "mini.lib")]}
             at = "Tile_X0Y0_T/"
             none = {0: [], 1: []}
-            cfgs = [("FF00", [], none), ("FF01", [at + "l0/Q"], none), ("FF02", [], {0: [], 1: [at + "m0/X"]}), ("FF03", [], none)]
-            (w / "t.tcl").write_text(timing.script(spec, w, w, cn, w, {"top": "eFPGA", "at": ""}, {"T": t}, cfgs, w / "t.res"))
-            r = subprocess.run([exe, "-no_splash", "-exit", str(w / "t.tcl")], capture_output=True, text=True)
-            log = r.stdout + r.stderr
-            got = {tuple(x.split()[:2]): x.split()[2] for x in ((w / "t.res").read_text().splitlines() if (w / "t.res").exists() else [])}
-            # clock to Q 0.3, mux 0.5, setup 0.05; the long route has two inverters more
-            want = {("FF00", "rise"): 0.85, ("FF01", "rise"): 1.35, ("FF02", "rise"): None, ("FF03", "rise"): 0.85, ("FF01", "fall"): None,
-                    ("FF00", "hold"): 0.8, ("FF01", "hold"): 1.3}   # hold: the slack, positive when the path is slow enough
+            cfgs = [("FF00", [], none, []), ("FF01", [at + "l0/Q"], none, []), ("FF02", [], {0: [], 1: [at + "m0/X"]}, []),
+                    ("FF03", [at + "l1/Q"], none, []), ("FF04", [at + "l0/Q", at + "l1/Q"], none, [])]
+            dsg, got, lp, log, lib = {"top": "eFPGA", "at": ""}, {}, {}, "", timing.Library(cn["libs"])
+            for cfg in cfgs:
+                text, cells = timing.netlist(spec, w, w, dsg, {"T": t}, cfg)
+                (w / "c.v").write_text(text)
+                (w / "c.lib").write_text(lib.without(cells))
+                (w / "t.tcl").write_text(timing.script(spec, w, cn, w, dsg, {"T": t}, cfg, w / "c.v", w / "c.lib", w / "t.res"))
+                (w / "t.res").unlink(missing_ok=True)
+                r = subprocess.run([exe, "-no_splash", "-exit", str(w / "t.tcl")], capture_output=True, text=True)
+                log = r.stdout + r.stderr
+                got.update({tuple(x.split()[:2]): x.split()[2] for x in ((w / "t.res").read_text().splitlines() if (w / "t.res").exists() else [])})
+                lp.update(timing.loops(log))
+            # clock to Q 0.3, mux 0.5, setup 0.05; the long route has a mux and two inverters more
+            want = {("FF00", "rise"): 0.85, ("FF01", "rise"): 1.85, ("FF02", "rise"): None, ("FF03", "rise"): 0.85, ("FF01", "fall"): None,
+                    ("FF00", "hold"): 0.8, ("FF01", "hold"): 1.8}   # hold: the slack, positive when the path is slow enough
             diff = {k: (got.get(k), v) for k, v in want.items() if not (got.get(k) == "none" if v is None else k in got and got[k] != "none"
                                                                         and abs(float(got[k]) - v) < 0.001)}   # 1 ps: single precision
             check(not diff, f"OpenSTA: got, want {diff}\n{log[-1500:] if not got else ''}")
             if got:
-                lp = timing.loops(log)
-                check(all(len(lp[f]) == 1 and not timing.rings(lp[f], {at + b for b in t.bufs}) for f, _, _ in cfgs), f"the ring: {lp}")
+                logic = {f: timing.rings(lp.get(f, []), {at + b for b in t.bufs}) for f, *_ in cfgs}
+                check(all(len(lp.get(f, [])) == 1 + (f == "FF04") and len(logic[f]) == (f == "FF04") for f in logic), f"the ring and the loop of FF04: {lp}")
     for b in bad:
         print("test_timing:", b)
-    print(f"test_timing: {'FAIL' if bad else 'pass'} (" + ("OpenSTA on a tile of 12 cells" if exe else "no OpenSTA: without its part") + ")")
+    print(f"test_timing: {'FAIL' if bad else 'pass'} (" + (f"OpenSTA {timing.version(exe)} on a tile of {len(CELLS)} cells" if exe else "no OpenSTA: without its part") + ")")
     return bool(bad)
 
 

@@ -428,6 +428,8 @@ Tested on Ubuntu 24.04 (Linux or WSL).
   tested with 2026-06-29) in `OSS_CAD_SUITE` or on `PATH`, and autoMBIST with `reset: sync`,
   `fail_ports` and `data_backgrounds` (its `dev` branch, December 2026; `AUTOMBIST` sets the
   command)
+- for `fabtest timing`: OpenSTA (`sta` on the `PATH`, or `FABTEST_STA`), for hardened tiles only. Tested with
+  2.7.0 and 3.2.0; the Nix environment of FABulous has one (2.7.0 with FABulous 2.2, 3.1.0 with 2.3)
 - for `fabtest pack`: OR-Tools (`pip install ortools`, or `pip install .[pack]`); without
   it pack falls back to greedy first fit and says so
 
