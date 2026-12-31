@@ -12,9 +12,11 @@ the pulses run on, and through a loop they can keep each other going. Two times 
 The pulses of the export are T / 2 long, so T = max(rise, 2 * fall). Inputs are held during a burst
 and outputs are read after it: neither limits T.
 
-Combinational loops: a config leaves none in its logic. What remains are long wires that run back
-into themselves at the fabric's edge, closed rings of buffers that nothing drives. OpenSTA cuts a
-loop open, which could hide a path, so any other loop stops the config (rings()).
+Combinational loops: a config leaves none in its logic, but OpenSTA 3 cuts every loop of the netlist, also
+where a constant blocks it, and the paths through the cut are lost. So every config gets a netlist of its own,
+whose gates have no timing arc from an input that cannot change their output (Tile.unused); their pins, and so
+the load of every wire, stay. What remains are long wires that run back into themselves at the fabric's edge,
+closed rings of buffers that nothing drives. Any other loop stops the config (rings()).
 
 The macros (BlockRAM) have no layout and no clock tree here, the tiles have theirs. Data between them is
 safe only while the macros' clock comes some time after UserCLK: the hold slacks of both directions give
@@ -28,10 +30,11 @@ its data and its direction (a pin nobody drives is pulled low). A gate of the li
 Not covered: wires between the tiles and to the macros (tiles that abut have none) and on-chip
 variation: --margin is for those.
 
-results/<fabric>/<run>/timing/timing.json, report.txt, <corner>-<part>.log
+results/<fabric>/<run>/timing/timing.json, report.txt; after an error also the script and log of the failed run
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -53,6 +56,11 @@ def sta() -> str:
     if not p:
         raise SystemExit("fabtest timing: no OpenSTA (sta) on the PATH; FABTEST_STA=PATH names it")
     return p
+
+
+def version(exe: str) -> str:
+    r = subprocess.run([exe, "-version"], capture_output=True, text=True)
+    return next(iter((r.stdout + r.stderr).split()), "?")
 
 
 def corner(text: str) -> dict:
@@ -114,8 +122,42 @@ def _latch(m: dict) -> tuple[str, str, str] | None:
     return got.pop() if len(got) == 1 else None
 
 
+OPS = {"$_AND_": lambda c: c["A"] & c["B"], "$_OR_": lambda c: c["A"] | c["B"], "$_XOR_": lambda c: c["A"] ^ c["B"],
+       "$_NOT_": lambda c: ~c["A"], "$_BUF_": lambda c: c["A"]}
+
+
+def _gate(m: dict) -> tuple[list[str], dict[str, int]] | None:
+    """(inputs, {output: its truth table, bit r for the input values r}) of a gate of the library, else None."""
+    ins = [n for n, p in m["ports"].items() if p["direction"] == "input"]
+    full = (1 << (1 << len(ins))) - 1
+    val = {"0": 0, "1": full}
+    for k, n in enumerate(ins):
+        val[m["ports"][n]["bits"][0]] = sum(1 << r for r in range(1 << len(ins)) if r >> k & 1)
+    todo = list(m["cells"].values())
+    while todo:
+        ready = [c for c in todo if c["type"] in OPS and all(b[0] in val for q, b in c["connections"].items() if q != "Y")]
+        if not ready:
+            return None
+        for c in ready:
+            val[c["connections"]["Y"][0]] = OPS[c["type"]]({q: val[b[0]] for q, b in c["connections"].items() if q != "Y"}) & full
+        todo = [c for c in todo if c not in ready]
+    return ins, {n: val[p["bits"][0]] for n, p in m["ports"].items() if p["direction"] == "output"}
+
+
+@functools.lru_cache(None)
+def _left(table: int, n: int, known: tuple[tuple[int, int], ...]) -> tuple[int | None, frozenset[int]]:
+    """(the constant output or None, the inputs that no longer change it) of a gate with n inputs, some of them known."""
+    rows = sum(1 << r for r in range(1 << n) if all(r >> k & 1 == v for k, v in known))
+    on = table & rows
+    if on in (0, rows):
+        return int(on != 0), frozenset(range(n))
+    fixed = dict(known)
+    high = [sum(1 << r for r in range(1 << n) if r >> k & 1) for k in range(n)]
+    return None, frozenset(k for k in range(n) if k in fixed or (on & high[k]) >> (1 << k) == on & ~high[k])
+
+
 class Tile:
-    """A hardened tile: its latches by frame and bit, its buffers, and the pins that drive its nets."""
+    """A hardened tile: its latches by frame and bit, its buffers, its gates, and the pins that drive its nets."""
     def __init__(self, name: str, d: dict, bits: int):
         m, lib = d["modules"][name], d["modules"]
         bufs = {t: _through(c) for t, c in lib.items() if t != name}
@@ -149,6 +191,45 @@ class Tile:
             raise SystemExit(f"fabtest timing: {name}: {len(self.latches)} latches found on FrameData / FrameStrobe, "
                              f"{len(got)} different bits, for {bits} configuration bits")
         self.nets = {n: v["bits"] for n, v in m["netnames"].items()}
+        self.lib = {t: g for t, c in lib.items() if t != name and (g := _gate(c))}
+        self.gates = {i: (c["type"], {p: b[0] for p, b in c["connections"].items() if b})
+                      for i, c in m["cells"].items() if c["type"] in self.lib}
+        self.readers: dict = {}   # net bit -> the gates it goes to
+        for i, (t, con) in self.gates.items():
+            for p in self.lib[t][0]:
+                self.readers.setdefault(con.get(p), []).append(i)
+        self.net = {p: b for b, p in self.pin.items()}
+
+    def unused(self, ones: set[str], held: dict[str, int]) -> dict[str, frozenset[tuple[str, str]]]:
+        """gate -> the ways through it, (output, input), that no change takes in a config: ones, the latch
+        pins that hold a 1; held, the output pins that the config makes a constant."""
+        val = {"0": 0, "1": 1, **{self.net[p]: int(p in ones) for p, _, _ in self.latches if p in self.net},
+               **{self.net[p]: v for p, v in held.items()}}
+        gone: dict = {}
+        todo = list(self.gates)
+        while todo:
+            i = todo.pop()
+            t, con = self.gates[i]
+            ins, outs = self.lib[t]
+            known = tuple((k, val[con[p]]) for k, p in enumerate(ins) if con.get(p) in val)
+            g = set()
+            for o, table in outs.items():
+                const, dead = (0, range(len(ins))) if f"{i}/{o}" in held else _left(table, len(ins), known)
+                g |= {(o, ins[k]) for k in dead}
+                if const is not None and o in con and con[o] not in val:
+                    val[con[o]] = const
+                    todo += self.readers.get(con[o], [])
+            if g:
+                gone[i] = frozenset(g)
+        return gone
+
+    def verilog(self, src: str, name: str, types: dict[str, str]) -> str:
+        """The tile's netlist src as module `name`, with other cells (types) for some of its gates."""
+        def cell(m):
+            i = m[4].strip().lstrip("\\")
+            return f"{m[1]}{types[i]}{m[3]}{m[4]}{m[5]}" if i in types else m[0]
+        src = re.sub(rf"^(\s*module\s+){re.escape(self.name)}\b", rf"\g<1>{name}", src, count=1, flags=re.M)
+        return re.sub(r"^(\s*)(\w+)(\s+)(\\\S+\s|\w+)(\s*\()", cell, src, flags=re.M)
 
     def driver(self, net: str) -> str | None:
         return self.pin.get(self.nets[net][0]) if net in self.nets else None
@@ -278,45 +359,125 @@ def _instances(spec, at: str) -> list[tuple[str, str, int, int]]:
     return [(f"{at}Tile_X{x}Y{y}_{t}", t, x, y) for y, row in enumerate(spec.grid) for x, t in enumerate(row) if t]
 
 
-def script(spec, work: Path, out: Path, cn: dict, layout: Path, dsg: dict, tl: dict, cfgs: list, res: Path) -> str:
-    """The OpenSTA script of one corner for cfgs = [(name, ones, constant LUTs, pads driven)]."""
+def _group(text: str, i: int) -> int:
+    """The end of the Liberty group whose { is the first one from i on."""
+    depth = 0
+    for m in re.finditer(r"[{}]", text[i:]):
+        depth += 1 if m[0] == "{" else -1
+        if not depth:
+            return i + m.end()
+    raise SystemExit("fabtest timing: a Liberty group without an end")
+
+
+class Library:
+    """The cells of --corner's libraries, to write some of them again with fewer timing arcs."""
+    def __init__(self, paths: list[str]):
+        self.text = [Path(p).read_text() for p in paths]
+        self.at = {m[1]: (k, m.end(), m.start()) for k, x in reversed(list(enumerate(self.text)))
+                   for m in re.finditer(r'^\s*cell\s*\(\s*"?(\w+)"?\s*\)', x, re.M)}
+
+    @functools.lru_cache(None)   # noqa: B019  (one object per corner of a command)
+    def arcs(self, cell: str) -> tuple[int, str, list[tuple[str, tuple, int, int]]]:
+        """(its library, its text, its timing groups: (output, inputs, start, end))."""
+        if cell not in self.at:
+            raise SystemExit(f"fabtest timing: no cell {cell} in the libraries of --corner")
+        k, i, first = self.at[cell]
+        c, r = self.text[k][i:_group(self.text[k], first)], []
+        for q in re.finditer(r'\bpin\s*\(\s*"?(\w+)"?\s*\)', c):
+            for a in re.finditer(r"\btiming\s*\(\s*\)", c[q.end():_group(c, q.start())]):
+                a0 = q.end() + a.start()
+                a1 = _group(c, a0)
+                rel = re.search(r'related_pin\s*:\s*"([^"]*)"', c[a0:a1])
+                r.append((q[1], tuple(rel[1].split()) if rel else (), a0, a1))
+        return k, c, r
+
+    def without(self, cells: dict[tuple[str, frozenset], str]) -> str:
+        """A library with the cells {(cell, its (output, input) ways to leave out): new name}."""
+        out: dict = {}
+        for (t, gone), name in cells.items():
+            k, c, arcs = self.arcs(t)
+            for o, rel, a0, a1 in reversed(arcs):
+                if rel and all((o, x) in gone for x in rel):
+                    c = c[:a0] + c[a1:]
+            out.setdefault(k, []).append(f"  cell ({name}){c}\n")
+        text = []
+        for k, cs in out.items():
+            head = self.text[k][:min(i for n, _, i in self.at.values() if n == k)]
+            text.append(re.sub(r'(library\s*\(\s*"?[^")\s]+)', r"\g<1>_less", head, count=1) + "\n" + "".join(cs) + "}\n")
+        return "\n".join(text)
+
+
+def netlist(spec, work: Path, out: Path, dsg: dict, tl: dict, cfg: tuple) -> tuple[str, dict]:
+    """(the Verilog of cfg = (name, ones, constant LUTs, pads driven): every tile with its own cells, and the
+    top level that uses them, {(cell, ways left out): new cell})."""
+    from fabtest.synth import hardened
+    name, ones, const, pads = cfg
+    h = hardened.folder(work).resolve()
+    top, text, cells = (out / "top.v").read_text(), [], {}
+    on = set(ones)
+    held = {p: v for v, ps in const.items() for p in ps}
+    for i, t, _, _ in _instances(spec, dsg["at"]):
+        own = lambda ps: (p[len(i) + 1:] for p in ps if p.startswith(f"{i}/"))   # noqa: E731
+        gone = tl[t].unused(set(own(on)), {p: held[f"{i}/{p}"] for p in own(held)})
+        types = {g: cells.setdefault((tl[t].gates[g][0], w), f"{tl[t].gates[g][0]}__less{len(cells)}") for g, w in gone.items()}
+        short = i.rsplit("/", 1)[-1]
+        text.append(tl[t].verilog((h / f"{t}.v").read_text(), f"{name}_{short}", types))
+        top, n = re.subn(rf"^(\s*){re.escape(t)}(\s+{re.escape(short)}\s*\()", rf"\g<1>{name}_{short}\g<2>", top, flags=re.M)
+        if n != 1:
+            raise SystemExit(f"fabtest timing: {n} instances {short} of {t} in {out / 'top.v'}")
+    for n in dsg.get("pads", ()):
+        if n not in pads:   # what the fabric gives a pad that does not drive goes nowhere
+            top = top.replace(f".I({n}_I_top), .T({n}_T_top)", ".I(1'b0), .T(1'b0)")
+    return "\n".join([*text, top]), cells
+
+
+def _open(spec, out: Path, cn: dict, layout: Path, dsg: dict, res: Path, sources: list[Path], libs: list[Path] = ()) -> list[str]:
+    """The start of an OpenSTA script: libraries, netlist, wire delays, clocks."""
+    L = [f'read_liberty "{p}"' for p in (*cn["libs"], *(p for p in libs if p.stat().st_size))] + \
+        [f'read_verilog "{p}"' for p in sources if p.stat().st_size] + \
+        [f"link_design {dsg['top']}"] + [f'read_spef -path {i} "{spef(layout, t, cn["rc"])}"' for i, t, _, _ in _instances(spec, dsg["at"])]
+    L += [f"create_clock -name clk -period {PERIOD:g} [get_ports UserCLK]"]
+    if dsg.get("macros"):
+        L += [f"create_clock -name mclk -period {PERIOD:g} [get_ports {MACRO_CLK}]"]
+    return L + ["set_propagated_clock [all_clocks]", f'set o [open "{res}" w]']
+
+
+def window(spec, work: Path, out: Path, cn: dict, layout: Path, dsg: dict, tl: dict, res: Path) -> str:
+    """The OpenSTA script for the window of the macros' clock: the hold slack from the macros to the tiles
+    and back, over all routes that a config can choose."""
     from fabtest.synth import hardened
     h = hardened.folder(work).resolve()
-    inst = _instances(spec, dsg["at"])
-    L = [f'read_liberty "{p}"' for p in cn["libs"]] + [f'read_verilog "{h / (t + ".v")}"' for t in tl] + \
-        [f'read_verilog "{p}"' for p in (out / "macros.v", out / "top.v") if p.stat().st_size] + [f"link_design {dsg['top']}"] + \
-        [f'read_spef -path {i} "{spef(layout, t, cn["rc"])}"' for i, t, _, _ in inst]
-    every = " ".join(f"{i}/{pin}" for i, t, _, _ in inst for pin, _, _ in tl[t].latches)
-    L += [f"create_clock -name clk -period {PERIOD:g} [get_ports UserCLK]", f'set o [open "{res}" w]',
-          f"set_case_analysis 0 [get_pins {{{every}}}]"]
-    if dsg.get("macros"):   # the window for the macros' clock: hold from the macros to the tiles and back
-        L += [f"create_clock -name mclk -period {PERIOD:g} [get_ports {MACRO_CLK}]", "set_propagated_clock [all_clocks]",
-              f"unset_case_analysis [get_pins {{{every}}}]",
-              "proc late {a b} { set pe [lindex [find_timing_paths -path_delay min -from [get_clocks $a] -to [get_clocks $b] "
-              "-group_path_count 1] 0]; if {$pe == \"\"} { error \"no data path from clock $a to clock $b\" }; return [get_property $pe slack] }",
-              "set lo [expr {max(0, -[late mclk clk])}]; set hi [late clk mclk]; set mid [expr {($lo + $hi) / 2}]",
-              'puts $o [format "MACRO window %.4f %.4f %.4f" $lo $hi $mid]',
-              f"set_case_analysis 0 [get_pins {{{every}}}]", "set_clock_latency -source $mid [get_clocks mclk]"]
-    else:
-        L += ["set_propagated_clock [all_clocks]"]
-    L += [
-          "proc name {pe w} { return [get_property [get_property $pe $w] full_name] }",
+    return "\n".join(_open(spec, out, cn, layout, dsg, res, [*(h / f"{t}.v" for t in tl), out / "macros.v", out / "top.v"]) + [
+        "proc late {a b} { set pe [lindex [find_timing_paths -path_delay min -from [get_clocks $a] -to [get_clocks $b] "
+        "-group_path_count 1] 0]; if {$pe == \"\"} { error \"no data path from clock $a to clock $b\" }; return [get_property $pe slack] }",
+        'puts $o [format "%.4f %.4f" [expr {max(0, -[late mclk clk])}] [late clk mclk]]', "close $o", "exit"]) + "\n"
+
+
+def script(spec, out: Path, cn: dict, layout: Path, dsg: dict, tl: dict, cfg: tuple, net: Path, lib: Path, res: Path,
+           mid: float = 0.0) -> str:
+    """The OpenSTA script of one corner for cfg = (name, ones, constant LUTs, pads driven), whose netlist is net with the
+    cells of lib. mid: how much later than UserCLK the macros' clock comes."""
+    f, ones, const, pads = cfg
+    every = " ".join(f"{i}/{pin}" for i, t, _, _ in _instances(spec, dsg["at"]) for pin, _, _ in tl[t].latches)
+    L = _open(spec, out, cn, layout, dsg, res, [out / "macros.v", net], [lib])
+    if dsg.get("macros"):
+        L += [f"set_clock_latency -source {mid:.4f} [get_clocks mclk]"]
+    L += ["proc name {pe w} { return [get_property [get_property $pe $w] full_name] }",
           # sep: the time between the two clock edges, less the slack (setup); for hold the slack itself
           # one path per path group comes back, and every clock is a group: the one with the least slack
           "proc one {f k opts sep} { global o; set pe \"\"; foreach x [eval find_timing_paths $opts -group_path_count 1] {",
           '  if {$pe == "" || [get_property $x slack] < [get_property $pe slack]} { set pe $x } }',
           '  if {$pe == ""} { puts $o "$f $k none" } else { puts $o "$f $k [format %.4f [expr {$k == "hold" ? [get_property $pe slack] : $sep - [get_property $pe slack]}]] '
           '[name $pe startpoint] [name $pe endpoint]" } }',
-          "proc put {v l} { if {[llength $l]} { if {$v == \"-\"} { unset_case_analysis [get_pins $l] } else { set_case_analysis $v [get_pins $l] } } }"]
-    for f, ones, const, *pads in cfgs:
-        L += [f"set_case_analysis {int(n in pads[0])} [get_ports {n}_DRIVES]" for n in dsg.get("pads", ())]
-        L += [f"set p1 {{{' '.join(ones)}}}", f"set k0 {{{' '.join(const[0])}}}", f"set k1 {{{' '.join(const[1])}}}",
-              "put 1 $p1; put 0 $k0; put 1 $k1",
-              f"one {f} rise {{-path_delay max -rise_from [all_clocks]}} {PERIOD:g}",
-              f"one {f} fall {{-path_delay max -fall_from [all_clocks]}} {PERIOD / 2:g}",
-              f"one {f} hold {{-path_delay min}} 0",
-              f'puts "LOOPS {f}"; check_setup -loops -verbose; puts "END {f}"; flush $o', "put 0 $p1; put - $k0; put - $k1"]
-    return "\n".join(L + ["close $o", "exit"]) + "\n"
+          "proc put {v l} { if {[llength $l]} { set_case_analysis $v [get_pins $l] } }",
+          f"put 0 {{{every}}}"]
+    L += [f"set_case_analysis {int(n in pads)} [get_ports {n}_DRIVES]" for n in dsg.get("pads", ())]
+    L += [f"put 1 {{{' '.join(ones)}}}", f"put 0 {{{' '.join(const[0])}}}", f"put 1 {{{' '.join(const[1])}}}",
+          f"one {f} rise {{-path_delay max -rise_from [all_clocks]}} {PERIOD:g}",
+          f"one {f} fall {{-path_delay max -fall_from [all_clocks]}} {PERIOD / 2:g}",
+          f"one {f} hold {{-path_delay min}} 0",
+          f'puts "LOOPS {f}"; check_setup -loops -verbose; puts "END {f}"', "close $o", "exit"]
+    return "\n".join(L) + "\n"
 
 
 def loops(log: str) -> dict[str, list[list[str]]]:
@@ -392,34 +553,58 @@ def timing(spec, work: Path, run: Path, corners: list[dict], layout: Path, only:
         if miss:
             raise SystemExit(f"fabtest timing: --corner {c['name']}: no library with the macro {', '.join(miss)}")
     cfgs = [(f"FF{c:02d}", *constants(ff, spec, data, c, tl, dsg["at"]), driven(spec, ff, data, c)) for c in idx]
-    parts = max(1, min(len(cfgs), jobs // len(corners)))
-    work_l = [(c, p) for p in range(parts) for c in corners]
     print(f"fabtest timing: {len(cfgs)} configs, corners {', '.join(c['name'] for c in corners)}", flush=True)
+    libs = {c["name"]: Library(c["libs"]) for c in corners}
 
-    def one(x):
-        c, p = x
-        base = out / f"{c['name']}-{p}"
-        base.with_suffix(".tcl").write_text(script(spec, work, out, c, layout, dsg, tl, cfgs[p::parts], base.with_suffix(".res")))
-        with base.with_suffix(".log").open("w") as fh:
-            rc = subprocess.run([exe, "-no_splash", "-exit", str(base.with_suffix(".tcl"))], stdout=fh, stderr=subprocess.STDOUT).returncode
-        log = base.with_suffix(".log").read_text()
-        rows = [ln.split() for ln in base.with_suffix(".res").read_text().splitlines()] if base.with_suffix(".res").exists() else []
-        err = re.search(r"^Error.*", log, re.M)
-        win = [[float(x) for x in r[2:]] for r in rows if r[0] == "MACRO"]
-        rows = [r for r in rows if r[0] != "MACRO"]
-        if rc or err or len(rows) != 3 * len(cfgs[p::parts]):
-            raise SystemExit(f"fabtest timing: OpenSTA failed at corner {c['name']}: {err[0] if err else log[-500:]}")
-        if win and win[0][0] >= win[0][1]:
+    def run_sta(base: Path, text: str, c: dict) -> tuple[list[list[str]], str]:
+        """(the rows of the result file, the log) of an OpenSTA script."""
+        tcl, res = base.with_suffix(".tcl"), base.with_suffix(".res")
+        tcl.write_text(text)
+        r = subprocess.run([exe, "-no_splash", "-exit", str(tcl)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        rows = [ln.split() for ln in res.read_text().splitlines()] if res.exists() else []
+        err = re.search(r"^Error.*", r.stdout, re.M)
+        if r.returncode or err or not rows:
+            base.with_suffix(".log").write_text(r.stdout)
+            raise SystemExit(f"fabtest timing: OpenSTA failed at corner {c['name']}: {err[0] if err else r.stdout[-500:]}")
+        tcl.unlink()
+        res.unlink()
+        return rows, r.stdout
+
+    def clock(c):
+        if not dsg["macros"]:
+            return None
+        base = out / f"{c['name']}-window"
+        (lo, hi), = run_sta(base, window(spec, work, out, c, layout, dsg, tl, base.with_suffix(".res")), c)[0]
+        lo, hi = float(lo), float(hi)
+        if lo >= hi:
             raise SystemExit(f"fabtest timing: corner {c['name']}: no clock for the macros keeps the data between them and the tiles "
-                             f"(at least {win[0][0]:.2f} ns after UserCLK one way, at most {win[0][1]:.2f} ns the other)")
-        return c["name"], rows, loops(log), win[0] if win else None
+                             f"(at least {lo:.2f} ns after UserCLK one way, at most {hi:.2f} ns the other)")
+        return [lo, hi, round((lo + hi) / 2, 4)]
+
+    def one(cfg):
+        """config -> [(corner, rows, loops)]"""
+        net, r = out / f"{cfg[0]}.v", []
+        text, cells = netlist(spec, work, out, dsg, tl, cfg)
+        net.write_text(text)
+        for c in corners:
+            base = out / f"{c['name']}-{cfg[0]}"
+            lib = base.with_suffix(".lib")
+            lib.write_text(libs[c["name"]].without(cells))
+            rows, log = run_sta(base, script(spec, out, c, layout, dsg, tl, cfg, net, lib, base.with_suffix(".res"),
+                                             (window_ns[c["name"]] or [0, 0, 0])[2]), c)
+            if len(rows) != 3:
+                raise SystemExit(f"fabtest timing: OpenSTA gave {len(rows)} of 3 times for {cfg[0]} at corner {c['name']}")
+            r.append((c["name"], rows, loops(log)))
+            lib.unlink()
+        net.unlink()
+        return r
     with ThreadPoolExecutor(max(1, jobs)) as ex:
-        done = list(ex.map(one, work_l))
+        window_ns = dict(zip((c["name"] for c in corners), ex.map(clock, corners)))
+        done = [x for r in ex.map(one, cfgs) for x in r]
     bufs = {f"{i}/{b}" for i, t, _, _ in _instances(spec, dsg["at"]) for b in tl[t].bufs}
     res: dict = {f: {} for f, *_ in cfgs}
     nring = 0
-    window = {c: w for c, _, _, w in done if w}
-    for c, rows, lp, _ in done:
+    for c, rows, lp in done:
         for f, k, v, *ends in rows:
             r = res[f].setdefault(c, {})
             r[k] = 0.0 if v == "none" and k != "hold" else None if v == "none" else float(v)
@@ -437,16 +622,12 @@ def timing(spec, work: Path, run: Path, corners: list[dict], layout: Path, only:
             if x["T"] > PERIOD / 2:
                 raise SystemExit(f"fabtest timing: a path of {x['T']:g} ns: more than half the clock period it is timed with")
     d = {"inputs": inputs_key(work, run), "corners": corners, "layout": str(layout), "margin_pct": margin, "rings": nring,
-         "macro_clock_ns": window,
+         "macro_clock_ns": {c: w for c, w in window_ns.items() if w}, "opensta": version(exe),
          "pulse": "T / 2", "configs": res,
          "T_ns": {f: round(max(x["T"] for x in r.values()) * (1 + margin / 100), 2) for f, r in res.items()}}
     text = report(d, spec.d.get("name", work.name))
     atomic_write_text(out / "report.txt", text)
     atomic_write_json(out / "timing.json", d, indent=1)
-    for p in out.glob("*.tcl"):
-        p.unlink()
-    for p in out.glob("*.res"):
-        p.unlink()
     return text
 
 
