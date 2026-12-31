@@ -332,6 +332,12 @@ def cmd_check(a, st):
     from fabtest import pipeline, spec
     w = st.work()
     s = spec.load(w)
+    if a.late and a.topic != "clock":
+        raise Fail("fabtest check: --late is an option of `check clock`", 2)
+    if a.late:
+        from fabtest.sim import lateclock
+        text = lateclock.check(s, w, run := _run(a, st, w), a.states, _only(a.only), _jobs(a, st, s))
+        return text, _numbers(run, "lateclock.json")
     if a.topic == "power":
         text = pipeline.powerup(s, w, run := _run(a, st, w), 400 if a.sample is None else a.sample,
                                 2 if a.seed is None else a.seed, a.max_u, _jobs(a, st, s))
@@ -631,6 +637,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("-s", "--seed", type=int, help="power: seed of that sample (default 2)")
     p.add_argument("--max-u", type=int, default=10, help="power: largest undecided set enumerated")
     p.add_argument("--states", type=int, default=4, help="clock: random power-up states per fault")
+    p.add_argument("--late", action="store_true", help="clock: slow clock buffers instead of stuck clocks (every config)")
     p.add_argument("--only", help="clock: a range of configs (default 0-7); bitgen: config indices (default 0,1)")
     from_(p, "bitgen: a config JSON (default: the run's configs)")
     p = add("prove", "SAT proof of the undetected faults that no test can detect")
@@ -759,7 +766,7 @@ def _legacy(a) -> None:
     if a.cmd == "xreport":
         a.json = False
     for k, v in (("only", None), ("configs_from", None), ("sample", None), ("seed", None), ("max_u", 10),
-                 ("states", 4), ("gates", False), ("output", None), ("replay", None)):
+                 ("states", 4), ("late", False), ("gates", False), ("output", None), ("replay", None)):
         if not hasattr(a, k):
             setattr(a, k, v)
     a.cmd, a.topic = new, topic

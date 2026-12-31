@@ -354,6 +354,29 @@ detected by three-valued simulation or from each of 8 random power-up states:
   proof for every state. `sim --states N` sets the number (default 0 on RTL synthesis,
   where three-valued simulation alone gives F1 98.17%).
 
+**Slow clock buffers** (`fabtest check clock --late`): the transition figures leave the clock network out,
+because a late clock edge is not a late value. This check makes one clock buffer slow at a time, so that
+every flop behind it gets its clock late. Hardened F1, its 80 clock buffers, the same 96 configs in bursts:
+
+| effect of the slow buffer | separate pins | shared pins |
+|---|---|---|
+| setup: what its flops put out misses the next clock of a burst | 80 | 80 |
+| hold: its flops store the new value of a flop on time, at any clock speed | 69 | 80 |
+| both | 80 | 80 |
+| no-rise: the pulses of a burst are lost | 80 | 80 |
+| no-fall: a burst counts as one clock | 69 | 80 |
+
+- The 11 buffers missed with separate pins are those of the W_IO tiles: their flops store only the pads,
+  which are held during a burst.
+- Where the flops may keep an unknown power-up value (most of `no-rise`), a buffer counts when each of 4 random
+  power-up states finds it: an estimate.
+- An effect is applied to every path between late flops and flops on time; a real delay reaches only the paths
+  that are short or long enough. On the gates with layout delays (typical corner, 27 pairs of a buffer and a
+  config, each at the config's shortest T) the 3 pairs that this check calls not found pass, and 23 of the
+  other 24 fail; the last one, a W_IO buffer, still passes at 11 ns, the longest delay tried. One config finds
+  a LUT tile's buffer from a delay of 2 to 6 ns, a RAM_IO tile's from 1 to 6 ns and a whole RAM_IO column
+  from 0.5 ns.
+
 ## How it was measured
 
 Coverage is strict (except where the table for hardened tiles says otherwise): a fault counts
@@ -531,6 +554,7 @@ fabtest compact --target 99 --by items   # fewest configs (--keep N: the N best;
 fabtest pack                   # 8 configs for the undetected faults (--configs N)
 fabtest pack --kinds mux,carry,ensr      # also LUT carry, EN / SR
 fabtest check clock            # clock network, random power-up states (--only 8-15: those configs)
+fabtest check clock --late     # slow clock buffers, one at a time, every config
 fabtest export                 # bitstreams, vectors, testbench, plan
 results/<fabric>/r1/export/tb/run_icarus.sh   # replay on the generated RTL
 fabtest cfgtest                # configuration logic, every fault (--led, --untestable)
@@ -653,7 +677,7 @@ and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and com
 | `src/fabtest/` | the tool: `cli.py`, `project.py` (work dir), `spec.py` + `fabulous_loader.py` (the FABulous project), `config.py` (`fabtest.toml`, suites), `suites/`, `bels/` (BEL plugins), `pipeline.py` (run, route, faultsim, report, untestable, compact, pack, clockcheck), `timing.py` (OpenSTA on the hardened tiles), `cfgtest/` (configuration-logic test) |
 | `src/fabtest/model/` | fabric models: `generic.py` (GenericFabric), `fullfabric.py`, `fabric.py`, tile models (`sm_model.py`, `wio_model.py`, `tile_model.py`, `tile_parse.py`), LUT bits (`configs.py`, `sm_configs.py`) |
 | `src/fabtest/patterns/` | `config/`: test config router (`fab_router.py`), fault-targeted packing (`pack.py`); `faults/`: fault list generator |
-| `src/fabtest/sim/` | fault simulator: `fastsim/` (C kernel and driver, power-up check), `stimuli.py`, `conesplit.py`, `graph.py`; `untestable.py` (SAT proof per fault) |
+| `src/fabtest/sim/` | fault simulator: `fastsim/` (C kernel and driver, power-up check), `stimuli.py`, `lateclock.py` (slow clock buffers), `conesplit.py`, `graph.py`; `untestable.py` (SAT proof per fault) |
 | `src/fabtest/synth/` | netlist flow (yosys templates, techmaps; `clkbuf_keep.v`: the tiles' clock buffers as cells); `hardened.py`: tiles from a hardened project |
 | `src/fabtest/export/` | test program: `.bin` / `.hex` / `.vec`, plan, manifest, Icarus testbench |
 | `src/fabtest/memtest/` | the memory test: fabric top and pin cells around autoMBIST's controller, storage fault model, simulation bench; the port logic test and its grading |

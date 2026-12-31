@@ -53,6 +53,7 @@ QUICK = {
     "sat": [T / "sat" / "test_untestable.py"],
     "oracle": [T / "sim" / "test_kernel_oracle.py"],
     "late": [T / "sim" / "test_late_icarus.py"],
+    "lateclock": [T / "sim" / "test_lateclock.py"],
     "neighbours": [T / "sim" / "test_neighbours.py"],
     "powerup": [T / "sim" / "test_powerup.py"],
     "transition": [T / "sim" / "test_transition.py"],
