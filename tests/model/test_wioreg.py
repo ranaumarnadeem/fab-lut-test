@@ -75,7 +75,7 @@ def main() -> None:
     # --opt memq=1: the memory pins from the pad's input flop, only in a pass with wioreg
     for wq, memq, want in ((True, 1, "io/A_Q"), (True, 0, "io/A_O"), (False, 1, "io/A_O")):
         fr.OPTS = {"memq": memq}
-        g = SimpleNamespace(arr=SimpleNamespace(wq=wq, io_tiles=["io"], canon=lambda t, n: f"{t}/{n}"))
+        g = SimpleNamespace(arr=SimpleNamespace(wq=wq, io_tiles=["io"], pads=lambda t: "AB", canon=lambda t, n: f"{t}/{n}"))
         assert fr.mem_src(SimpleNamespace(g=g), "io/A_O") == want, (wq, memq)
     fr.OPTS = {}
     print("test_wioreg: PASS")

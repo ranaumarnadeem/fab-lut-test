@@ -84,11 +84,9 @@ def main() -> None:
     for name, st in super_dic.items():
         supertiles[name] = {"dir": _dir(st),
                             "map": [[(t.name if t is not None else None) for t in row] for row in _get(st, "tileMap", "tile_map")]}
-    # border rows: FABulous's top wrapper loads only rows 1 .. rows-2 through ConfigFSM
+    # tiles with config bits in the first or last row: spec.py checks that eFPGA_top loads them
     border_cfg = sorted({grid[y][x] for y in (0, rows - 1) for x in range(cols)
                          if grid[y][x] and types[grid[y][x]]["config_bits"]})
-    if border_cfg:
-        raise SystemExit(f"fabtest: unsupported fabric: border-row tiles with config bits {border_cfg}")
     try:
         import importlib.metadata as md
         version = md.version("FABulous-FPGA")
@@ -99,7 +97,8 @@ def main() -> None:
         "params": {"rows": rows, "cols": cols,
                    "frame_bits": frame_bits, "frames": frames,
                    "mux_style": str(_get(fab, "multiplexerStyle", "multiplexer_style")).split(".")[-1].lower()},
-        "grid": grid, "types": types, "supertiles": supertiles}, indent=1))
+        "grid": grid, "types": types, "supertiles": supertiles,
+        **({"border_config": border_cfg} if border_cfg else {})}, indent=1))
     print(f"fabulous_loader: {rows} x {cols}, {len(types)} tile types, "
           f"{len(supertiles)} supertiles -> {out}")
 

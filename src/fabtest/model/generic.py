@@ -3,7 +3,7 @@
 model/fullfabric.FullFabric with the tile-type checks replaced by the plugin registry
 (fabtest/bels): BEL ops, RegFile pins and macro pins (BlockRAM_1KB) come from the plugins
 matched to the spec's BELs and eFPGA_top macros; a BEL or macro no plugin models stays
-opaque (outputs tainted). The lut / io kinds still need the type names LUT4AB / W_IO.
+opaque (outputs tainted). The lut kind still needs the type name LUT4AB.
 """
 from __future__ import annotations
 
@@ -24,16 +24,22 @@ class GenericFabric(fullfabric.FullFabric):
             n_rand = (getattr(spec, "cfg", None) or {}).get("vectors", {}).get("random", 54)
         self.kinds = belreg.classify(spec)
         for typ, k in self.kinds.items():
-            want = {"lut": "LUT4AB", "io": "W_IO"}.get(k["kind"])
-            if want and typ != want:
-                raise SystemExit(f"fabtest: tile type {typ} is a {want} but named otherwise (not supported yet)")
+            if k["kind"] == "lut" and typ != "LUT4AB":
+                raise SystemExit(f"fabtest: tile type {typ} is a LUT4AB but named otherwise (not supported yet)")
             if typ in ("LUT4AB", "W_IO") and k["kind"] == "generic":
                 why = k["why"] or ("its BELs are not the standard set (" +
                                    ", ".join(sorted(f"{p}{m}" for p, m, _ in k["plugins"])) + ")")
                 raise SystemExit(f"fabtest: {typ}: {why} (not supported yet)")
+        why = [f"{typ}: {k['why']}" for typ, k in self.kinds.items() if k["why"]]
+        if why and not any(k["kind"] == "io" for k in self.kinds.values()):
+            raise SystemExit(f"fabtest: no I/O tile fabtest can use ({'; '.join(why)})")
         self._macros_on = macros
         super().__init__(n_rand=n_rand, bram=macros and bool(spec.d["top"]["macros"]), spec=spec)
         self.unmodelled = self._unmodelled()
+
+    def _io_types(self) -> dict:
+        from fabtest.model import wio_model as wm
+        return {typ: wm.IoTile(self.spec.type_dir(typ), typ) for typ, k in self.kinds.items() if k["kind"] == "io"}
 
     # ------------------------------------------------------------ plugins
 

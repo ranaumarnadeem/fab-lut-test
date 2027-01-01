@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,9 +40,13 @@ def fabulous_python() -> str:
 
 
 def project_hash(proj: Path) -> str:
-    """Hash of the files fabtest reads: fabric.csv, Tile/ and Fabric/ sources."""
+    """Hash of the files fabtest reads: fabric.csv, Tile/ and Fabric/ sources, and the BEL sources the tiles
+    name elsewhere in the project (a tile library's primitives/)."""
     h = hashlib.sha1()
-    files = [proj / "fabric.csv"] + sorted(p for d in ("Tile", "Fabric") for p in (proj / d).rglob("*")
+    bels = {Path(os.path.normpath(c.parent / m)) for c in (proj / "Tile").rglob("*.csv")
+            for m in re.findall(r"^BEL,\s*([^,\s]+)", c.read_text(errors="replace"), re.M)}
+    files = [proj / "fabric.csv"] + sorted(p for p in bels if p.is_file() and p.is_relative_to(proj)
+                                           and p.relative_to(proj).parts[0] not in ("Tile", "Fabric")) + sorted(p for d in ("Tile", "Fabric") for p in (proj / d).rglob("*")
                                            if p.is_file() and p.suffix in (".csv", ".v", ".list", ".sv")
                                            and "macro" not in p.relative_to(proj).parts)
     for f in files:

@@ -45,11 +45,11 @@ def _deps(op: str, a) -> list[str]:
 
 
 def pin_dirs(arr, sels: dict) -> dict | None:
-    """(W_IO tile, "A" / "B") -> "o" (the pad drives the pin once the reset pad falls) or "i" (an
+    """(I/O tile, pad letter) -> "o" (the pad drives the pin once the reset pad falls) or "i" (an
     input), from the "__pin" markers of a config that tests through shared pins (route --opt
     pindir); None in any other config."""
     d = {(t, p): m[k] for t in getattr(arr, "io_tiles", ()) if (m := sels.get(t, {}).get("__pin"))
-         for k, p in enumerate("AB")}
+         for k, p in enumerate(arr.pads(t))}
     return d or None
 
 
@@ -137,10 +137,13 @@ class Array:
             return True
         if self.generic(t) is not None:
             return s.kind == "bel_output" and s.net not in self.bel_ops(t)
-        if t[0] < 0 and not getattr(self, "wq", False):
-            from fabtest.model import wio_model
-            return s.net in wio_model.Q_SOURCES
-        return False
+        io = self.io_tile(t)
+        return io is not None and not getattr(self, "wq", False) and s.net in io.Q_SOURCES
+
+
+    def io_tile(self, t):
+        """The model of an I/O tile (wio_model.IoTile), None for any other tile."""
+        return None
 
 
     def real(self, t) -> list[str]:
@@ -191,11 +194,11 @@ class Array:
                     op = bel.get(n, ("c", 0))
                     raw.setdefault(cn(n), ("Mb", op[1]) if mb and op[0] == "M" else op)
                 continue
-            if self.ttype(t) == "W_IO":   # W_IO BELs (model/wio_model.py)
-                from fabtest.model import wio_model as wm
+            io = self.io_tile(t)
+            if io is not None:   # its BELs (model/wio_model.py)
                 wq = sel.get("__wq") or getattr(self, "wq", False)
                 pin = sel.get("__pin")
-                for k, p in enumerate("AB"):
+                for k, p in enumerate(io.pads):
                     raw[cn(f"{p}_O")] = ("b", cn(f"{p}_O_top"))
                     if pin and pin[k] == "o":   # route --opt pindir: the shared pin, the pad's own
                         # output unless T releases it (T = 1: the tester's value)
@@ -206,7 +209,7 @@ class Array:
                     raw[cn(f"{p}_I_top")] = ("b", cn(f"{p}_I"))
                     raw[cn(f"{p}_T_top")] = ("n", cn(f"{p}_T"))
                 cb = sel.get("__cbits", 0)
-                for k, n in enumerate(wm.CBITS):
+                for k, n in enumerate(io.CBITS):
                     raw[cn(n)] = ("c", self.FULL if (cb >> k) & 1 else 0)
                 continue
             st = self._static.get(t)
@@ -1087,11 +1090,11 @@ def stim_clocked(arr: Array, name: str, sels: dict, order: list[int], plan: dict
     dirs = pin_dirs(arr, sels)
     if dirs is not None:   # the tester's side of the pads (sim/pins.py): <pad>_EXT in, <pad>_PIN out
         top = {k: arr.port(n).removesuffix("_O_top") for k, n in
-               zip(((t, p) for t in arr.io_tiles for p in "AB"), arr.border_in)}
+               zip(((t, p.removesuffix("_O_top")) for t, p in arr.pad_at), arr.border_in)}
         ext = {f"{q}_O_top": f"{q}_EXT" for q in top.values()}
         in_names = [ext.get(n, n) for n in in_names]
         out_names = [f"{top[k]}_PIN" for k, v in dirs.items() if v == "o"]
-        rst = next((t, sels[t]["__rst"][0]) for t in arr.io_tiles if "__rst" in sels.get(t, {}))
+        rst = next((t, sels[t]["__rst"].removesuffix("_O_top")) for t in arr.io_tiles if "__rst" in sels.get(t, {}))
         sample, exp, clash = tester_drives(arr, dirs, rst, vecs, sample, exp, n_cfg)
     st = fastsim.Stim(name, in_names, np.array(rows), np.array(sample, dtype=np.uint8),
                       out_names, exp, n_load=n_cfg, n_write=n_write)

@@ -230,9 +230,9 @@ def _sources(spec, mod: str) -> list[Path]:
         for row in spec.supertiles[mod]["map"]:
             for sub in row:
                 if sub:
-                    src += sorted(Path(spec.types[sub]["dir"]).glob("*.v"))
-        return src
-    return src + sorted(Path(spec.types[mod]["dir"]).glob("*.v"))
+                    src += sorted(Path(spec.types[sub]["dir"]).glob("*.v")) + spec.bel_sources(sub)
+        return list(dict.fromkeys(src))
+    return src + sorted(Path(spec.types[mod]["dir"]).glob("*.v")) + spec.bel_sources(mod)
 
 
 def _wrapper(spec, out: Path, have_src: set[str]) -> str | None:

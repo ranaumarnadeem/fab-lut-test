@@ -118,7 +118,7 @@ def chain_block(cfg, bias: int) -> tuple[int, int]:
 _M64 = (1 << 64) - 1
 # knob ids of the chain hashes (_hv)
 K_NCH, K_DIR, K_STR, K_OFF, K_PIN, K_PAD, K_CUT, K_MODE, K_PERM, K_RPERM = range(1, 11)
-_PADS = ("A_I_top", "B_I_top", "A_T_top", "B_T_top")
+_PADS = ("I_top", "T_top")
 
 
 def _hv(*xs: int) -> int:

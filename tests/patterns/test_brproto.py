@@ -57,7 +57,7 @@ def ini_stub() -> list:
     tiles = ["T0", "T1", "T2"]
     ports = [(t, p) for t in tiles for p in wm.PADS_IN]
     rnd = random.Random(7)
-    arr = SimpleNamespace(io_tiles=tiles, W=2, NS=32,
+    arr = SimpleNamespace(io_tiles=tiles, pad_at=ports, W=2, NS=32,
                           border_in=[f"PAD/{t}_{p}" for t, p in ports],
                           out_or_pad=lambda t, p: f"{t}_{p}", canon=lambda t, p: f"{t}/{p}")
     arr.vecs = [rnd.getrandbits(len(ports)) for _ in range(arr.NS)]

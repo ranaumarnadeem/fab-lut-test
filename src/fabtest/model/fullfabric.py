@@ -5,13 +5,13 @@ rtl/fabric/eFPGA.v (copied from ext/demo/Fabric) instantiates 196 tiles; the DSP
 supertile (rtl/fabric/DSP/DSP.v) holds DSP_top and DSP_bot. Every tile input
 bit is resolved through the instance connections (both hierarchy levels) to
 the tile output bit that drives it, a top-level input port (border) or
-nothing (tied 0). Tile models: LUT4AB (model/sm_configs.py), W_IO
+nothing (tied 0). Tile models: LUT4AB (model/sm_configs.py), the I/O tiles
 (model/wio_model.py), every other type model/tile_model.TileType (BEL
 outputs never selected: RegFile, DSP MULADD, RAM_IO pass BELs are not modelled).
 
 Coordinates: model (x, y) = eFPGA (X - 1, Y), so the W_IO column is x = -1 as
 in model/fabric.Array (fabric mode) and the router / stimulus code applies
-unchanged. Border: the 28 W_IO pads in; the W_IO pad outputs and Config_access
+unchanged. Border: the pads of the I/O tiles in; their pad outputs and Config_access
 bits out (the RAM2FAB / FAB2RAM ports face the BRAMs).
 
 Interface: model/fabric.Array (ops, grade, cycles, stim, seq_expected).
@@ -28,7 +28,7 @@ import numpy as np
 from fabtest.paths import DEMO, REPO as ROOT  # noqa: E402
 from fabtest.model import fabric  # noqa: E402
 from fabtest.model import sm_configs as sc  # noqa: E402
-from fabtest.model import tile_model  # noqa: E402
+from fabtest.model import tile_model, tile_parse  # noqa: E402
 
 FAB = ROOT / "rtl" / "fabric"
 TYPE_DIR = {"RegFile": FAB / "RegFile", "RAM_IO": FAB / "RAM_IO", "DSP_top": FAB / "DSP", "DSP_bot": FAB / "DSP",
@@ -117,6 +117,7 @@ class FullFabric(fabric.Array):
         self.top_ports = _ports(top, "eFPGA", self.params)
         self.types: dict = {}        # tile -> type name
         self.gen: dict = {}          # type -> TileType (generic types)
+        self.io = self._io_types()   # I/O tile type -> wio_model.IoTile
         conns: list = []             # (tile, port, expression in the eFPGA scope)
         for typ, inst, cn in _instances(top):
             X, Y = map(int, re.match(r"Tile_X(\d+)Y(\d+)_", inst).groups())
@@ -144,8 +145,11 @@ class FullFabric(fabric.Array):
                 if p not in CFG_PORTS:
                     conns.append((t, p, e))
         for typ in set(self.types.values()):
-            if typ not in ("LUT4AB", "W_IO"):
-                self.gen[typ] = tile_model.TileType(self.type_dir[typ], typ)
+            if typ != "LUT4AB" and typ not in self.io:
+                self.gen[typ] = tile_model.TileType(self.type_dir[typ], typ, spec.bel_sources(typ) if spec else ())
+        # the place of LUT4AB's config bits in the frames: the fabric's own
+        self.lut_cfgmem = tile_parse.parse_configmem(self.type_dir["LUT4AB"] / "LUT4AB_ConfigMem.v") \
+            if "LUT4AB" in self.types.values() else None
         # port widths and directions per type
         self.tports = {}
         for typ in set(self.types.values()):
@@ -185,17 +189,20 @@ class FullFabric(fabric.Array):
                 for k in range(w):
                     self.out_port[(t, f"{p}[{k}]" if self._is_bus(t, p) else p)] = e if w == 1 else f"{e}[{k}]"
         self.lut_tiles = sorted((t for t, ty in self.types.items() if ty == "LUT4AB"), key=lambda t: (t[1], t[0]))
-        self.io_tiles = sorted((t for t, ty in self.types.items() if ty == "W_IO"), key=lambda t: t[1])
-        self.other_tiles = sorted((t for t, ty in self.types.items() if ty not in ("LUT4AB", "W_IO")),
+        self.io_tiles = sorted((t for t, ty in self.types.items() if ty in self.io), key=lambda t: (t[1], t[0]))
+        if any(t[0] != -1 for t in self.io_tiles):   # the router looks for pads west of each row
+            raise SystemExit("fabtest: I/O tiles outside the first column are not supported yet")
+        self.other_tiles = sorted((t for t, ty in self.types.items() if ty != "LUT4AB" and ty not in self.io),
                                   key=lambda t: (t[1], t[0]))
         self.tiles = self.lut_tiles + self.io_tiles + self.other_tiles
-        from fabtest.model import wio_model as wm
-        self.border_in = [f"PAD/{self.out_or_pad(t, p)}" for t in self.io_tiles for p in wm.PADS_IN]
+        # pad_at[j]: (I/O tile, port <p>_O_top) of border input j
+        self.pad_at = [(t, p) for t in self.io_tiles for p in self.io_tile(t).PADS_IN]
+        self.border_in = [f"PAD/{self.out_or_pad(t, p)}" for t, p in self.pad_at]
         if not self.border_in:
-            raise SystemExit("fabtest: the fabric has no W_IO tile: no pads to test it through")
+            raise SystemExit("fabtest: the fabric has no I/O tile (pads with a Config_access each): nothing to test it through")
         if self.C > 32:
             raise SystemExit(f"fabtest: {self.C} columns: a frame address holds 32 (5 bits)")
-        self.border_out = [self.net(t, o) for t in self.io_tiles for o in wm.PADS_OUT + wm.CBITS]
+        self.border_out = [self.net(t, o) for t in self.io_tiles for o in self.io_tile(t).PADS_OUT + self.io_tile(t).CBITS]
         nb = len(self.border_in)
         self.W = math.ceil(math.log2(nb + 2))
         codes = {n: j + 1 for j, n in enumerate(self.border_in)}
@@ -218,6 +225,22 @@ class FullFabric(fabric.Array):
         self.route_max_pop = 3000   # fab_router: cap the Dijkstra exploration per route
         self.route_max_reach = 10000  # and the incremental loop check (exact check per config)
         self.loop_max_moves = 20000
+
+    def _io_types(self) -> dict:
+        from fabtest.model import wio_model as wm
+        return {"W_IO": wm.W_IO}
+
+    def io_tile(self, t):
+        return self.io.get(self.types.get(t))
+
+    def pads(self, t) -> list[str]:
+        """The pad letters of I/O tile t."""
+        return self.io_tile(t).pads
+
+    def configmem(self, typ: str) -> dict:
+        """config bit -> (frame, FrameData bit) of a tile type."""
+        return self.lut_cfgmem if typ == "LUT4AB" else self.io[typ].TILE.configmem if typ in self.io \
+            else self.gen[typ].configmem
 
     def _rf_pins(self) -> dict:
         """RegFile tile -> {"D", "W", "A", "B": nets of the BEL pins, "en"}."""
@@ -286,7 +309,6 @@ class FullFabric(fabric.Array):
         unmodelled tile types (registers X at power-up) and the W_IO registered pad
         inputs, and every net they reach through fixed wiring (direct wires,
         pass-throughs, tile borders). Never selected (fab_router.Graph.forbidden)."""
-        from fabtest.model import wio_model as wm
         succ: dict = {}
 
         def edge(a, b):
@@ -297,13 +319,13 @@ class FullFabric(fabric.Array):
             for m in mt.values():
                 if m.model == "direct" and m.inputs[0].kind != "const":
                     edge(self.canon(t, m.inputs[0].net), self.canon(t, m.net))
-            passes = sc.PASS if typ == "LUT4AB" else {} if typ == "W_IO" else self.gen[typ].passes
+            passes = sc.PASS if typ == "LUT4AB" else {} if typ in self.io else self.gen[typ].passes
             for o, i in passes.items():
                 edge(self.canon(t, i), self.canon(t, o))
         seeds = [self.canon(t, n) for t in self.other_tiles for n in self.gen[self.types[t]].bel_out
                  if n not in self.bel_ops(t)]
         if not wq:
-            seeds += [self.canon(t, q) for t in self.io_tiles for q in wm.Q_SOURCES]
+            seeds += [self.canon(t, q) for t in self.io_tiles for q in self.io_tile(t).Q_SOURCES]
         # the seeds ops() models as ("c", 0): X in the three-valued model (seq_expected), never a 0
         self.x_seeds = set(seeds)
         if any(v is None for v in self.in_drv.values()):
@@ -340,7 +362,7 @@ class FullFabric(fabric.Array):
         hdr = self.tports[typ].get(p)
         if hdr is None:
             return False
-        if typ in ("LUT4AB", "W_IO"):
+        if typ == "LUT4AB" or typ in self.io:
             return hdr[1] > 1 or p in ("Ci", "Co")
         return f"{p}[0]" in (self.gen[typ].tile_inputs | self.gen[typ].tile_outputs)
 
@@ -358,9 +380,8 @@ class FullFabric(fabric.Array):
 
     def MT(self, t) -> dict:
         typ = self.types[t]
-        if typ == "W_IO":
-            from fabtest.model import wio_model
-            return wio_model.MUXES
+        if typ in self.io:
+            return self.io[typ].MUXES
         if typ == "LUT4AB":
             return fabric.M
         return self.gen[typ].muxes
@@ -392,14 +413,14 @@ class FullFabric(fabric.Array):
     def frame_words(self, sels: dict, lut_bits: dict | None = None) -> dict:
         """tile -> config word per frame (bit k = FrameData row bit k) of the tiles with
         config bits. lut_bits: tile -> LUT -> configs.make_bits value."""
-        from fabtest.model import wio_model as wm
         words = {}
         for t in self.tiles:
             typ = self.types[t]
             if typ == "LUT4AB":
-                words[t] = sc.frame_words(sc.config_word(sels[t], (lut_bits or {}).get(t)))
-            elif typ == "W_IO":
-                words[t] = wm.frame_words(wm.config_word(sels[t], sels[t].get("__cbits", 0)))
+                words[t] = sc.frame_words(sc.config_word(sels[t], (lut_bits or {}).get(t)), self.lut_cfgmem)
+            elif typ in self.io:
+                io = self.io[typ]
+                words[t] = io.frame_words(io.config_word(sels[t], sels[t].get("__cbits", 0)))
             elif self.gen[typ].configmem:
                 words[t] = self.gen[typ].frame_words(self.gen[typ].config_word(sels[t]))
         return words

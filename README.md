@@ -596,6 +596,19 @@ fabtest check bitgen --only 0-3
 fabtest memtest                # BlockRAM storage and port logic (see Memory test)
 ```
 
+**A fabric from a tile library** (the FABulous chips built with LibreLane: one `fabric.csv`, the tiles in
+`<library>/tiles/`, their BELs in `<library>/primitives/`, no `eFPGA_top.v`) first becomes a project:
+
+```bash
+python3 scripts/tile_library.py path/to/fabric.csv myproject   # copies the tiles, runs FABulous
+cd myproject && fabtest init
+```
+
+The place of every config bit stays the library's, so the bitstreams fit the original chip. An I/O tile may have
+any number of pads, each with its `Config_access`; I/O tiles have to be in the first column. Config bits in the
+first or last row (e.g. a warm-boot tile) are loaded too: the script gives `eFPGA_top.v` a frame register for every
+row, and a frame of the bitstream then holds all rows, as `bit_gen` writes it for such a fabric.
+
 `scripts/run_demo.sh` does init, synth, sim, export and the Icarus replay on the demo
 fabric with a stored config set. Every run writes its own directory `results/<fabric>/<run>/`
 (`configs.json`, `faultsim/`, `transition/`, `timing/`, `report.txt`, `export/`,
@@ -715,7 +728,7 @@ and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and com
 | `rtl/` | input RTL: LUT4AB, W_IO and term tile copies, the demo fabric copy, `bram/sram_model.v` |
 | `tb/` | testbench templates (`fabtest_tb.v.in`, `fabtest_ports_tb.v.in`, `sram_sim.v`) |
 | `tests/` | `run_all.py`; `model/`, `patterns/` (R0 / R1 / R2), `export/`, `cli/` (commands, `fabtest run`), `cfgtest/`, `sat/` (the untestable check), `memtest/`, `fabrics/` (F1 to F4: `make.py` builds them with FABulous), `rtl/` (Icarus replay), `golden/` (reference hashes and the four config sets) |
-| `scripts/` | `env.sh`, `fabtest`, `run_demo.sh`; measurement tools: `identity.py` (default output unchanged), `trackcmp.py` (paired comparison of two runs), `belmark.py` / `belroute.py` / `belsim.py` / `stimproof.py` (BEL-mode overlays and their re-simulation), `smcensus.py` (why switch-matrix faults are missed), `vecmark.py` |
+| `scripts/` | `env.sh`, `fabtest`, `run_demo.sh`, `tile_library.py` (a project from a fabric with a tile library); measurement tools: `identity.py` (default output unchanged), `trackcmp.py` (paired comparison of two runs), `belmark.py` / `belroute.py` / `belsim.py` / `stimproof.py` (BEL-mode overlays and their re-simulation), `smcensus.py` (why switch-matrix faults are missed), `vecmark.py` |
 | `package/` | packaging (placeholder) |
 
 ## Not covered yet

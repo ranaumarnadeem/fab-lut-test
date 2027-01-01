@@ -33,7 +33,7 @@ T0 = (-1, 1)
 def stand_in():
     """One W_IO tile: pad A drives (its output is NOT pad B), T from pad B."""
     ops = [("n1", "n", "PB"), ("A_O", "s", ["n1", "PA", "PB"]), ("B_O", "b", "PB"), ("top", "b", "n1")]
-    return SimpleNamespace(io_tiles=[T0], lut_tiles=[], border_in=["PA", "PB"], border_out=["top"], NS=4, FULL=15,
+    return SimpleNamespace(io_tiles=[T0], pads=lambda t: "AB", lut_tiles=[], border_in=["PA", "PB"], border_out=["top"], NS=4, FULL=15,
                            ops=lambda sels, luts=None: list(ops), canon=lambda t, n: n, vecs=[3, 1, 2, 3], W=1,
                            out_or_pad=lambda t, p: f"P{p[0]}", n_rand=0)
 
@@ -57,7 +57,7 @@ def check_vectors() -> None:
     nb = 4
     ff = SimpleNamespace(io_tiles=[(-1, 1), (-1, 2)], border_in=[f"PAD/{y}{p}" for y in (1, 2) for p in "AB"],
                          vecs=[0b1111, 0b0101, 0b1111, 0b1010, 0b1111, 0b0110], W=1,
-                         out_or_pad=lambda t, p: f"{t[1]}{p[0]}")
+                         out_or_pad=lambda t, p: f"{t[1]}{p[0]}", pads=lambda t: "AB")
     base = {(-1, 1): {"__rst": "A_O_top", "__rst_at": 2}, (-1, 2): {}}
     plain = stimuli.config_vectors(ff, None, None, base)
     assert [v & 1 for v in plain] == [0, 0, 1, 0, 0, 0]
