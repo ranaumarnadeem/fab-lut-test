@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fabrics whose tiles come from a tile library: another I/O tile, another place of the config bits, config
-bits in a border row, BEL sources outside Tile/ (no FABulous needed)."""
+bits in a border row, BEL sources outside Tile/, a supertile hardened as one tile (no FABulous needed)."""
 from __future__ import annotations
 
 import sys
@@ -13,6 +13,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 import tile_library as tl  # noqa: E402
 from fabtest import export, project, spec  # noqa: E402
 from fabtest.model import sm_configs as sc, wio_model as wm  # noqa: E402
+from fabtest.patterns.faults import gen_faults  # noqa: E402
 
 
 def io_tile(d: Path, name: str, pads: str) -> None:
@@ -151,9 +152,23 @@ def check_project(d: Path) -> None:
     assert spec.Spec.bel_sources(s, "T") == [p / "primitives/M/M.v"]
 
 
+def check_names() -> None:
+    """A supertile hardened as one tile drives its frame wires itself: the fault is on its output."""
+    def net(b):
+        return {"hide_name": 0, "bits": [b], "attributes": {}}
+    drv, rd, wire = "Tile_X6Y1_DSP.Tile_X0Y0_FrameStrobe_O", "Tile_X6Y0_N_term_DSP.FrameStrobe", "Tile_X6Y1_FrameStrobe_O"
+    for port in ("FrameStrobe_O", "FrameData_O", "UserCLKo", "Co"):
+        names = [n.replace("FrameStrobe_O", port) for n in (rd, drv, wire)]
+        mod = {"ports": {}, "netnames": {n: net(5) for n in names},
+               "cells": {"g": {"type": "$_BUF_", "port_directions": {"A": "input", "Y": "output"}, "connections": {"A": [4], "Y": [5]}}}}
+        e = gen_faults.analyse(mod)[5]
+        assert [n for n, _ in e["names"]] == [names[1]] and sorted(e["aliases"]) == sorted([names[0], names[2]]), (port, e)
+
+
 if __name__ == "__main__":
     for f in (check_io, check_rows, check_project):
         with tempfile.TemporaryDirectory() as td:
             f(Path(td))
     check_frames()
+    check_names()
     print("test_tile_library: pass")

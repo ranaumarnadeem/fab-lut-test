@@ -62,9 +62,11 @@ ARRAY_OUT = re.compile(r"[^.]+\.(N1BEG|N2BEG|N2BEGb|N4BEG|NN4BEG|E1BEG|E2BEG|E2B
                        r"FrameData_O|FrameStrobe_O)(\[\d+\])?$")
 TILE_PORT = re.compile(r"[^.]+\.\w+(\[\d+\])?$")   # <instance>.<port>[bit]: a port of a tile instance
 # an output of a sub-tile inside a supertile, <supertile>.Tile_X<i>Y<j>_<out>: the driver side
-# where the rules above leave several names (a kept clk_buf of a supertile's sub-tile)
+# where the rules above leave several names (a kept clk_buf of a supertile's sub-tile, the buffers a
+# hardened supertile has on its frame wires)
 SUPER_OUT = re.compile(r"[^.]+\.Tile_X\d+Y\d+_(UserCLKo|N1BEG|N2BEG|N2BEGb|N4BEG|NN4BEG|E1BEG|E2BEG|E2BEGb|"
-                       r"EE4BEG|E6BEG|S1BEG|S2BEG|S2BEGb|S4BEG|SS4BEG|W1BEG|W2BEG|W2BEGb|WW4BEG|W6BEG|Co)(\[\d+\])?$")
+                       r"EE4BEG|E6BEG|S1BEG|S2BEG|S2BEGb|S4BEG|SS4BEG|W1BEG|W2BEG|W2BEGb|WW4BEG|W6BEG|Co|"
+                       r"FrameData_O|FrameStrobe_O)(\[\d+\])?$")
 
 
 def analyse(mod: dict) -> dict:
