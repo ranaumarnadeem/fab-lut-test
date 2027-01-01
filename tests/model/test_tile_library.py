@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fabrics whose tiles come from a tile library: another I/O tile, another place of the config bits, config
-bits in a border row, BEL sources outside Tile/, a supertile hardened as one tile (no FABulous needed)."""
+bits in a border row, BEL sources outside Tile/, a supertile hardened as one tile, an older MULADD
+(no FABulous needed)."""
 from __future__ import annotations
 
 import sys
@@ -12,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 import tile_library as tl  # noqa: E402
 from fabtest import export, project, spec  # noqa: E402
-from fabtest.model import sm_configs as sc, wio_model as wm  # noqa: E402
+from fabtest.bels import std  # noqa: E402
+from fabtest.model import fabric, sm_configs as sc, wio_model as wm  # noqa: E402
 from fabtest.patterns.faults import gen_faults  # noqa: E402
 
 
@@ -165,10 +167,30 @@ def check_names() -> None:
         assert [n for n, _ in e["names"]] == [names[1]] and sorted(e["aliases"]) == sorted([names[0], names[2]]), (port, e)
 
 
+def check_sign() -> None:
+    """The two signExtension modes of FABulous's MULADD, told apart by its source, and the model of both."""
+    high = """assign product = OPA * OPB; // unsigned
+        assign product_extended = ConfigBits[4] ? {product[15],product[15],product[15],product[15],product} : {4'b0000,product};"""
+    signed = "assign X = ConfigBits[4] ? {OPA[7], OPA} : {1'b0, OPA};\nassign Y = ConfigBits[4] ? {OPB[7], OPB} : {1'b0, OPB};"
+    assert [std.Muladd.sign_mode(x) for x in (high, signed, "assign Q = A * B + C;")] == ["high", "signed", None]
+    nets = {"A": [f"a{k}" for k in range(8)], "B": [f"b{k}" for k in range(8)], "C": ["GND"] * 20, "clr": "GND"}
+    key = tuple(nets["A"] + nets["B"] + nets["C"])
+    pads = nets["A"] + nets["B"]
+    ops = [(f"q{k}", "M", (key, k)) for k in range(20)]
+    for sign in ("signed", "high"):
+        arr = NS(lut_tiles=[], io_tiles=[], border_in=pads, border_out=[f"q{k}" for k in range(20)], canon=lambda t, n: n,
+                 ops=lambda sels, luts=None: list(ops), dsp_modes=lambda sels, sign=sign: {key: (16, {**nets, "sign": sign})})
+        for a, b in ((200, 3), (255, 255), (100, 100), (255, 200), (127, 129)):
+            _f, exp = fabric.seq_expected(arr, {}, None, [a | b << 8], {}, partial=True)
+            m = (a - (a >> 7 << 8)) * (b - (b >> 7 << 8)) if sign == "signed" else a * b - ((a * b >> 15 & 1) << 16)
+            assert int(exp[0][::-1], 2) == m & 0xFFFFF, (sign, a, b, exp, m)
+
+
 if __name__ == "__main__":
     for f in (check_io, check_rows, check_project):
         with tempfile.TemporaryDirectory() as td:
             f(Path(td))
     check_frames()
     check_names()
+    check_sign()
     print("test_tile_library: pass")

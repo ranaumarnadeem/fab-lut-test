@@ -86,6 +86,16 @@ class Muladd(Plugin):
         out["clr"] = fab.canon(t, bel.pins_in["clr"])
         return out
 
+    @staticmethod
+    def sign_mode(src: str) -> str | None:
+        """What signExtension does, from the BEL's source: "signed" (A and B are signed numbers),
+        "high" (older FABulous: the product of unsigned A and B with its bit 15 repeated), None:
+        neither, so the mode is not used."""
+        t = re.sub(r"\s+", "", re.sub(r"//[^\n]*|/\*.*?\*/", "", src, flags=re.S))
+        if re.search(r"ConfigBits\[4\]\?\{OPA\[7\],OPA\}", t) and re.search(r"ConfigBits\[4\]\?\{OPB\[7\],OPB\}", t):
+            return "signed"
+        return "high" if "ConfigBits[4]?{" + "product[15]," * 4 + "product}:{4'b0000,product}" in t else None
+
 
 class Regfile32x4(Plugin):
     name, modules, role, group = "regfile32x4", r"RegFile_32x4", "stateful", "RegFile"

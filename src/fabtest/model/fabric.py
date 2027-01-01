@@ -710,7 +710,7 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
     wreg = {n: (1, 1) for n in wsrc}
 
     # MULADD modes ("__bel" markers on DSP tiles, route --opt dspmode): ConfigBits 0..2 operand
-    # registers (A, B, C of the edge before), 3 ACC (sum_in = accumulator), 4 signExtension,
+    # registers (A, B, C of the edge before), 3 ACC (sum_in = accumulator), 4 signExtension (std.Muladd.sign_mode),
     # 5 ACCout (Q = accumulator); accumulator <= clr ? 0 : sum (X clr: X); registers X at power-up;
     # any X operand: the whole sum X (at least as pessimistic as the gates)
     dmode = arr.dsp_modes(sels) if hasattr(arr, "dsp_modes") else {}
@@ -726,9 +726,12 @@ def seq_expected(arr: Array, sels: dict, plan: dict, vecs: list[int],
         if any(h and l for h, l in opa + opb + sin):
             return [XB] * 20
         a, b, c = (sum(h << i for i, (h, _) in enumerate(x)) for x in (opa, opb, sin))
-        if mode & 16:
+        if mode & 16 and p["sign"] == "signed":
             a, b = a - ((a & 128) << 1), b - ((b & 128) << 1)
-        s = (a * b + c) & 0xFFFFF
+        m = a * b
+        if mode & 16 and p["sign"] == "high":   # bit 15 of the unsigned product repeated
+            m -= (m & 0x8000) << 1
+        s = (m + c) & 0xFFFFF
         return [((s >> k) & 1, 1 - ((s >> k) & 1)) for k in range(20)]
 
     def dsp_clock(v):

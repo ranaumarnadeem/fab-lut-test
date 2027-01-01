@@ -579,6 +579,7 @@ def dsp_modes(g, sels: dict, bias: int) -> int:
         m = 0
         for lo, _hi, pins in arr.muladd_bits(t):
             b = bits & ~40 if qdep is not None and pins["clr"] in qdep else bits
+            b &= ~16 if pins["sign"] is None else 63
             m |= b << lo
         if m:
             s = sels.setdefault(t, {})
