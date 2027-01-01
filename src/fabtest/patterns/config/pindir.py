@@ -13,7 +13,7 @@ chip's pins has one wire per pad. In a pindir config:
     (where enough inputs are left) no memory pin comes from them;
   - the T tree enters each pad's T mux through a leg rotated by the config.
 
-The marker "__pin" on each W_IO tile, two letters for pads A and B ("o" drives, "i" input), tells
+The marker "__pin" on each I/O tile, one letter per pad ("o" drives, "i" input), tells
 the model (fabric.Array.ops): an "o" pad's fabric-side input A_O / B_O is the pin, the pad's own
 output while it drives and the tester's value while T = 1, so a path from a pad back to
 itself is a loop like any other. Fault simulation needs the same wires in the netlist
@@ -46,7 +46,8 @@ def drivers(arr, bias: int) -> list[int]:
 
 
 def _pad(arr, j: int) -> tuple:
-    return arr.io_tiles[j // 2], "AB"[j % 2]
+    t, p = arr.pad_at[j]
+    return t, p.removesuffix("_O_top")
 
 
 def outs(g, bias: int) -> list | None:
@@ -57,14 +58,15 @@ def outs(g, bias: int) -> list | None:
 
 
 def end_pads(cfg, y: int, names) -> list:
-    """The pad outputs a chain of row y may end at, nearest first, at most four: with pindir only
+    """The pad outputs a chain of row y may end at, nearest first, at most as many as the
+    row has (I and T of each pad): with pindir only
     the driving pads', and of the row's own one if it has one."""
     fr = _fr()
     arr = cfg.g.arr
     pads = fr.pads_near(arr, y, names)
     d = cfg.__dict__.get("pin_out")
     if d is None:
-        return pads[:4]
+        return pads[:2 * len(arr.pads(arr.io_tiles[0]))]
     pads = [n for n in pads if n in d]
     return pads[:1]
 
@@ -103,7 +105,7 @@ def setup(cfg, bias: int) -> None:
     cfg.pin_drv = {arr.border_in[j] for j in drv}
     few = len(arr.border_in) - 1 - len(drv) < MIN_INPUTS
     cfg.pin_avoid = set() if few else cfg.pin_drv | {arr.canon(t, f"{p}_O") for t, p in pads}
-    cfg.pin_mark = {t: "".join("o" if (t, p) in pads else "i" for p in "AB") for t in arr.io_tiles}
+    cfg.pin_mark = {t: "".join("o" if (t, p) in pads else "i" for p in arr.pads(t)) for t in arr.io_tiles}
     cfg.pin_miss = miss
 
 

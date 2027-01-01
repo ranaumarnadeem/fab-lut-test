@@ -82,16 +82,23 @@ def _bits(expr: str, widths: dict[str, int]) -> list[str]:
 def build(raw: dict, proj: Path) -> dict:
     """raw: fabulous_loader output -> full spec dict (adds efpga and top)."""
     p = raw["params"]
-    params = {"FrameBitsPerRow": p["frame_bits"], "MaxFramesPerCol": p["frames"],
-              "NumberOfRows": p["rows"] - 2, "NumberOfCols": p["cols"]}
     efpga_v = proj / "Fabric" / "eFPGA.v"
     top_v = proj / "Fabric" / "eFPGA_top.v"
     for f in (efpga_v, top_v):
         if not f.exists():
             raise SystemExit(f"fabtest: {f} missing: run FABulous on the project first "
                              f"(FABulous -p <project> run \"load_fabric; run_fab\")")
-    efpga = ports(efpga_v.read_text(), "eFPGA", params)
     top_text = top_v.read_text()
+    # the rows eFPGA_top loads: FABulous's own top leaves out the first and the last
+    n = re.search(r"\bNumberOfRows\s*=\s*(\d+)", top_text)
+    all_rows = bool(n) and int(n.group(1)) == p["rows"]
+    if raw.get("border_config") and not all_rows:
+        raise SystemExit(f"fabtest: unsupported fabric: border-row tiles with config bits {raw['border_config']}, "
+                         f"and {top_v.name} loads only rows 1 to {p['rows'] - 2} (scripts/tile_library.py makes "
+                         "one that loads every row)")
+    params = {"FrameBitsPerRow": p["frame_bits"], "MaxFramesPerCol": p["frames"],
+              "NumberOfRows": p["rows"] if all_rows else p["rows"] - 2, "NumberOfCols": p["cols"]}
+    efpga = ports(efpga_v.read_text(), "eFPGA", params)
     top_ports = ports(top_text, "eFPGA_top", params)
     insts = instances(top_text)
     fab = [c for t, i, c in insts if t == "eFPGA"]
@@ -114,6 +121,8 @@ def build(raw: dict, proj: Path) -> dict:
                        "pins": {pin: _bits(expr, {}) for pin, expr in conns.items()}})
     spec = dict(raw)
     spec["params"] = dict(p, frame_data=p["frame_bits"] * p["rows"], frame_strobe=p["frames"] * p["cols"])
+    if all_rows:
+        spec["params"]["all_rows"] = True
     spec["efpga"] = {"path": "Fabric/eFPGA.v", "ports": {n: list(v) for n, v in efpga.items()}}
     spec["top"] = {"path": "Fabric/eFPGA_top.v", "ports": {n: list(v) for n, v in top_ports.items()},
                    "port_map": port_map, "macros": macros}
@@ -130,6 +139,11 @@ class Spec:
         self.types = d["types"]
         self.supertiles = d["supertiles"]
 
+    def load_rows(self) -> list[int]:
+        """The rows of a frame in the order a bitstream gives them."""
+        edge = 0 if self.params.get("all_rows") else 1
+        return list(range(self.rows - 1 - edge, edge - 1, -1))
+
     def tile(self, x: int, y: int):
         return self.grid[y][x]
 
@@ -144,6 +158,12 @@ class Spec:
 
     def bels(self, name: str) -> list[dict]:
         return self.types[name]["bels"]
+
+    def bel_sources(self, name: str) -> list[Path]:
+        """The source files of a tile type's BELs that are not in its directory (a tile library
+        keeps them in a folder of their own)."""
+        src = sorted({Path(b["src"]) for b in self.bels(name)})
+        return [p for p in src if p.parent != self.type_dir(name) and p.suffix in (".v", ".sv") and p.exists()]
 
     def summary(self) -> str:
         from collections import Counter

@@ -5,11 +5,12 @@ matches gets `opaque`: its outputs carry X whatever the config (tainted, never r
 through), and its faults are reported as untested. A tile type then gets a kind:
 
   lut      the LUT4AB model (model/sm_model.py, fabric.M): 8 x lut4c + mux8lut
-  io       the W_IO model (model/wio_model.py): io_pad + config_access
+  io       an I/O tile (model/wio_model.IoTile): n x io_pad + n x config_access
   generic  model/tile_model.TileType, BEL ops from the plugins
 
-lut / io need the tile to equal the hand model (config memory, mux sources and select
-bits); a variant of those tiles falls back to generic with its BELs opaque.
+lut needs the tile to equal the hand model (mux sources and select bits; the place of each bit in
+the frames may differ); a variant falls back to generic with its BELs opaque, as does an I/O tile
+wio_model cannot read.
 """
 from __future__ import annotations
 
@@ -35,11 +36,11 @@ def for_module(module: str, opaque=()) -> Plugin:
 
 
 def same_tile(a, b) -> list[str]:
-    """Differences between two parsed tiles (model/tile_parse.Tile): config memory map,
-    mux sources and select bits, tile ports."""
+    """Differences between two parsed tiles (model/tile_parse.Tile): config bits, mux sources
+    and select bits, tile ports. Where the config memory keeps each bit does not count."""
     out = []
-    if a.configmem != b.configmem:
-        out.append("config memory")
+    if set(a.configmem) != set(b.configmem):
+        out.append("config bits")
     if set(a.muxes) != set(b.muxes):
         out.append("mux outputs")
     else:
@@ -57,7 +58,7 @@ def same_tile(a, b) -> list[str]:
 
 def classify(spec) -> dict:
     """type -> {"kind", "plugins": [(prefix, module, plugin name)], "why"}."""
-    from fabtest.model import tile_parse as tp
+    from fabtest.model import tile_parse as tp, wio_model
     out = {}
     forced = spec.d.get("opaque", ())
     for name, ty in spec.types.items():
@@ -65,19 +66,22 @@ def classify(spec) -> dict:
         plugs = [(b["prefix"], b["module"], for_module(b["module"], forced).name) for b in bels]
         names = sorted(for_module(b["module"]).name for b in bels)
         kind, why = "generic", ""
-        want = None
         if names == sorted(["lut4c"] * 8 + ["mux8lut"]):
-            kind, want = "lut", ("LUT4AB", ROOT / "rtl")
-        elif names == sorted(["io_pad"] * 2 + ["config_access"] * 2):
-            kind, want = "io", ("W_IO", ROOT / "rtl" / "W_IO")
-        if want and any(b["module"] in forced for b in bels):
+            kind = "lut"
+        elif names and names == sorted(["io_pad", "config_access"] * (len(names) // 2)):
+            kind = "io"
+        if kind != "generic" and any(b["module"] in forced for b in bels):
             kind, why = "generic", "BELs forced opaque in fabtest.toml"
-        elif want:
-            ref = tp.parse_tile(want[1], want[0])
-            got = tp.parse_tile(Path(ty["dir"]), name)
-            diff = same_tile(got, ref)
+        elif kind == "lut":
+            diff = same_tile(tp.parse_tile(Path(ty["dir"]), name), tp.parse_tile(ROOT / "rtl", "LUT4AB"))
             if diff:
-                kind, why = "generic", f"differs from the {want[0]} model: {', '.join(diff)}"
-                plugs = [(p, m, OPAQUE.name) for p, m, _ in plugs]
+                why = f"differs from the LUT4AB model: {', '.join(diff)}"
+        elif kind == "io":
+            try:
+                wio_model.IoTile(Path(ty["dir"]), name)
+            except SystemExit as e:
+                why = str(e)
+        if why and kind != "generic":
+            kind, plugs = "generic", [(p, m, OPAQUE.name) for p, m, _ in plugs]
         out[name] = {"kind": kind, "plugins": plugs, "why": why}
     return out

@@ -78,9 +78,10 @@ def arch(spec) -> dict:
     a = {}
     if p.exists():
         a = pickle.loads(p.read_bytes()).get("ArchSpecs", {})
-    if a.get("IncludeBorderRows"):   # the frames would hold the border rows too (REVIEW M6)
-        raise SystemExit("fabtest export: IncludeBorderRows is set in bitStreamSpec.bin: border-row "
-                         "config bits are not supported")
+    if p.exists() and bool(a.get("IncludeBorderRows")) != bool(spec.params.get("all_rows")):   # REVIEW M6
+        raise SystemExit("fabtest export: bitStreamSpec.bin and eFPGA_top.v disagree on the border rows: a frame has "
+                         f"{len(spec.load_rows())} rows in eFPGA_top.v, IncludeBorderRows is "
+                         f"{bool(a.get('IncludeBorderRows'))}")
     return {"header": a.get("SyncHeaderHex", HEADER), "desync": a.get("DesyncBit", 20)}
 
 
@@ -95,13 +96,13 @@ def frames_of(ff, words: dict) -> dict:
 
 
 def frame_list(ff, frames: dict, order: list[int] | None) -> list[list[int]]:
-    """Per column X < C and frame f in `order`: the address word and the rows R-2 .. 1
-    (ConfigFSM counts the row down), 0 where no tile has bits."""
+    """Per column X < C and frame f in `order`: the address word and the rows of spec.load_rows, R-2 .. 1
+    with FABulous's own top (ConfigFSM counts the row down), 0 where no tile has bits."""
     out = []
     for X in range(ff.C):
         for f in (order if order is not None else range(ff.frames)):
             col = frames.get((X, f), {})
-            out.append([(X << 27) | (1 << f)] + [col.get(y, 0) for y in range(ff.R - 2, 0, -1)])
+            out.append([(X << 27) | (1 << f)] + [col.get(y, 0) for y in ff.spec.load_rows()])
     return out
 
 
@@ -129,7 +130,7 @@ def load_protocol(ff, spec) -> dict:
     frame address, so it has to wait until the strobe is over; with no pause the frame
     goes to the next frame's address."""
     return {"header_words": len(bytes.fromhex(arch(spec)["header"])) // 4,
-            "words_per_frame": ff.R - 1,      # the address word and the rows R-2 .. 1
+            "words_per_frame": 1 + len(spec.load_rows()),   # the address word and the rows
             "idle_clocks_after_frame": LOAD_IDLE,
             "clocks_after_load": SETTLE}      # at least; the testbench and the STIL file give 10
 
@@ -143,11 +144,11 @@ def load_clocks(words: int, p: dict) -> int:
 def parse_bitstream(ff, data: bytes, header_len: int = 20) -> dict:
     """bitstream() back to {(X, f): {row y: word}} (round-trip check)."""
     w = [int.from_bytes(data[i:i + 4], "big") for i in range(header_len, len(data), 4)]
-    out, i, n = {}, 0, ff.R - 2
+    out, i, rows = {}, 0, ff.spec.load_rows()
     while i < len(w) and not (w[i] >> 20) & 1:
         X, f = w[i] >> 27, (w[i] & ((1 << 20) - 1)).bit_length() - 1
-        out[(X, f)] = {ff.R - 2 - k: w[i + 1 + k] for k in range(n)}
-        i += 1 + n
+        out[(X, f)] = {y: w[i + 1 + k] for k, y in enumerate(rows)}
+        i += 1 + len(rows)
     return out
 
 
@@ -406,7 +407,8 @@ BLACKBOX = re.compile(r"\(\*\s*blackbox\s*\*\)\s*module\s+(\w+)\b.*?endmodule", 
 
 
 def rtl_files(spec, tb: Path) -> list[str]:
-    """Fabric RTL for Icarus: Tile/**/*.v and Fabric/*.v, one file per name (the demo's
+    """Fabric RTL for Icarus: Tile/**/*.v, the BEL sources elsewhere in the project and Fabric/*.v, one
+    file per name (the demo's
     Makefile copies them into one directory), copied into tb/rtl/ so the export holds what
     it replays and can be moved (REVIEW E7); a file holding an empty black box of a modelled
     macro without it. Returns the paths relative to tb/."""
@@ -415,6 +417,9 @@ def rtl_files(spec, tb: Path) -> list[str]:
         for f in sorted((spec.proj / d).rglob("*.v")):
             if "macro" not in f.relative_to(spec.proj).parts and not f.name.endswith((".nl.v", ".pnl.v")):
                 seen.setdefault(f.name, f)   # (not the hardened netlists)
+    for typ in getattr(spec, "types", ()):
+        for f in spec.bel_sources(typ):
+            seen.setdefault(f.name, f)
     (tb / "rtl").mkdir(parents=True, exist_ok=True)
     out = []
     for name, f in sorted(seen.items()):

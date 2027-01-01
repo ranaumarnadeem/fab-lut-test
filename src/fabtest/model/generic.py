@@ -3,11 +3,12 @@
 model/fullfabric.FullFabric with the tile-type checks replaced by the plugin registry
 (fabtest/bels): BEL ops, RegFile pins and macro pins (BlockRAM_1KB) come from the plugins
 matched to the spec's BELs and eFPGA_top macros; a BEL or macro no plugin models stays
-opaque (outputs tainted). The lut / io kinds still need the type names LUT4AB / W_IO.
+opaque (outputs tainted). The lut kind still needs the type name LUT4AB.
 """
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 
 from fabtest.model import fullfabric  # noqa: E402
@@ -24,16 +25,22 @@ class GenericFabric(fullfabric.FullFabric):
             n_rand = (getattr(spec, "cfg", None) or {}).get("vectors", {}).get("random", 54)
         self.kinds = belreg.classify(spec)
         for typ, k in self.kinds.items():
-            want = {"lut": "LUT4AB", "io": "W_IO"}.get(k["kind"])
-            if want and typ != want:
-                raise SystemExit(f"fabtest: tile type {typ} is a {want} but named otherwise (not supported yet)")
+            if k["kind"] == "lut" and typ != "LUT4AB":
+                raise SystemExit(f"fabtest: tile type {typ} is a LUT4AB but named otherwise (not supported yet)")
             if typ in ("LUT4AB", "W_IO") and k["kind"] == "generic":
                 why = k["why"] or ("its BELs are not the standard set (" +
                                    ", ".join(sorted(f"{p}{m}" for p, m, _ in k["plugins"])) + ")")
                 raise SystemExit(f"fabtest: {typ}: {why} (not supported yet)")
+        why = [f"{typ}: {k['why']}" for typ, k in self.kinds.items() if k["why"]]
+        if why and not any(k["kind"] == "io" for k in self.kinds.values()):
+            raise SystemExit(f"fabtest: no I/O tile fabtest can use ({'; '.join(why)})")
         self._macros_on = macros
         super().__init__(n_rand=n_rand, bram=macros and bool(spec.d["top"]["macros"]), spec=spec)
         self.unmodelled = self._unmodelled()
+
+    def _io_types(self) -> dict:
+        from fabtest.model import wio_model as wm
+        return {typ: wm.IoTile(self.spec.type_dir(typ), typ) for typ, k in self.kinds.items() if k["kind"] == "io"}
 
     # ------------------------------------------------------------ plugins
 
@@ -162,7 +169,7 @@ class GenericFabric(fullfabric.FullFabric):
     def muladd_bits(self, t) -> list:
         """[(lo, hi, pins)] of tile t's MULADD BELs: their tile config bits (ConfigBits[k] = bit
         lo + k: 0 A_reg, 1 B_reg, 2 C_reg, 3 ACC, 4 signExtension, 5 ACCout) and the fabric nets
-        of their pins (bels/std.Muladd.mode_pins: A, B, C, clr)."""
+        of their pins (bels/std.Muladd.mode_pins: A, B, C, clr), with "sign": its sign_mode."""
         c = self.__dict__.setdefault("_muladdbits", {})
         if t in c:
             return c[t]
@@ -170,13 +177,14 @@ class GenericFabric(fullfabric.FullFabric):
         gt = self.gen.get(typ)
         out = []
         if gt is not None and self.kinds.get(typ, {}).get("kind") == "generic":
-            for plug, b in self.bels(typ):
+            for (plug, b), sb in zip(self.bels(typ), self.spec.types[typ]["bels"]):
                 if plug.name != "muladd" or b.inst not in getattr(gt, "bel_bits", {}):
                     continue
                 pins = plug.mode_pins(self, t, b)
                 lo, hi = gt.bel_bits[b.inst]
                 if pins is None or hi - lo + 1 != 6:
                     continue
+                pins["sign"] = plug.sign_mode(Path(sb["src"]).read_text())
                 out.append((lo, hi, pins))
         c[t] = out
         return out
@@ -192,6 +200,8 @@ class GenericFabric(fullfabric.FullFabric):
                 continue
             for lo, hi, pins in self.muladd_bits(t):
                 mode = (m >> lo) & ((1 << (hi - lo + 1)) - 1)
+                if mode & 16 and pins["sign"] is None:
+                    raise SystemExit(f"{self.tn(t)}: a MULADD whose signExtension fabtest does not know: not modelled")
                 if mode:
                     out[tuple(pins["A"] + pins["B"] + pins["C"])] = (mode, pins)
         return out

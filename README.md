@@ -32,6 +32,8 @@ manifest, a test plan and an Icarus testbench that replays everything on the RTL
 | BlockRAM storage and port logic | `fabtest memtest` | 2,700 of 2,700 injected storage faults, 99.14% of the port logic |
 
 - **Hardened tiles:** the same flow on the placed and routed gates of a hardened project (sky130).
+- **Chips from a tile library:** `scripts/tile_library.py` makes a project of them; used on the fabric of
+  wafer.space run 1 (GF180, 480 LUTs): 96.89% stuck-at, 94.66% transition (see "A manufactured chip").
 - **Two ways in:** pad inputs and outputs driven apart, as an SoC can, or the chip's pins alone.
 - **Clock period:** `fabtest timing` calculates the shortest one for each config with OpenSTA (optional).
 - **Export:** bitstreams, vectors, a test plan, an Icarus testbench, and STIL for a production tester.
@@ -404,6 +406,31 @@ every flop behind it gets its clock late. Hardened F1, its 80 clock buffers, the
   a LUT tile's buffer from a delay of 2 to 6 ns, a RAM_IO tile's from 1 to 6 ns and a whole RAM_IO column
   from 0.5 ns.
 
+## A manufactured chip
+
+[wafer.space run 1](https://github.com/mole99/wsrun1-fabulous-fpga) is a GF180 chip with a FABulous fabric:
+14 x 9 tiles, 480 LUTs, 48 pads, RegFile, DSP and SRAM. Its repository has the tiles and their hardened netlists;
+`scripts/tile_library.py` makes the project ("A fabric from a tile library" below). 96 configs of the
+recommended recipe, 64 vectors each, pad inputs and outputs separate, seed 5:
+
+| gates | faults | sample | all faults | without the part named |
+|---|---|---|---|---|
+| RTL synthesis | stuck-at | 10,000 of 868,036 | 96.89% +- 0.36 | 98.05% without the SRAM tiles |
+| RTL synthesis | transition, `burst` | 10,000 of 676,324 | 94.66% +- 0.46 | 95.93% without the SRAM tiles |
+| the chip's own tile netlists | stuck-at | 1,000 of 397,506 | 92.6% +- 1.6 | 94.8% without wires that lead to no output pad |
+
+Stuck-at per tile type, RTL synthesis / the chip's netlists (1,000 faults only): LUT4AB 98.5% / 97.6%,
+RegFile 98.1% / 86.3%, DSP 95.8% / 87.5%, W_IO4 100% / 100%. On the chip's netlists a fault counts as in the table
+for hardened tiles (three-valued simulation or each of 8 random power-up states), and the figures per tile type
+leave out the wires that lead to no output pad.
+
+- **Checks:** 96 of 96 configs match the model on both sets of gates, replay in Icarus on the project's RTL and
+  are byte-equal to `bit_gen`. Every config bit sits where the chip's own bitstream specification has it.
+- **Not modelled:** the six 512 x 8 SRAMs and the warm-boot block. Their outputs count as unknown, so the SRAM
+  tiles reach only 72% of their stuck-at faults (RTL synthesis).
+- **Before a trial on this chip:** the fabric can start a warm boot itself, which would load another
+  configuration during a test, and nothing in fabtest prevents that yet. The chip's own loader (SPI) is not simulated.
+
 ## How it was measured
 
 Coverage is strict (except where the table for hardened tiles says otherwise): a fault counts
@@ -596,6 +623,19 @@ fabtest check bitgen --only 0-3
 fabtest memtest                # BlockRAM storage and port logic (see Memory test)
 ```
 
+**A fabric from a tile library** (the FABulous chips built with LibreLane: one `fabric.csv`, the tiles in
+`<library>/tiles/`, their BELs in `<library>/primitives/`, no `eFPGA_top.v`) first becomes a project:
+
+```bash
+python3 scripts/tile_library.py path/to/fabric.csv myproject   # copies the tiles, runs FABulous
+cd myproject && fabtest init
+```
+
+The place of every config bit stays the library's, so the bitstreams fit the original chip. An I/O tile may have
+any number of pads, each with its `Config_access`; I/O tiles have to be in the first column. Config bits in the
+first or last row (e.g. a warm-boot tile) are loaded too: the script gives `eFPGA_top.v` a frame register for every
+row, and a frame of the bitstream then holds all rows, as `bit_gen` writes it for such a fabric.
+
 `scripts/run_demo.sh` does init, synth, sim, export and the Icarus replay on the demo
 fabric with a stored config set. Every run writes its own directory `results/<fabric>/<run>/`
 (`configs.json`, `faultsim/`, `transition/`, `timing/`, `report.txt`, `export/`,
@@ -715,7 +755,7 @@ and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and com
 | `rtl/` | input RTL: LUT4AB, W_IO and term tile copies, the demo fabric copy, `bram/sram_model.v` |
 | `tb/` | testbench templates (`fabtest_tb.v.in`, `fabtest_ports_tb.v.in`, `sram_sim.v`) |
 | `tests/` | `run_all.py`; `model/`, `patterns/` (R0 / R1 / R2), `export/`, `cli/` (commands, `fabtest run`), `cfgtest/`, `sat/` (the untestable check), `memtest/`, `fabrics/` (F1 to F4: `make.py` builds them with FABulous), `rtl/` (Icarus replay), `golden/` (reference hashes and the four config sets) |
-| `scripts/` | `env.sh`, `fabtest`, `run_demo.sh`; measurement tools: `identity.py` (default output unchanged), `trackcmp.py` (paired comparison of two runs), `belmark.py` / `belroute.py` / `belsim.py` / `stimproof.py` (BEL-mode overlays and their re-simulation), `smcensus.py` (why switch-matrix faults are missed), `vecmark.py` |
+| `scripts/` | `env.sh`, `fabtest`, `run_demo.sh`, `tile_library.py` (a project from a fabric with a tile library); measurement tools: `identity.py` (default output unchanged), `trackcmp.py` (paired comparison of two runs), `belmark.py` / `belroute.py` / `belsim.py` / `stimproof.py` (BEL-mode overlays and their re-simulation), `smcensus.py` (why switch-matrix faults are missed), `vecmark.py` |
 | `package/` | packaging (placeholder) |
 
 ## Not covered yet
@@ -727,6 +767,7 @@ and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and com
 - small delays: no command measures them (see "How short T may be" for F1)
 - several clock domains
 - `fabtest timing` on fabrics with supertiles (DSP)
+- memories other than `BlockRAM_1KB`, and warm-boot blocks: their outputs count as unknown
 - the configuration logic together with the fabric in one simulation (it is tested against a model of the
   config memory)
 - a trial on a chip or an FPGA board, and the STIL file in a tester's own software

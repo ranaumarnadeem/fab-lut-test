@@ -351,8 +351,8 @@ def constants(ff, spec, data: dict, c: int, tl: dict, at: str) -> tuple[list[str
 def driven(spec, ff, data: dict, c: int) -> list[str]:
     """The pads that config c drives (its "__pin" markers), by their name in the top level."""
     cfg = data["configs"][c]
-    return [f"Tile_X{t[0] + 1}Y{t[1]}_{p}" for t in ff.io_tiles for k, p in enumerate("AB")
-            if (cfg.get(ff.tn(t), {}).get("__pin") or "ii")[k] == "o"]
+    return [f"Tile_X{t[0] + 1}Y{t[1]}_{p}" for t in ff.io_tiles
+            for p, m in zip(ff.pads(t), cfg.get(ff.tn(t), {}).get("__pin") or "") if m == "o"]
 
 
 def _instances(spec, at: str) -> list[tuple[str, str, int, int]]:

@@ -43,7 +43,8 @@ def _flatten(expr: str) -> list[str]:
 
 
 class TileType:
-    def __init__(self, tile_dir: Path, name: str):
+    def __init__(self, tile_dir: Path, name: str, bel_src=()):
+        """bel_src: the BELs' source files outside the tile's directory (spec.bel_sources)."""
         self.name, self.dir = name, tile_dir
         tv = (tile_dir / f"{name}.v").read_text()
         self.has_config = (tile_dir / f"{name}_ConfigMem.v").exists()
@@ -69,7 +70,7 @@ class TileType:
                 (tin if d == "input" else tout).update(bits)
         self.tile_inputs, self.tile_outputs = set(tin), set(tout)
         # BEL pins: every instance other than the switch matrix / config memory
-        srcs = "\n".join(p.read_text() for p in tile_dir.glob("*.v"))
+        srcs = "\n".join(p.read_text() for p in [*tile_dir.glob("*.v"), *bel_src])
         self.bel_in, self.bel_out = {}, {}
         for btype, inst, body in re.findall(r"^(\w+) (Inst_\w+) \((.*?)\n\);", tv, re.S | re.M):
             if "switch_matrix" in btype or "ConfigMem" in btype:

@@ -211,8 +211,8 @@ class Graph:
             self.fixed_pred[b].append(a)
         # wioreg=N, N > 1: a cost, so wires_only routes (Cfg.route: cost > 0 is a BEL) never take this edge
         direct = max(0.0, float(opt("wioreg")) - 1) if getattr(arr, "wq", False) else 0.0
-        for t in arr.io_tiles:   # W_IO BELs: pad in -> A_O, A_I / A_T -> pad out
-            for p in "AB":
+        for t in arr.io_tiles:   # its BELs: pad in -> A_O, A_I / A_T -> pad out
+            for p in arr.pads(t):
                 edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_O"), direct)
                 if getattr(arr, "wq", False):   # the registered pad input, one edge later
                     edge(cn(t, f"{p}_O_top"), cn(t, f"{p}_Q"), 0.0)
@@ -848,7 +848,7 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         todo.append(victim)
     sels = sels_of(g, cfg.sel)
     for t in g.arr.io_tiles:
-        sels[t]["__cbits"] = CBITS_PATTERN[bias % len(CBITS_PATTERN)]
+        sels[t]["__cbits"] = g.arr.io_tile(t).cbits(CBITS_PATTERN[bias % len(CBITS_PATTERN)])
         if getattr(g.arr, "wq", False):   # --opt wioreg: A_Q / B_Q modelled (fabric.Array.ops, op r)
             sels[t]["__wq"] = 1
     pindir.mark(cfg, sels)   # --opt pindir: which pads drive ("__pin")
@@ -866,12 +866,10 @@ def fill(g: Graph, cfg: Cfg, open_work: dict, bias: int) -> dict:
         lutmodes.pass_regs(g, sels, bias)   # --opt passreg: RAM_IO pass registers ("__bel")
         lutmodes.dsp_modes(g, sels, bias)   # --opt dspmode: DSP MULADD modes ("__bel")
     if getattr(cfg, "sr_tiles", None):   # SR pulse (SR_PULSE): the tiles, the reset pad
-        from fabtest.model import wio_model as wm
         for t in cfg.sr_tiles:
             sels[t]["__srp"] = 1
-        j = g.arr.border_in.index(cfg.sr_pad)
-        rt = g.arr.io_tiles[j // len(wm.PADS_IN)]
-        sels[rt]["__rst"] = wm.PADS_IN[j % len(wm.PADS_IN)]
+        rt, port = g.arr.pad_at[g.arr.border_in.index(cfg.sr_pad)]
+        sels[rt]["__rst"] = port
         if getattr(cfg, "mem_init", None):   # MEM_INIT: the pulse after the BlockRAM init vectors
             sels[rt]["__rst_at"] = getattr(cfg, "mem_rst_at", MEM_INIT_N - 1 + memq_on(g.arr))
         if getattr(cfg, "sr_early", None):   # brtog, brc: the helper flops at 0 through the init writes
@@ -1135,18 +1133,16 @@ def lut_rank(arr, t, side: int, n: int = 3, avoid=()) -> list:
 
 
 def pads_near(arr, y: int, names, avoid=()) -> list:
-    """Pad nets of the W_IO tiles, rows nearest to y first; avoid: nets left out (the reset
-    pad of an SR-pulse config)."""
-    rows = sorted({t[1] for t in arr.io_tiles}, key=lambda yy: (abs(yy - y), yy))
-    return [n for yy in rows for q in names if (n := arr.canon((-1, yy), q)) not in avoid]
+    """Pad nets of the I/O tiles, rows nearest to y first, per tile names ("O", "I_top", ..) in order
+    and every pad of each; avoid: nets left out (the reset pad of an SR-pulse config)."""
+    io = sorted(arr.io_tiles, key=lambda t: (abs(t[1] - y), t[1]))
+    return [n for t in io for q in names for p in arr.pads(t) if (n := arr.canon(t, f"{p}_{q}")) not in avoid]
 
 
 def pad_port(arr, net):
-    """(W_IO tile, PADS_IN port) of a border input, given as its PAD/ name or its fabric-side
-    net (A_O / B_O of the W_IO); None for any other net."""
-    from fabtest.model import wio_model as wm
-    for j, n in enumerate(arr.border_in):
-        t, p = arr.io_tiles[j // len(wm.PADS_IN)], wm.PADS_IN[j % len(wm.PADS_IN)]
+    """(I/O tile, port <p>_O_top) of a border input, given as its PAD/ name or its fabric-side
+    net (<p>_O); None for any other net."""
+    for n, (t, p) in zip(arr.border_in, arr.pad_at):
         if net in (n, arr.canon(t, p.removesuffix("_top"))):
             return t, p
     return None
@@ -1172,7 +1168,8 @@ def mem_src(cfg, q: str) -> str:
     m = cfg.g.__dict__.get("_memq")
     if m is None:
         arr = cfg.g.arr
-        m = cfg.g.__dict__["_memq"] = {arr.canon(t, f"{p}_O"): arr.canon(t, f"{p}_Q") for t in arr.io_tiles for p in "AB"}
+        m = cfg.g.__dict__["_memq"] = {arr.canon(t, f"{p}_O"): arr.canon(t, f"{p}_Q")
+                                          for t in arr.io_tiles for p in arr.pads(t)}
     return m[q]
 
 
@@ -1273,10 +1270,8 @@ def sr_avoid(cfg) -> set:
     pads too (cfg.pin_avoid)."""
     if getattr(cfg, "sr_pad", None) is None:
         return set()
-    from fabtest.model import wio_model as wm
     arr = cfg.g.arr
-    j = arr.border_in.index(cfg.sr_pad)
-    t, p = arr.io_tiles[j // len(wm.PADS_IN)], wm.PADS_IN[j % len(wm.PADS_IN)]
+    t, p = arr.pad_at[arr.border_in.index(cfg.sr_pad)]
     return {cfg.sr_pad, arr.canon(t, p.removesuffix("_top"))} | cfg.__dict__.get("pin_avoid", set())
 
 
@@ -1382,10 +1377,8 @@ def sr_tree(cfg) -> tuple[int, int]:
     only, nearest rows first; a route reuses the tree so far at no cost) and select it (code
     1) on the tile's eight SR muxes; a tile it does not reach keeps SR = GND. The tree is
     pinned (never moved by loop repair). Returns (tiles reached, tiles not reached)."""
-    from fabtest.model import wio_model as wm
     arr, g = cfg.g.arr, cfg.g
-    j = arr.border_in.index(cfg.sr_pad)
-    py = arr.io_tiles[j // len(wm.PADS_IN)][1]
+    py = arr.pad_at[arr.border_in.index(cfg.sr_pad)][0][1]
     before0 = cfg.sel.mark()
     miss = 0
     cap = g.max_pop
@@ -1555,7 +1548,7 @@ def rf_proto_pins(cfg: Cfg, r, p: dict, bias: int, ri: int, wsrc: list, rffix, s
     b = bias + ri
     links = fails = 0
     role = cfg.rf_proto
-    pads = _rot(pads_near(arr, r[1], ("A_O", "B_O"), sr_avoid(cfg)), b)
+    pads = _rot(pads_near(arr, r[1], ("O",), sr_avoid(cfg)), b)
 
     def fits(want):
         return [q for q in pads if role.get(q, want) == want]
@@ -1758,7 +1751,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             links += 1
         else:
             fails += 1
-        pads = _rot(pads_near(arr, r[1], ("A_O", "B_O"), sr_avoid(cfg)), bias + ri)
+        pads = _rot(pads_near(arr, r[1], ("O",), sr_avoid(cfg)), bias + ri)
         helpers_t = _rot(lut_rank(arr, r, -1, 3), bias + ri)
         rf_wsrc.append([None, None])
         for i in range(2):
@@ -1857,7 +1850,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         bpo = brp and wrc == 0 and not cval[0] and not cval[1] and cval[4] and opt("meminit") != 2
         helpers_t = _rot(lut_rank(arr, near, -1, 3), bias + k)
 
-        near_pads = pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg))
+        near_pads = pads_near(arr, y1, ("O",), sr_avoid(cfg))
         part = opt("brsel") and 2 * cval[0] + cval[1] in (1, 2)   # brsel=1: half / byte writes
         # brsel=1 with three inputs only: the data come from the pad of address bit 0, which says
         # nothing about the word written once a toggle flop flips the address
@@ -1888,7 +1881,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             return None
         drv, bcand, pa = (), [], None
         if bpo:   # bit 0 first: without its own pad (init j & 1) no protocol here
-            bcand = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | (rfw_all - set(cfg.rf_proto))), bias + k)
+            bcand = _rot(pads_near(arr, y1, ("O",), sr_avoid(cfg) | (rfw_all - set(cfg.rf_proto))), bias + k)
             # five role pads (bb, ba0, ba1, bf, bn), or no protocol: with fewer the address roles
             # take the data pads, and the chains then drive wr_data from rd_data (F1: reads X)
             bpo = len(bcand) >= 5
@@ -1927,7 +1920,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
             else:
                 fails += 1
         we_rf = {q for q, v in cfg.rf_proto.items() if v == "we"}   # rfproto=1: 1 through the init
-        pads = _rot(pads_near(arr, y1, ("A_O", "B_O"), sr_avoid(cfg) | set(cfg.mem_init) | we_rf), bias + k)
+        pads = _rot(pads_near(arr, y1, ("O",), sr_avoid(cfg) | set(cfg.mem_init) | we_rf), bias + k)
         cap, cfg.g.max_pop = cap_c, BRAM_MAX_POP
         tri = None   # pindir: too few inputs for three pads of its own: those of an earlier BlockRAM
         if not bpo:
@@ -2029,7 +2022,7 @@ def _backbone(cfg: Cfg, bias: int = 0, ci=()) -> dict:
         n = len(order)
         segs = [order[i * n // CHAINS:(i + 1) * n // CHAINS] for i in range(CHAINS)]
         # chain ends: a pad output of the row's W_IO each (fabric), else any observed net
-        pads = pindir.end_pads(cfg, y, ("A_I_top", "B_I_top", "A_T_top", "B_T_top")) \
+        pads = pindir.end_pads(cfg, y, ("I_top", "T_top")) \
             if arr.fabric else []
         for si, seg in enumerate(segs):
             if not seg:   # a row with fewer free LUTs than CHAINS: no chain here

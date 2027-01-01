@@ -89,14 +89,7 @@ ASYNC2SYNC = "async2sync t:$_DFF_* t:$_DFFE_* t:$_DFFSR_* t:$_DFFSRE_*"
 
 def used_bits(ff) -> list[tuple[int, int, int, int]]:
     """(column X, frame, row y, frame-data bit) of every ConfigMem bit of the fabric."""
-    from fabtest.model import tile_model
-    cm = {}
-    for t in ff.tiles:
-        typ = ff.types[t]
-        if typ not in cm:
-            cm[typ] = ff.gen[typ].configmem if typ in ff.gen else \
-                tile_model.TileType(ff.spec.type_dir(typ), typ).configmem
-    return sorted({(t[0] + 1, fr, t[1], fd) for t in ff.tiles for fr, fd in cm[ff.types[t]].values()})
+    return sorted({(t[0] + 1, fr, t[1], fd) for t in ff.tiles for fr, fd in ff.configmem(ff.types[t]).values()})
 
 
 def _blocks(text: str, module: str, inst: str) -> str:
@@ -292,13 +285,13 @@ def config_frames(ff, data: dict, c: int) -> tuple[dict, list[int]]:
     return export.frames_of(ff, ff.frame_words(sels, rf.lut_bits(luts))), order
 
 
-def frame_stream(frames: dict, rows: int) -> list:
-    """Sync, per frame the address word and the rows (rows .. 1), None: idle after a frame.
+def frame_stream(frames: dict, rows: list[int]) -> list:
+    """Sync, per frame the address word and the rows (spec.load_rows), None: idle after a frame.
     The port tests' short loads (bitbang, UART); the parallel loads are export.load_stream."""
     w = [SYNC]
     for (x, f), col in sorted(frames.items()):
         w.append((x << 27) | (1 << f))
-        w += [col.get(y, 0) for y in range(rows, 0, -1)]
+        w += [col.get(y, 0) for y in rows]
         w.append(None)
     return w + [1 << 20]
 
@@ -413,7 +406,7 @@ PORTS = (("bitbang", 4), ("uart", 2), ("uarthex", 1))   # port, frames written t
 WRONG = 8   # frames that the wrong sync words try to write
 
 
-def wrong_sync(st: Stim, frames: dict, rows: int) -> int:
+def wrong_sync(st: Stim, frames: dict, rows: list[int]) -> int:
     """Sync words with one wrong bit and the sync word without its strobe, each with a frame."""
     keys = sorted(frames)
     frame = lambda k: frame_stream({k: frames[k]}, rows)[1:-1]   # noqa: E731
@@ -450,12 +443,12 @@ def wrong_uart(st: Stim, rate: int) -> int:
     return len(heads)
 
 
-def interrupted(st: Stim, frames: dict, rows: int, names: list[str], rate: int, timeout: int) -> int:
+def interrupted(st: Stim, frames: dict, rows: list[int], names: list[str], rate: int, timeout: int) -> int:
     """On each port a frame of other data, with a reset halfway through it: what follows the
     reset must be ignored (it has no sync word), so a register the reset misses writes it."""
     ks = sorted(frames)
     fr = frame_stream({ks[0]: frames[ks[0]]}, rows)
-    h = 2 + rows // 2   # sync, address and half the rows
+    h = 2 + len(rows) // 2   # sync, address and half the rows
     st.parallel(fr[:h])
     st.reset()
     st.parallel(fr[h:])
@@ -542,7 +535,7 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, unused=(), 
     from fabtest import export
     from fabtest.sim.fastsim import fastsim
     ins = ["CLK", "resetn", "SelfWriteStrobe"] + [f"SelfWriteData[{k}]" for k in range(32)] + ["Rx", "s_clk", "s_data"]
-    rows_n = spec.params["rows"] - 2
+    lrows = spec.load_rows()
     rate, timeout = uart_params(spec)
     rnd = random.Random(1)
     pos = {b: k for k, b in enumerate(map(tuple, bits))}
@@ -585,7 +578,7 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, unused=(), 
     written(pre)
     seq.append((f"final FF{pl['final']:02d}, port frames inverted", f"{len(pre)} frames"))
     if checks:
-        seq.append(("wrong sync words", f"{wrong_sync(st, inverted(pf['wrong']), rows_n)} words"))
+        seq.append(("wrong sync words", f"{wrong_sync(st, inverted(pf['wrong']), lrows)} words"))
         if "bitbang" in names:
             seq.append(("wrong bitbang control words", f"{wrong_bitbang(st, rnd)} words"))
         if "uart" in names:
@@ -602,16 +595,16 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, unused=(), 
     def send(name: str, fr: dict):
         if name == "bitbang":
             st.back = [[parallel_busy(16), 0]] if checks else []
-            st.bitbang(frame_stream(fr, rows_n))
+            st.bitbang(frame_stream(fr, lrows))
         elif name == "uarthex":
-            st.uart(frame_stream(fr, rows_n), True, rate, timeout, checks and name in names)
+            st.uart(frame_stream(fr, lrows), True, rate, timeout, checks and name in names)
         else:
             for k, r in zip(sorted(fr), uart_limits(rate) if checks else (rate, rate)):
                 over = checks and "bitbang" in names and k == min(fr)
                 if over:
                     st.bitbang_word(rnd.getrandbits(32), BB_ON)
                 st.back = [[parallel_busy(256), 0]] * checks + [[bitbang_busy(), 0]] * over
-                st.uart(frame_stream({k: fr[k]}, rows_n), False, r, timeout)
+                st.uart(frame_stream({k: fr[k]}, lrows), False, r, timeout)
                 st.back = []
                 if over:
                     st.clock(8, s_clk=0, s_data=0)
@@ -625,7 +618,7 @@ def stimuli(spec, ff, data: dict, pl: dict, bits: list, ports=PORTS, unused=(), 
         written(fr)
         seq.append((name, f"{len(fr)} frames"))
     if checks:
-        n = interrupted(st, inverted(pf["wrong"][:3]), rows_n, names, rate, timeout)
+        n = interrupted(st, inverted(pf["wrong"][:3]), lrows, names, rate, timeout)
         seq.append(("interrupted transfers", f"{n} ports"))
     for name in unused:   # sent with inverted data; the memory keeps the final config
         fr = inverted(pf[name])

@@ -169,10 +169,12 @@ def config_word(sel: dict[str, int], lut_bits: dict[str, int] | None = None) -> 
     return v
 
 
-def frame_words(cfg: dict[int, int]) -> list[int]:
-    words = [0] * N_FRAMES
+def frame_words(cfg: dict[int, int], configmem: dict | None = None) -> list[int]:
+    """configmem: config bit -> (frame, FrameData bit) of the fabric's own LUT4AB (default: rtl/)."""
+    configmem = configmem or TILE.configmem
+    words = [0] * (1 + max(f for f, _ in configmem.values()))
     for b, val in cfg.items():
-        f, d = TILE.configmem[b]
+        f, d = configmem[b]
         if val:
             words[f] |= 1 << d
     return words

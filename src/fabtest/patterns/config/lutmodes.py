@@ -382,8 +382,7 @@ def en_helper(cfg, bias: int) -> bool:
     others = fr._rot(fr.stim_pads(cfg), bias)
     ntry = max(nk, int(_opt("enpads")))   # enpads=N: the nk others from the first N, skipping
     srcs = [cfg.sr_pad] + others[:ntry]   # the pads no route reaches
-    from fabtest.model import wio_model as wm
-    py = arr.io_tiles[arr.border_in.index(cfg.sr_pad) // len(wm.PADS_IN)][1]
+    py = arr.pad_at[arr.border_in.index(cfg.sr_pad)][0][1]
     before0 = cfg.sel.mark()
     # helper tiles: the westmost LUT4AB tiles near the reset pad's row (the pads are west)
     cand = sorted(arr.lut_tiles, key=lambda t: (t[0], abs(t[1] - py), t[1]))[:3]
@@ -580,6 +579,7 @@ def dsp_modes(g, sels: dict, bias: int) -> int:
         m = 0
         for lo, _hi, pins in arr.muladd_bits(t):
             b = bits & ~40 if qdep is not None and pins["clr"] in qdep else bits
+            b &= ~16 if pins["sign"] is None else 63
             m |= b << lo
         if m:
             s = sels.setdefault(t, {})
