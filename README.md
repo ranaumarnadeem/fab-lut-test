@@ -6,8 +6,8 @@ Novel Computing Technologies group, Institute of Computer Engineering (ZITI), He
 Configuration-based manufacturing test for [FABulous](https://github.com/FPGA-Research/FABulous)
 eFPGA fabrics, without scan chains and without changing FABulous. From a FABulous project
 with its generated RTL, fabtest builds test configurations (bitstreams), input vectors
-and the expected outputs for a tester, and measures their stuck-at fault coverage on a
-gate-level netlist of the whole fabric.
+and the expected outputs for a tester, and measures how many stuck-at and transition
+(at-speed) faults they find on a gate-level netlist of the whole fabric.
 
 ```bash
 cd /path/to/fabulous_project
@@ -20,7 +20,30 @@ values); the tester loads it through the configuration port, applies its vectors
 compares the outputs. The export holds one bitstream and one vector file per config, a
 manifest, a test plan and an Icarus testbench that replays everything on the RTL.
 
-Fault model: single stuck-at faults on every net of the synthesized netlist. A fault
+## What it does
+
+| it tests | command | result (demo fabric, unless noted) |
+|---|---|---|
+| stuck-at faults of the fabric | `fabtest run` | 98.38%; 97.69% through the chip's pins alone |
+| transition faults, with bursts of 2 or 3 fast clocks | `fabtest sim --model transition` | 97.62%; 97.63% through the pins alone |
+| clock network, stuck clocks | `fabtest check clock --only 88-95` | 278 of 278 faults |
+| clock network, slow buffers | `fabtest check clock --late` | hardened F1: setup 80 of 80 buffers, hold 69 (80 through the pins alone) |
+| configuration logic: UART, bitbang, FSM, frame registers | `fabtest cfgtest` | 78.8%; 89.8% with `--led` |
+| BlockRAM storage and port logic | `fabtest memtest` | 2,700 of 2,700 injected storage faults, 99.14% of the port logic |
+
+- **Hardened tiles:** the same flow on the placed and routed gates of a hardened project (sky130).
+- **Two ways in:** pad inputs and outputs driven apart, as an SoC can, or the chip's pins alone.
+- **Clock period:** `fabtest timing` calculates the shortest one for each config with OpenSTA (optional).
+- **Export:** bitstreams, vectors, a test plan, an Icarus testbench, and STIL for a production tester.
+- **Missed faults:** prove which ones no test can find (`prove`), see why the others are missed (`gaps`), add
+  configs for them (`pack`, `tail`) or keep fewer configs (`compact`).
+- **Use:** one command or step by step, a Tcl shell, JSON output; a run that stopped goes on where it was.
+
+All results are from simulation; no chip has been tested yet.
+
+## Results
+
+Fault model: single stuck-at faults on every net of the synthesized netlist, and transition faults. A fault
 counts as detected only on a definite 0 / 1 difference at an observed output; every
 storage element starts unknown (X), and faults left X-only can be decided by enumerating
 the power-up values of the elements they leave unwritten (`fabtest check power`). On hardened
@@ -43,11 +66,11 @@ Transition faults (a net that rises or falls one clock late, `fabtest sim --mode
 | clocking | what the pads must do | coverage |
 |---|---|---|
 | `burst` (default): 2 or 3 clocks at speed per vector, inputs held, outputs read after them | nothing at speed | 97.80%, 97.62% |
+| `free`: the clock at speed all the time | change and be read at every clock | 98.69% (second sample) |
 
 In a burst only a flop starts a transition, so the recipe starts its routes and the memory pins at
-flops. Part of what is missing needs the pads at speed, mostly the logic of the pad tiles (W_IO 72.0%): on F1
-the recipe reaches 96.96%, and 98.81% with `--clocking free`, where inputs and outputs run at the speed of
-the clock (W_IO 100%).
+flops. Part of what is missing needs the pads at speed, mostly the logic of the pad tiles (W_IO 72.0%, and
+100% with `--clocking free`). F1 reaches 96.96% in bursts and 98.81% with `free`.
 
 All figures above drive the pad inputs and read the pad outputs separately, output enables and pad config
 bits included, as a register block next to the fabric in an SoC can. Through the chip's pins alone, one
@@ -67,7 +90,7 @@ comes back into the fabric through the pin, can matter: no config of the demo or
 | other parts | coverage |
 |---|---|
 | configuration logic (`fabtest cfgtest`: FSM, frame registers, UART, bitbang) | 78.8% of 9,758 faults (68.6% without the power-up check); 89.8% with `--led` |
-| clock network (`fabtest check clock`) | 278 of 278 faults |
+| clock network (`fabtest check clock --only 88-95`, the last 8 configs) | 278 of 278 faults |
 
 The configuration-logic figure counts every config bit as observed after each load (the LOAD
 and PORT columns of `cfgtest/matrix.csv`); on a tester a wrong bit shows only through the
@@ -240,6 +263,10 @@ every flop starting at 0 and at 1. It uses pulses of 2 ns and the times that go 
   configs the glitches would run around a loop for ever. That is why a config needs 4 slow clocks between
   the load and its first vector (`clocks_after_load` in the manifest). The price is about two stuck-at faults per
   LUT, on the bit that selects the table's output instead of the flop, which only a few configs still use.
+- **Smaller delays:** a burst at T finds a slow net when the path it uses has less time to spare than the delay.
+  On the gates (typical corner, separate pins, 300 random transition faults in the tiles, each in up to 3
+  configs at their own T, no margin) half of them are found from a delay of 4.4 ns and 90% from 11.5 ns. The
+  bursts do use the long paths: 82 of the 96 configs fail once T is cut by up to 10%.
 - **Loops:** a config leaves no loop in its logic. The 56 that remain on F1 are long wires that run back into
   themselves at the fabric's edge, rings of buffers that nothing drives; any other loop stops the command.
 - **Not covered:** the wiring and clock tree of the BlockRAM (it has no layout here), the delay of the chip's pad
@@ -553,9 +580,10 @@ fabtest report                 # the coverage again; report x: X per pad output 
 fabtest check power            # power-up check of the X-only faults
 fabtest prove                  # SAT: undetected faults no test detects
 fabtest compact --target 99 --by items   # fewest configs (--keep N: the N best; --as NAME: the new run)
+fabtest gaps                   # why the undetected faults are missed
 fabtest pack                   # 8 configs for the undetected faults (--configs N)
 fabtest pack --kinds mux,carry,ensr      # also LUT carry, EN / SR
-fabtest check clock            # clock network, random power-up states (--only 8-15: those configs)
+fabtest check clock            # clock network, random power-up states (first 8 configs; --only 88-95: those)
 fabtest check clock --late     # slow clock buffers, one at a time, every config
 fabtest export                 # bitstreams, vectors, testbench, plan
 results/<fabric>/r1/export/tb/run_icarus.sh   # replay on the generated RTL
@@ -676,12 +704,12 @@ and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and com
 
 | path | contents |
 |---|---|
-| `src/fabtest/` | the tool: `cli.py`, `project.py` (work dir), `spec.py` + `fabulous_loader.py` (the FABulous project), `config.py` (`fabtest.toml`, suites), `suites/`, `bels/` (BEL plugins), `pipeline.py` (run, route, faultsim, report, untestable, compact, pack, clockcheck), `timing.py` (OpenSTA on the hardened tiles), `cfgtest/` (configuration-logic test) |
+| `src/fabtest/` | the tool: `cli.py`, `project.py` (work dir), `spec.py` + `fabulous_loader.py` (the FABulous project), `config.py` (`fabtest.toml`, suites), `suites/`, `bels/` (BEL plugins), `pipeline.py` (run, route, faultsim, report, untestable, compact, pack, clockcheck), `timing.py` (OpenSTA on the hardened tiles), `settings.py` (where each setting comes from), `status.py`, `doctor.py`, `shell.py` (the commands of the same names), `cfgtest/` (configuration-logic test) |
 | `src/fabtest/model/` | fabric models: `generic.py` (GenericFabric), `fullfabric.py`, `fabric.py`, tile models (`sm_model.py`, `wio_model.py`, `tile_model.py`, `tile_parse.py`), LUT bits (`configs.py`, `sm_configs.py`) |
 | `src/fabtest/patterns/` | `config/`: test config router (`fab_router.py`), fault-targeted packing (`pack.py`); `faults/`: fault list generator |
-| `src/fabtest/sim/` | fault simulator: `fastsim/` (C kernel and driver, power-up check), `stimuli.py`, `lateclock.py` (slow clock buffers), `conesplit.py`, `graph.py`; `untestable.py` (SAT proof per fault) |
+| `src/fabtest/sim/` | fault simulator: `fastsim/` (C kernel and driver, power-up check), `stimuli.py`, `lateclock.py` (slow clock buffers), `pins.py` (pads as shared pins), `fsim2/` (fault pairs that need no simulation), `conesplit.py`, `graph.py`; `untestable.py` (SAT proof per fault), `gaps.py` (why faults are missed), `xdiag.py` (where the X come from) |
 | `src/fabtest/synth/` | netlist flow (yosys templates, techmaps; `clkbuf_keep.v`: the tiles' clock buffers as cells); `hardened.py`: tiles from a hardened project |
-| `src/fabtest/export/` | test program: `.bin` / `.hex` / `.vec`, plan, manifest, Icarus testbench |
+| `src/fabtest/export/` | test program: `.bin` / `.hex` / `.vec`, plan, manifest, Icarus testbench; `stil.py` (STIL) |
 | `src/fabtest/memtest/` | the memory test: fabric top and pin cells around autoMBIST's controller, storage fault model, simulation bench; the port logic test and its grading |
 | `src/fabtest/native/` | C++ (pybind11) router search and loop check, built on first use into `build/native` (`FABTEST_NATIVE=0`: the Python path, same results) |
 | `rtl/` | input RTL: LUT4AB, W_IO and term tile copies, the demo fabric copy, `bram/sram_model.v` |
@@ -692,11 +720,16 @@ and `FABTEST_PRUNE_CANARY=N` per mille of them, 10 by default, simulated and com
 
 ## Not covered yet
 
-the RegFile storage on its own (the BlockRAM storage has `fabtest memtest`), most faults
-that only reach a pad as X (power-up values, words not yet written: `fabtest check power`
-decides the few it can prove for every power-up state), fanout-branch faults (only stem
-faults are counted), several clock domains, the configuration logic together with the fabric
-in one simulation (it is tested against a model of the config memory), and bridging faults.
+- the RegFile storage on its own (the BlockRAM storage has `fabtest memtest`)
+- most faults that only reach a pad as X (power-up values, words not yet written): `fabtest check power`
+  decides the few it can prove for every power-up state
+- fanout-branch faults (only stem faults are counted) and bridging faults
+- small delays: no command measures them (see "How short T may be" for F1)
+- several clock domains
+- `fabtest timing` on fabrics with supertiles (DSP)
+- the configuration logic together with the fabric in one simulation (it is tested against a model of the
+  config memory)
+- a trial on a chip or an FPGA board, and the STIL file in a tester's own software
 
 ## License
 

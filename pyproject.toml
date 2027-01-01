@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 dependencies = ["numpy", "pybind11"]
 
 [project.optional-dependencies]
-sat = ["python-sat>=1.8.dev0"]   # fabtest untestable
+sat = ["python-sat>=1.8.dev0"]   # fabtest prove
 pack = ["ortools"]               # fabtest pack (CP-SAT; greedy without it)
 
 [project.scripts]
